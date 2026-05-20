@@ -1551,6 +1551,12 @@ def build_arg_parser():
         help="Optional cap on planned joint waypoints per playback stage before interpolation. 0 disables the cap.",
     )
     parser.add_argument(
+        "--sim-motion-render-sync-every-n",
+        type=int,
+        default=0,
+        help="Call scene.update_render every N playback env.step calls without saving frames. 0 disables it.",
+    )
+    parser.add_argument(
         "--sim-motion-trace-path",
         type=str,
         default=None,
@@ -3194,9 +3200,22 @@ def _sim_motion_trace_path(args) -> Path | None:
 
 def _sim_motion_step_frames_dir(args) -> Path | None:
     value = os.environ.get("JIMU_SIM_MOTION_STEP_FRAMES_DIR")
-    if not value:
+    if value:
+        return Path(value).expanduser()
+    explicit = getattr(args, "sim_motion_step_frames_dir", None)
+    if explicit:
+        return Path(explicit).expanduser()
+    wants_video = bool(
+        getattr(args, "record_sim_motion_video", False)
+        or getattr(args, "sim_motion_save_step_frames", False)
+        or os.environ.get("JIMU_SIM_MOTION_SAVE_STEP_FRAMES") == "1"
+    )
+    if not wants_video:
         return None
-    return Path(value).expanduser()
+    output_arg = os.environ.get("JIMU_SIM_MOTION_VIDEO_PATH") or getattr(args, "sim_motion_video_path", None)
+    output_path = Path(output_arg).expanduser() if output_arg else _default_sim_video_path(args)
+    frames_root = output_path.with_suffix("")
+    return frames_root.parent / f"{frames_root.name}_frames"
 
 
 def append_sim_motion_trace(args, *, label: str, q: np.ndarray, gripper_value: float) -> None:
@@ -3214,6 +3233,60 @@ def append_sim_motion_trace(args, *, label: str, q: np.ndarray, gripper_value: f
         f.write(json.dumps(record, separators=(",", ":")) + "\n")
 
 
+def _update_scene_render_for_capture(demo) -> None:
+    try:
+        env = getattr(demo, "env", None)
+        scene = getattr(getattr(env, "unwrapped", env), "scene", None) if env is not None else None
+        update_render = getattr(scene, "update_render", None)
+        if callable(update_render):
+            try:
+                update_render(update_sensors=True, update_human_render_cameras=True)
+            except TypeError:
+                try:
+                    update_render(update_sensors=False, update_human_render_cameras=True)
+                except TypeError:
+                    update_render()
+    except Exception:
+        pass
+
+
+def _sync_scene_render_during_playback(demo, args) -> None:
+    every_n = int(max(getattr(args, "sim_motion_render_sync_every_n", 0) or 0, 0))
+    if every_n <= 0:
+        return
+    index = int(getattr(args, "_sim_motion_render_sync_index", 0)) + 1
+    args._sim_motion_render_sync_index = index
+    if (index - 1) % every_n != 0:
+        return
+    _update_scene_render_for_capture(demo)
+
+
+def _capture_step_frame_image(demo, args):
+    _update_scene_render_for_capture(demo)
+    env = getattr(demo, "env", None)
+    if env is not None:
+        try:
+            arr = _rgb_array_from_render_value(env.render())
+            if arr is not None:
+                return arr
+        except Exception:
+            pass
+    prefer_human = (
+        os.environ.get("JIMU_SIM_MOTION_VIDEO_CAPTURE_HUMAN_CAMERA") == "1"
+        or getattr(args, "render_mode", None) == "human"
+        or bool(getattr(args, "sim_motion_video_capture_human_camera", False))
+    )
+    if prefer_human:
+        try:
+            image = _capture_human_render_camera_image(demo, args)
+            arr = _rgb_array_from_render_value(image)
+            if arr is not None:
+                return arr
+        except Exception:
+            pass
+    return None
+
+
 def save_sim_motion_step_frame(demo, args, label: str = "") -> None:
     frames_dir = _sim_motion_step_frames_dir(args)
     if frames_dir is None:
@@ -3228,45 +3301,7 @@ def save_sim_motion_step_frame(demo, args, label: str = "") -> None:
     if (frame_index - 1) % every_n != 0:
         return
 
-    image = None
-    prefer_human_camera = (
-        os.environ.get("JIMU_SIM_MOTION_VIDEO_CAPTURE_HUMAN_CAMERA") == "1"
-        or getattr(args, "render_mode", None) == "human"
-    )
-    if prefer_human_camera:
-        try:
-            image = capture_failure_render_image(demo, args)
-        except Exception:
-            image = None
-    if image is None:
-        try:
-            image = _rgb_array_from_render_value(demo.env.render())
-        except Exception:
-            image = None
-    if image is None:
-        try:
-            env = getattr(demo, "env", None)
-            base_env = getattr(env, "unwrapped", env)
-            original_render_mode = getattr(base_env, "_render_mode", None)
-            try:
-                if original_render_mode is not None:
-                    base_env._render_mode = "rgb_array"
-                image = _rgb_array_from_render_value(env.render())
-            finally:
-                if original_render_mode is not None:
-                    base_env._render_mode = original_render_mode
-        except Exception:
-            image = None
-    if image is None:
-        try:
-            env = getattr(demo, "env", None)
-            base_env = getattr(env, "unwrapped", env)
-            render_fn = getattr(base_env, "render", None)
-            if callable(render_fn):
-                image = _rgb_array_from_render_value(render_fn())
-        except Exception:
-            image = None
-    arr = _rgb_array_from_render_value(image)
+    arr = _capture_step_frame_image(demo, args)
     if arr is None:
         if not bool(getattr(args, "_printed_sim_motion_no_frame", False)):
             args._printed_sim_motion_no_frame = True
@@ -3448,26 +3483,10 @@ def record_sim_video_frame(demo, args, label: str = "", *, force: bool = False) 
     recorder.frame_index += 1
     if not force and (recorder.frame_index - 1) % recorder.every_n != 0:
         return
-    image = None
-    env = getattr(demo, "env", None)
-    prefer_human_camera = (
-        os.environ.get("JIMU_SIM_MOTION_VIDEO_CAPTURE_HUMAN_CAMERA") == "1"
-        or bool(getattr(args, "sim_motion_video_capture_human_camera", False))
-        or getattr(args, "render_mode", None) == "human"
-    )
-    if prefer_human_camera:
-        try:
-            image = capture_failure_render_image(demo, args)
-        except Exception:
-            image = None
-    if image is None and env is not None:
-        try:
-            image = _rgb_array_from_render_value(env.render())
-        except Exception:
-            image = None
-    if image is None:
+    arr = _capture_step_frame_image(demo, args)
+    if arr is None:
         return
-    recorder.append(image)
+    recorder.append(arr)
 
 
 def install_sim_video_recording(demo, args, *, label: str = "") -> None:
@@ -3550,6 +3569,7 @@ def execute_sim_joint_path_playback(
             if callable(hook):
                 hook(demo, args, f"sim_motion_{label}")
             append_sim_motion_trace(args, label=f"sim_motion_{label}", q=q, gripper_value=gripper_value)
+            _sync_scene_render_during_playback(demo, args)
             save_sim_motion_step_frame(demo, args, f"sim_motion_{label}")
         except Exception as exc:
             if isinstance(exc, RuntimeError) and "Jimu placed piece drift" in str(exc):
@@ -3577,6 +3597,7 @@ def execute_sim_joint_path_playback(
             if callable(hook):
                 hook(demo, args, f"sim_motion_{label}_hold")
             append_sim_motion_trace(args, label=f"sim_motion_{label}_hold", q=q_goal, gripper_value=gripper_value)
+            _sync_scene_render_during_playback(demo, args)
             save_sim_motion_step_frame(demo, args, f"sim_motion_{label}_hold")
             try:
                 q_now = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7]
@@ -3595,6 +3616,14 @@ def execute_sim_joint_path_playback(
         q_current = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7]
     except Exception:
         q_current = q_goal
+    if bool(getattr(args, "sim_motion_playback_sync_goal_q", True)):
+        try:
+            sync_demo_arm_qpos(demo, q_goal)
+            if use_attach:
+                update_attached_payload_pose(demo, active=True)
+            q_current = np.asarray(q_goal, dtype=np.float32).reshape(-1)[:7]
+        except Exception as exc:
+            print(f"[warn] failed to sync playback endpoint for {label}: {type(exc).__name__}: {exc}")
     print(f"[sim playback] finished {label} with {frame_count} env.step/render frame(s)")
     return q_current.astype(np.float32)
 
@@ -6085,6 +6114,19 @@ def maybe_refine_foundationpose_scene_after_render(demo, bridge_mod, args) -> bo
                 bridge_mod.render_preview(demo.env, repeats=5)
 
 
+def resolve_runtime_planning_artifact_paths(sim_urdf_path: str, args, planner_mod):
+    planning_urdf_path, srdf_path = planner_mod.resolve_planning_artifact_paths(sim_urdf_path, args)
+    debug_dir_raw = str(getattr(args, "debug_dir", "") or "").strip()
+    if not debug_dir_raw:
+        return planning_urdf_path, srdf_path
+    sim_stem = Path(sim_urdf_path).stem
+    artifact_dir = Path(debug_dir_raw).expanduser().resolve() / "planning_artifacts" / f"pid_{os.getpid()}"
+    planning_urdf_path = str(artifact_dir / f"{sim_stem}.planning.tiny.urdf")
+    if getattr(args, "srdf_path", None) is None:
+        srdf_path = str(artifact_dir / f"{sim_stem}.permissive.srdf")
+    return planning_urdf_path, srdf_path
+
+
 def create_demo(args, bridge_mod, planner_mod, scene_capture_cache=None):
     patch_maniskill_compute_angle_between_device_mismatch()
     args.env_id = bridge_mod.ensure_pick_jiaobang_env_registered(args.env_id, args.extra_maniskill_package_root)
@@ -6129,7 +6171,7 @@ def create_demo(args, bridge_mod, planner_mod, scene_capture_cache=None):
         bridge_mod.render_preview(env, repeats=5)
 
     sim_urdf_path = planner_mod.find_existing_urdf(args.urdf_path)
-    planning_urdf_path, srdf_path = planner_mod.resolve_planning_artifact_paths(sim_urdf_path, args)
+    planning_urdf_path, srdf_path = resolve_runtime_planning_artifact_paths(sim_urdf_path, args, planner_mod)
     Path(planning_urdf_path).parent.mkdir(parents=True, exist_ok=True)
     Path(srdf_path).parent.mkdir(parents=True, exist_ok=True)
     planner_mod.generate_near_collision_free_planning_urdf(sim_urdf_path, planning_urdf_path)
@@ -7479,7 +7521,8 @@ def main():
         close_sim_video_recorder(base_args)
         if real_exec is not None:
             real_exec.close()
+    return 0 if final_ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

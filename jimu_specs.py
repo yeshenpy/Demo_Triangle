@@ -33,6 +33,10 @@ class ObjectSpec:
 
 
 DEFAULT_FIXED_GOAL_JOINTS_DEG = (178.0, -5.0, 0.0, -70.0, 0.0, -102.0, 60.0)
+_ROOT = Path(__file__).resolve().parent
+_BUNDLED_JIMU_MESH = _ROOT / "red_jimu_tile_74x74x6p5.glb"
+_BUNDLED_JIMU_MESH_STR = str(_BUNDLED_JIMU_MESH) if _BUNDLED_JIMU_MESH.exists() else "~/Desktop/lerobot/FoundationPose/assets/red_jimu_cube.glb"
+_BUNDLED_JIMU_MESH_SCALE = 1.0 if _BUNDLED_JIMU_MESH.exists() else 0.1
 
 
 OBJECT_SPECS: Dict[str, ObjectSpec] = {
@@ -181,10 +185,10 @@ OBJECT_SPECS: Dict[str, ObjectSpec] = {
     "red_bricks_cube": ObjectSpec(
         name="red_bricks_cube",
         grounding_prompt="small square plastic building block.",
-        mesh_file="~/Desktop/lerobot/FoundationPose/assets/red_jimu_cube.glb",
-        mesh_scale=0.1,
-        sim_asset_file="~/Desktop/lerobot/FoundationPose/assets/red_jimu_cube.glb",
-        sim_asset_scale=0.1,
+        mesh_file=_BUNDLED_JIMU_MESH_STR,
+        mesh_scale=_BUNDLED_JIMU_MESH_SCALE,
+        sim_asset_file=_BUNDLED_JIMU_MESH_STR,
+        sim_asset_scale=_BUNDLED_JIMU_MESH_SCALE,
         real_longest_axis_m=0.105,
         fixed_goal_joints_deg=DEFAULT_FIXED_GOAL_JOINTS_DEG,
     ),

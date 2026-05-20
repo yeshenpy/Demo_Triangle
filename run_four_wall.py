@@ -137,8 +137,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--sim-motion-playback-max-delta", type=float, default=0.01)
     parser.add_argument("--sim-motion-playback-sleep", type=float, default=0.02)
+    parser.add_argument("--sim-motion-playback-hold-steps", type=int, default=3)
+    parser.add_argument("--sim-motion-playback-goal-hold-max-steps", type=int, default=30)
     parser.add_argument("--sim-motion-playback-waypoint-stride", type=int, default=1)
     parser.add_argument("--sim-motion-playback-max-path-frames", type=int, default=0)
+    parser.add_argument(
+        "--sim-motion-render-sync-every-n",
+        type=int,
+        default=0,
+        help="For no-video playback, call scene.update_render every N env.step calls without capturing frames. 0 disables it.",
+    )
     parser.add_argument("--record-sim-motion-video", action="store_true")
     parser.add_argument("--sim-motion-video-path", type=Path, default=None)
     parser.add_argument("--sim-motion-video-fps", type=float, default=30.0)
@@ -147,14 +155,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sim-motion-video-capture-human-camera", action="store_true")
     parser.add_argument("--video-render-mode", choices=["rgb_array", "human"], default="rgb_array")
     parser.add_argument("--save-final-render-path", type=Path, default=None)
+    parser.add_argument("--case-timeout-s", type=float, default=0.0)
+    parser.add_argument(
+        "--jimu-fast-standard-profile",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use the fast standard Jimu profile: fail fast for ordinary walls and allow only small targeted fallback for hard row cap walls.",
+    )
+    parser.add_argument("--jimu-fast-standard-cap-fallback-candidates", type=int, default=2)
     parser.add_argument(
         "--skip-return-to-cycle-start",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="After each successful place, continue from the post-place clearance pose instead of returning home.",
     )
-    parser.add_argument("--jimu-refill-source-enabled", action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument("--jimu-refill-slot-xy", type=float, nargs=2, default=[0.0, -0.15])
+    parser.add_argument("--jimu-refill-source-enabled", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-refill-slot-xy", type=float, nargs=2, default=[-0.615, -0.25])
     parser.add_argument("--jimu-refill-inventory-xy", type=float, nargs=2, default=[-0.60, 0.0])
     parser.add_argument("--jimu-refill-inventory-count", type=int, default=20)
     parser.add_argument("--jimu-refill-inventory-cols", type=int, default=5)
@@ -165,13 +181,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--jimu-exterior-wall-approach-mode",
         choices=["topdown", "outside", "topdown_then_outside", "outside_then_topdown"],
-        default="topdown",
+        default="outside",
         help="Deprecated alias for --jimu-wall-approach-mode.",
     )
     parser.add_argument(
         "--jimu-wall-approach-mode",
         choices=["topdown", "outside", "topdown_then_outside", "outside_then_topdown"],
-        default="topdown",
+        default="outside",
         help="Wall final-contact approach candidate order. topdown forces vertical lowering for every wall.",
     )
     parser.add_argument(
@@ -186,7 +202,7 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help="Force Jimu wall final-contact to lower vertically even if --jimu-wall-approach-mode is outside.",
     )
-    parser.add_argument("--jimu-wall-outside-approach-distance-m", type=float, default=0.08)
+    parser.add_argument("--jimu-wall-outside-approach-distance-m", type=float, default=0.06)
     parser.add_argument(
         "--jimu-transport-hover-extra-heights-m",
         type=float,
@@ -197,7 +213,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--jimu-build-order",
         choices=["far_to_near", "near_to_far", "shared_first_far_to_near", "as_is"],
-        default="far_to_near",
+        default="shared_first_far_to_near",
         help="Order Jimu pieces inside each dependency phase by distance from the approach/reference side.",
     )
     parser.add_argument(
@@ -260,8 +276,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--jimu-snap-released-piece-to-goal-if-valid",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=True,
         help="After physical release, snap the piece to the target only if the released pose is within tolerance and the snapped pose is collision-free.",
+    )
+    parser.add_argument(
+        "--jimu-skip-primary-fallback-when-fast-chain-empty",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="For Jimu walls, skip primary transport fallback when fast-chain screening found no ranked pair.",
     )
     parser.add_argument("--jimu-release-pos-tol-m", type=float, default=0.010)
     parser.add_argument("--jimu-release-rot-tol-deg", type=float, default=10.0)
@@ -302,7 +324,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--scripted-sim-fallback",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="For non-four-wall dry-run demos, complete failed CuRobo cycles with a scripted simulated move.",
     )
     parser.add_argument(
@@ -665,6 +687,7 @@ def _apply_target_floor_xy(scene: dict, assets: RuntimeAssets, target_floor_xy: 
     T_base_floor[1, 3] = target_y
     T_base_floor = _pose_bottom_on_table(T_base_floor, assets)
     _set_item_base_pose(floor_item, assets.camera, T_base_floor)
+    floor_item["T_world_obj"] = T_base_floor.astype(float).tolist()
     scene.setdefault("metadata", {})["target_floor_xy"] = [target_x, target_y]
     fixed = scene.get("synthetic_fixed_scene")
     if isinstance(fixed, dict):
@@ -820,8 +843,17 @@ def normalized_extra_args(extra_args: list[str]) -> list[str]:
     return list(extra_args)
 
 
+def child_render_mode(args: argparse.Namespace) -> str:
+    render_mode = str(getattr(args, "render_mode", "human") or "human").strip().lower()
+    if not getattr(args, "record_sim_motion_video", False):
+        return render_mode
+    preferred = str(getattr(args, "video_render_mode", "rgb_array") or "rgb_array").strip().lower()
+    return preferred
+
+
 def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime: RuntimeFiles) -> list[str]:
     preset = structure_preset_from_args(args)
+    render_mode = child_render_mode(args)
     cmd = [
         str(args.python),
         "-B",
@@ -829,7 +861,7 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         "--lerobot-root",
         str(runtime.root),
         "--render-mode",
-        args.render_mode,
+        render_mode,
         "--jimu-build-layers",
         "first",
         "--jimu-structure-preset",
@@ -860,6 +892,12 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
     render_backend = str(getattr(args, "render_backend", "") or "").strip()
     if not render_backend and bool(getattr(args, "goal_preview_only", False)):
         render_backend = "cpu"
+    if (
+        not render_backend
+        and bool(getattr(args, "record_sim_motion_video", False))
+        and child_render_mode(args) == "rgb_array"
+    ):
+        render_backend = "cpu"
     if render_backend:
         cmd.extend(["--render-backend", render_backend])
     if preset.custom_layout is not None:
@@ -887,10 +925,16 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
             str(args.sim_motion_playback_max_delta),
             "--sim-motion-playback-sleep",
             str(args.sim_motion_playback_sleep),
+            "--sim-motion-playback-hold-steps",
+            str(args.sim_motion_playback_hold_steps),
+            "--sim-motion-playback-goal-hold-max-steps",
+            str(args.sim_motion_playback_goal_hold_max_steps),
             "--sim-motion-playback-waypoint-stride",
             str(args.sim_motion_playback_waypoint_stride),
             "--sim-motion-playback-max-path-frames",
             str(args.sim_motion_playback_max_path_frames),
+            "--sim-motion-render-sync-every-n",
+            str(args.sim_motion_render_sync_every_n),
             "--jimu-wall-bottom-clearance-m",
             str(args.jimu_wall_bottom_clearance_m),
             "--jimu-wall-side-clearance-m",
@@ -922,6 +966,24 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
             str(args.jimu_goal_hide_rot_tol_deg),
         ]
     )
+    if args.record_sim_motion_video:
+        video_path, _ = sim_motion_video_paths(assets, args)
+        cmd.extend(
+            [
+                "--record-sim-motion-video",
+                "--sim-motion-save-step-frames",
+                "--sim-motion-video-path",
+                str(video_path),
+                "--sim-motion-video-fps",
+                str(args.sim_motion_video_fps),
+                "--sim-motion-video-every-n",
+                str(args.sim_motion_video_every_n),
+                "--sim-motion-video-initial-frames",
+                str(args.sim_motion_video_initial_frames),
+            ]
+        )
+        if args.sim_motion_video_capture_human_camera:
+            cmd.append("--sim-motion-video-capture-human-camera")
     if bool(getattr(args, "jimu_hide_goal_on_success", True)):
         cmd.append("--jimu-hide-goal-on-success")
     else:
@@ -954,6 +1016,8 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         cmd.extend(["--jimu-refill-inventory-count", str(args.jimu_refill_inventory_count)])
         cmd.extend(["--jimu-refill-inventory-cols", str(args.jimu_refill_inventory_cols)])
         cmd.extend(["--jimu-refill-inventory-spacing", str(args.jimu_refill_inventory_spacing)])
+    else:
+        cmd.append("--no-jimu-refill-source-enabled")
     if bool(getattr(args, "jimu_strict_final_contact_gripper_collision", True)):
         cmd.append("--jimu-strict-final-contact-gripper-collision")
     else:
@@ -978,6 +1042,19 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         cmd.append("--jimu-snap-released-piece-to-goal-if-valid")
     else:
         cmd.append("--no-jimu-snap-released-piece-to-goal-if-valid")
+    if bool(getattr(args, "jimu_skip_primary_fallback_when_fast_chain_empty", True)):
+        cmd.append("--jimu-skip-primary-fallback-when-fast-chain-empty")
+    else:
+        cmd.append("--no-jimu-skip-primary-fallback-when-fast-chain-empty")
+    if bool(getattr(args, "jimu_fast_standard_profile", False)):
+        cmd.append("--jimu-fast-standard-profile")
+        cmd.extend(
+            [
+                "--jimu-fast-standard-cap-fallback-candidates",
+                str(max(int(getattr(args, "jimu_fast_standard_cap_fallback_candidates", 2) or 0), 0)),
+            ]
+        )
+        cmd.extend(["--jimu-wall-final-contact-check-limit", "1"])
     cmd.extend(["--jimu-release-pos-tol-m", str(getattr(args, "jimu_release_pos_tol_m", 0.010))])
     cmd.extend(["--jimu-release-rot-tol-deg", str(getattr(args, "jimu_release_rot_tol_deg", 10.0))])
     if bool(getattr(args, "jimu_fail_on_release_pose_error", True)):
@@ -1038,6 +1115,10 @@ def build_child_env(args: argparse.Namespace, assets: RuntimeAssets) -> dict[str
     env["SETUPTOOLS_SCM_PRETEND_VERSION"] = "0.7.8.post1.dev0"
     if not args.use_external_maniskill_env:
         env["JIMU_PORTABLE_REPRO_DIR"] = str(assets.portable_repro)
+    if getattr(args, "sim_motion_video_capture_human_camera", False):
+        env["JIMU_SIM_MOTION_VIDEO_CAPTURE_HUMAN_CAMERA"] = "1"
+    if getattr(args, "record_sim_motion_video", False):
+        env["JIMU_SIM_MOTION_SAVE_STEP_FRAMES"] = "1"
     return env
 
 
@@ -1071,8 +1152,33 @@ def compose_video_from_saved_frames(video_path: Path, *, fps: float) -> bool:
 
 
 def run_child_process(cmd: list[str], env: dict[str, str], args: argparse.Namespace) -> int:
-    return_code = subprocess.run(cmd, check=False, env=env).returncode
-    return return_code
+    timeout_s = float(max(getattr(args, "case_timeout_s", 0.0) or 0.0, 0.0))
+    proc = subprocess.Popen(cmd, env=env)
+    try:
+        return proc.wait(timeout=timeout_s if timeout_s > 0 else None)
+    except subprocess.TimeoutExpired:
+        print(f"[timeout] child exceeded case timeout {timeout_s:.1f}s; terminating process")
+        proc.kill()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        run_dir = getattr(args, "_active_run_dir", None)
+        if run_dir:
+            timeout_path = Path(run_dir) / "case_timeout.json"
+            timeout_path.write_text(
+                json.dumps(
+                    {
+                        "timeout": True,
+                        "case_timeout_s": timeout_s,
+                        "command": subprocess.list2cmdline(cmd),
+                        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        return 124
 
 
 def run_replay_video(runtime: RuntimeFiles, assets: RuntimeAssets, args: argparse.Namespace, env: dict[str, str], trace_path: Path) -> int:
@@ -1218,6 +1324,7 @@ def run_four_wall(args: argparse.Namespace) -> int:
     preset = structure_preset_from_args(args)
     validate_inputs(args, assets)
     assets.run_dir.mkdir(parents=True, exist_ok=True)
+    args._active_run_dir = str(assets.run_dir)
     if args.keep_runtime_dir:
         runtime_root = assets.run_dir / f"runtime_{time.strftime('%Y%m%d_%H%M%S')}"
         runtime_root.mkdir(parents=True, exist_ok=True)

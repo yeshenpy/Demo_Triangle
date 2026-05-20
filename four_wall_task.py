@@ -996,6 +996,12 @@ def single_scene_activate_object_jimu_source_stack(
         demo._sim_motion_final_state_check = _jimu_final_state_check
         _jimu_set_scene_gravity(demo, cycle_args)
         _jimu_spawn_goal_preview_visuals(demo, cycle_args, scene_capture_cache)
+        install_video = getattr(direct.targeted.base, "install_sim_video_recording", None)
+        if callable(install_video):
+            try:
+                install_video(demo, cycle_args, label=f"{selected_name or 'jimu'}_activated")
+            except Exception:
+                pass
     if activated and selected_name is not None and _is_complex_source_stack_mode(base_args):
         demo._jimu_refill_args = cycle_args
         _jimu_spawn_refill_inventory_visuals(demo, cycle_args)
@@ -2584,6 +2590,26 @@ def _jimu_access_preserving_dependencies(structure: JimuStructureSpec) -> dict[s
             cap_role = y_side_roles[0]
             for role in x_side_roles:
                 dependencies.setdefault(role, []).append(cap_role)
+
+    exterior_by_row: dict[tuple[int, int], list[tuple[tuple[int, int], dict[str, str]]]] = {}
+    for (level, cell), side_roles in exterior_by_cell.items():
+        exterior_by_row.setdefault((level, int(cell[1])), []).append((cell, side_roles))
+    for (_level, _row_z), items in exterior_by_row.items():
+        cap_roles: list[str] = []
+        row_face_roles: list[str] = []
+        for _cell, side_roles in items:
+            x_sides = [side for side in ("left", "right") if side in side_roles]
+            y_sides = [side for side in ("front", "back") if side in side_roles]
+            if len(x_sides) == 1:
+                cap_roles.append(side_roles[x_sides[0]])
+            for side in y_sides:
+                row_face_roles.append(side_roles[side])
+        if not cap_roles or not row_face_roles:
+            continue
+        for role in row_face_roles:
+            for cap_role in cap_roles:
+                if cap_role != role:
+                    dependencies.setdefault(role, []).append(cap_role)
     return {role: tuple(dict.fromkeys(deps)) for role, deps in dependencies.items()}
 
 
@@ -4904,8 +4930,8 @@ def build_arg_parser():
         help="For complex structures, treat unplaced same-shape blocks as coming from one external source stack instead of as obstacles.",
     )
     parser.add_argument("--no-jimu-source-stack-mode", dest="jimu_source_stack_mode", action="store_false")
-    parser.add_argument("--jimu-refill-source-enabled", action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument("--jimu-refill-slot-xy", type=float, nargs=2, default=[0.0, -0.15])
+    parser.add_argument("--jimu-refill-source-enabled", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-refill-slot-xy", type=float, nargs=2, default=[-0.615, -0.25])
     parser.add_argument("--jimu-refill-inventory-xy", type=float, nargs=2, default=[-0.60, 0.0])
     parser.add_argument("--jimu-refill-inventory-count", type=int, default=20)
     parser.add_argument("--jimu-refill-inventory-cols", type=int, default=5)
@@ -4913,7 +4939,7 @@ def build_arg_parser():
     parser.add_argument(
         "--jimu-build-order",
         choices=["far_to_near", "near_to_far", "shared_first_far_to_near", "as_is"],
-        default="far_to_near",
+        default="shared_first_far_to_near",
         help="Order Jimu pieces inside each dependency phase by distance from the approach/reference side.",
     )
     parser.add_argument(
@@ -4969,7 +4995,7 @@ def build_arg_parser():
     parser.add_argument(
         "--jimu-snap-released-piece-to-goal-if-valid",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=True,
         help="After physical release, snap the piece to the target only if the released pose is within tolerance and the snapped pose is collision-free.",
     )
     parser.add_argument("--jimu-release-pos-tol-m", type=float, default=0.010)
@@ -5104,13 +5130,13 @@ def build_arg_parser():
     parser.add_argument(
         "--jimu-exterior-wall-approach-mode",
         choices=["topdown", "outside", "topdown_then_outside", "outside_then_topdown"],
-        default="topdown",
+        default="outside",
         help="Deprecated alias for --jimu-wall-approach-mode.",
     )
     parser.add_argument(
         "--jimu-wall-approach-mode",
         choices=["topdown", "outside", "topdown_then_outside", "outside_then_topdown"],
-        default="topdown",
+        default="outside",
         help="Wall final-contact approach candidate order. topdown forces vertical lowering for every wall.",
     )
     parser.add_argument(
@@ -5128,7 +5154,7 @@ def build_arg_parser():
     parser.add_argument(
         "--jimu-wall-outside-approach-distance-m",
         type=float,
-        default=0.08,
+        default=0.06,
         help="Horizontal offset from the final wall pose for exterior-wall outside-in final contact.",
     )
     parser.add_argument(
@@ -5852,7 +5878,9 @@ def main():
         if _preparse_has_option("--goal-preview-only"):
             preview_args = parse_args()
             raise SystemExit(goal_preview_only_main(preview_args))
-        direct.main()
+        code = direct.main()
+        if isinstance(code, int) and code != 0:
+            raise SystemExit(code)
     finally:
         direct.targeted.base.capture_or_reuse_foundationpose_scene = original_capture
         direct._relocalize_active_target_after_empty_grasp = original_relocalize

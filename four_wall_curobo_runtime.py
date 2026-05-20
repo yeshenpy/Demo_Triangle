@@ -1544,6 +1544,18 @@ def build_arg_parser():
         help="Fail fast when winner-chain relation IK or fast transport fails.",
     )
     parser.add_argument(
+        "--jimu-fast-standard-profile",
+        action="store_true",
+        default=False,
+        help="Use a fast Jimu profile that disables broad fallback and allows only bounded fallback for hard row cap walls.",
+    )
+    parser.add_argument(
+        "--jimu-fast-standard-cap-fallback-candidates",
+        type=int,
+        default=2,
+        help="Maximum primary fallback place candidates for hard Jimu row cap walls in --jimu-fast-standard-profile.",
+    )
+    parser.add_argument(
         "--fast-chain-initial-grasp-winners",
         type=int,
         default=1,
@@ -5791,6 +5803,12 @@ def _render_current_target_object_goal_visual(
     rule,
     args,
 ) -> None:
+    if bool(getattr(args, "show_goal_preview", False)):
+        _hide_actor_quiet(getattr(demo, "_target_object_goal_visual_actor", None))
+        if not bool(getattr(demo, "_target_object_goal_visual_skipped_for_full_preview", False)):
+            demo._target_object_goal_visual_skipped_for_full_preview = True
+            print("[target_ghost] skipped per-piece target ghost because full goal preview is enabled")
+        return
     if rule is None:
         _hide_actor_quiet(getattr(demo, "_target_object_goal_visual_actor", None))
         return
@@ -11535,7 +11553,7 @@ def _jimu_wall_horizontal_approach_directions_world(source_name: str | None, pla
         direction = _normalize(direction)
         if direction is None:
             return []
-        return [direction.astype(np.float32)]
+        return [direction.astype(np.float32), (-direction).astype(np.float32)]
     except Exception:
         return []
 
@@ -11628,8 +11646,6 @@ def _jimu_exterior_wall_hover_variants(release_pose, place_plan_candidate, args,
     if mode in {"topdown", "vertical"}:
         add_topdown()
     elif mode in {"outside", "outward"}:
-        if is_cap_wall:
-            add_topdown()
         if is_exterior:
             add_outside()
         if not variants:
@@ -12184,6 +12200,73 @@ def _fast_chain_relation_ik_slots(args) -> int:
 
 def _fast_chain_allow_legacy_fallback(args) -> bool:
     return bool(getattr(args, "fast_chain_allow_legacy_fallback", False))
+
+
+def _jimu_fast_standard_profile(args) -> bool:
+    return bool(getattr(args, "jimu_fast_standard_profile", False))
+
+
+def _jimu_fast_standard_cap_fallback_allowed(source_name: str | None) -> bool:
+    if not source_name:
+        return False
+    name = str(source_name)
+    if "_wall_ext_" not in name:
+        return False
+    if not (name.endswith("_left_l1") or name.endswith("_right_l1")):
+        return False
+    match = re.search(r"_xp(?P<x>\d+)_zp(?P<z>-?\d+)_(?P<side>left|right)_l(?P<level>\d+)$", name)
+    if not match:
+        return False
+    if int(match.group("level")) != 1:
+        return False
+    return int(match.group("x")) >= 2
+
+
+def _jimu_fast_standard_cap_candidate_sort_key(source_name: str | None, candidate: dict) -> tuple:
+    source = str(source_name or "")
+    label = str(candidate.get("label", "") or "").lower()
+    side_match = re.search(r"_(left|right)_l\d+$", source)
+    side = side_match.group(1) if side_match else ""
+    yaw = _fast_chain_normalize_yaw_deg(_variant_yaw_deg_from_labels(candidate.get("variant_label"), candidate.get("label")))
+    preferred_yaw = -90.0 if side == "left" else 90.0 if side == "right" else yaw
+    if side == "left":
+        yaw_rank = 0 if _yaw_distance_deg(yaw, -90.0) <= 1.0 else 1 if _yaw_distance_deg(yaw, 90.0) <= 1.0 else 2
+    elif side == "right":
+        yaw_rank = 0 if _yaw_distance_deg(yaw, 90.0) <= 1.0 else 1 if _yaw_distance_deg(yaw, -90.0) <= 1.0 else 2
+    else:
+        yaw_rank = 0
+    flip_rank = 0 if "outside_approach_flip_60mm" in label else 1 if "outside_approach_flip" in label else 2
+    outside_rank = 0 if "outside_approach" in label else 1
+    hover_extra_rank = 0 if abs(float(candidate.get("hover_extra_height_m", 0.0) or 0.0)) <= 1e-6 else 1
+    return (
+        int(candidate.get("_jimu_success_priority_rank", 1) or 1),
+        yaw_rank,
+        flip_rank,
+        outside_rank,
+        _yaw_distance_deg(yaw, preferred_yaw),
+        hover_extra_rank,
+        _pre_place_screen_sort_key(candidate),
+    )
+
+
+def _select_jimu_fast_standard_cap_candidates(args, source_name: str | None, candidates, max_count: int, *, label: str) -> list:
+    ordered = sorted(
+        [dict(item) for item in list(candidates or [])],
+        key=lambda item: _jimu_fast_standard_cap_candidate_sort_key(source_name, item),
+    )
+    max_count = int(max_count)
+    if max_count > 0:
+        ordered = ordered[:max_count]
+    selected_labels = [str(item.get("label", "")) for item in ordered]
+    selected_yaws = [
+        int(round(_variant_yaw_deg_from_labels(item.get("variant_label"), item.get("label"))))
+        for item in ordered
+    ]
+    print(
+        f"[joint_search] {label} fast-standard cap selection kept {len(ordered)}/{len(list(candidates or []))} "
+        f"(yaw_deg={selected_yaws}, labels={selected_labels})"
+    )
+    return ordered
 
 
 def _raw_grasp_relation_sort_key(item, args, rule, source_name: str | None) -> tuple:
@@ -14171,6 +14254,30 @@ def _evaluate_joint_grasp_place_chains(
                 "[joint_search] shuazi: trying transport-proven tilted/shifted grasp relations first "
                 f"(order={after_labels})"
             )
+    if _jimu_fast_standard_profile(args) and _jimu_fast_standard_cap_fallback_allowed(source_name):
+        before_labels = [str(c.get("label", "?")) for c in grasp_candidates]
+
+        def cap_grasp_key(item: dict) -> tuple:
+            label = str(item.get("label", "") or "").lower()
+            if "grasp_direct_lift_20mm" in label:
+                rank = 0
+            elif "grasp_direct_lift_10mm" in label:
+                rank = 1
+            elif label.endswith("grasp_direct") or "grasp_direct_" not in label:
+                rank = 2
+            elif "tilt" in label:
+                rank = 4
+            else:
+                rank = 3
+            return rank, _raw_grasp_relation_sort_key(item, args, rule, source_name)
+
+        grasp_candidates.sort(key=cap_grasp_key)
+        after_labels = [str(c.get("label", "?")) for c in grasp_candidates]
+        if after_labels != before_labels:
+            print(
+                "[joint_search] Jimu fast-standard cap wall: trying previously successful direct-lift grasp "
+                f"relations first (order={after_labels})"
+            )
     if max_grasp_candidates > 0 and len(grasp_candidates) > max_grasp_candidates:
         if _is_fixed_tabletop_source(source_name) or source_name == "hongshupian":
             grasp_candidates = grasp_candidates[:max_grasp_candidates]
@@ -14351,6 +14458,10 @@ def _evaluate_joint_grasp_place_chains(
                     and bool(getattr(args, "fast_chain_screening", False))
                 )
                 fast_chain_legacy_fallback_allowed = _fast_chain_allow_legacy_fallback(args)
+                jimu_fast_standard = _jimu_fast_standard_profile(args) and _is_jimu_wall_source_name(source_name)
+                fast_standard_cap_fallback = (
+                    jimu_fast_standard and _jimu_fast_standard_cap_fallback_allowed(source_name)
+                )
                 place_modes_all = {
                     str(item.get("place_mode", "drop_place"))
                     for item in all_direct_place_candidates
@@ -14426,19 +14537,46 @@ def _evaluate_joint_grasp_place_chains(
                     max_place_candidates,
                     label=f"{grasp_label}_primary",
                 )
+                if jimu_fast_standard and fast_standard_cap_fallback:
+                    cap_limit = max(
+                        int(getattr(args, "jimu_fast_standard_cap_fallback_candidates", 2) or 0),
+                        0,
+                    )
+                    primary_candidates = _select_jimu_fast_standard_cap_candidates(
+                        args,
+                        source_name,
+                        all_direct_place_candidates,
+                        cap_limit,
+                        label=f"{grasp_label}_fast_standard_cap",
+                    )
                 preselected_pair_fast_gate = bool(preselected_fast_candidates) and bool(fast_candidates)
-                fixed_tabletop_fast_gate_blocks_primary = fixed_tabletop_fast_gate and bool(fast_candidates)
+                fixed_tabletop_fast_gate_blocks_primary = (
+                    fixed_tabletop_fast_gate
+                    and bool(fast_candidates)
+                    and (not fast_chain_legacy_fallback_allowed or (jimu_fast_standard and not fast_standard_cap_fallback))
+                )
                 primary_after_fast_fail = (
                     preselected_pair_fast_gate
                     and bool(getattr(args, "joint_search_primary_fallback_after_fast_ik_fail", True))
                     and fast_chain_legacy_fallback_allowed
+                    and not jimu_fast_standard
                 )
                 fast_gate_blocks_primary = (
                     fixed_tabletop_fast_gate_blocks_primary
-                    or (preselected_pair_fast_gate and not primary_after_fast_fail)
+                    or (preselected_pair_fast_gate and not primary_after_fast_fail and not fast_standard_cap_fallback)
                 )
                 if primary_candidates:
-                    if (
+                    if jimu_fast_standard and fast_standard_cap_fallback:
+                        print(
+                            f"[joint_search] {grasp_label}: fast-standard allows bounded cap-wall primary fallback "
+                            f"({len(primary_candidates)} candidate(s))"
+                        )
+                        candidate_passes.append(("fast_standard_cap", primary_candidates))
+                    elif jimu_fast_standard:
+                        print(
+                            f"[joint_search] {grasp_label}: fast-standard blocks broad primary fallback for {source_name}"
+                        )
+                    elif (
                         bool(getattr(args, "fast_chain_screening", False))
                         and not fast_chain_legacy_fallback_allowed
                         and (preselected_pair_fast_gate or fixed_tabletop_fast_gate)
@@ -14481,6 +14619,7 @@ def _evaluate_joint_grasp_place_chains(
                         candidate_passes.append(("primary", primary_candidates))
                 if (
                     fast_chain_legacy_fallback_allowed
+                    and not jimu_fast_standard
                     and
                     not fast_gate_blocks_primary
                     and max_place_candidates > 0
@@ -14498,7 +14637,11 @@ def _evaluate_joint_grasp_place_chains(
                         fallback_candidates = [item for item in expanded_candidates if id(item) not in primary_ids]
                         if fallback_candidates:
                             candidate_passes.append(("fallback", fallback_candidates))
-                if fast_chain_legacy_fallback_allowed and bool(getattr(args, "place_clearance_retry", True)):
+                if (
+                    fast_chain_legacy_fallback_allowed
+                    and not jimu_fast_standard
+                    and bool(getattr(args, "place_clearance_retry", True))
+                ):
                     candidate_passes.append(("clearance_retry", []))
 
                 safe_label = re.sub(r"[^A-Za-z0-9_]+", "_", grasp_label)[:48]
@@ -15987,6 +16130,8 @@ def run_targeted_place_episode_curobo_direct(
                     targeted._register_transport_attached_box(
                         demo,
                         args,
+                        show_visual=False,
+                        activate_payload_visual=bool(getattr(args, "teleport_attached_object_during_transport", True)),
                         T_tcp_obj_override=getattr(demo, "_transport_attached_T_tcp_obj", None),
                     )
                     if bool(getattr(args, "curobo_attach_object", True)):
@@ -16073,6 +16218,8 @@ def run_targeted_place_episode_curobo_direct(
     targeted._register_transport_attached_box(
         demo,
         args,
+        show_visual=False,
+        activate_payload_visual=bool(getattr(args, "teleport_attached_object_during_transport", True)),
         T_tcp_obj_override=getattr(demo, "_transport_attached_T_tcp_obj", None),
     )
 
@@ -16270,6 +16417,8 @@ def run_targeted_place_episode_curobo_direct(
             targeted._register_transport_attached_box(
                 demo,
                 args,
+                show_visual=False,
+                activate_payload_visual=bool(getattr(args, "teleport_attached_object_during_transport", True)),
                 T_tcp_obj_override=getattr(demo, "_transport_attached_T_tcp_obj", None),
             )
             if bool(getattr(args, "curobo_attach_object", True)):

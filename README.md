@@ -1,70 +1,186 @@
 # Beta Demo Fast v0.1
 
-This repository captures the `v0.1` Jimu wall-building snapshot that was validated locally on May 20, 2026 for the stable one-layer `2-floor` and `3-floor` room layouts.
+This repository contains the Jimu/RM75 fast-standard first-layer wall-building snapshot validated locally on May 20, 2026.
 
-The published code is based on the runtime snapshot used by the clean `r04-r06` validation runs, not the later `4-floor/5-floor` experimental working directory.
+The supported v0.1 targets are:
 
-## Included in v0.1
+- `layer1_two_room_row`: two connected floor cells, one shared wall, six exterior walls, `7` picked wall pieces.
+- `layer1_three_room_row`: three connected floor cells, two shared walls, eight exterior walls, `10` picked wall pieces.
 
-- Stable runtime snapshot for:
-  - `layer1_two_room_row`
-  - `layer1_three_room_row`
-- Core CuRobo / ManiSkill task code
-- Runtime config files:
-  - `RM75-B.curobo_with_tcp.urdf`
-  - `rm75.yml`
-  - `camera_extrinsic_opencv.npy`
-  - `jimu_9objects_default_sam6d.json`
-- Jimu tile asset:
-  - `red_jimu_tile_74x74x6p5.glb`
-  - `red_jimu_tile_74x74x6p5.glb.coacd.ply`
+The current default validation setup keeps these constraints:
 
-## External dependencies
+- Pieces are picked from the rear refill/source slot.
+- Shared walls are placed top-down.
+- Exterior/non-shared walls use horizontal side-push final contact.
+- Transparent goal preview remains visible and each completed goal is hidden after successful placement.
+- Released pieces are snapped to the goal only after passing the `5mm / 5deg` release check.
+- CuRobo collision planning, dense execution-path validation, and final geometry penetration checks remain enabled.
+- Scripted simulation fallback and direct set-pose success are disabled.
 
-This repo still expects your local CuRobo snapshot and portable ManiSkill asset tree.
+## Included Files
 
-Defaults:
-
-- `CUROBO_ROOT`
-  - `C:/Users/Administrator/Documents/New project/Beta_demo_v1_1/repro/curobo_snapshot`
-- `JIMU_PORTABLE_REPRO_DIR`
-  - `D:/Lite/jimu_four_wall_portable_full_bundle_20260517_232909/Beta_demo-codex-v0.9/jimu_portable_repro`
-
-Optional overrides:
-
-```powershell
-$env:CUROBO_ROOT="C:\\path\\to\\curobo_snapshot"
-$env:JIMU_PORTABLE_REPRO_DIR="D:\\path\\to\\jimu_portable_repro"
-$env:JIMU_PYTHON="D:\\MiniConda\\envs\\sim2real-curobo\\python.exe"
-```
-
-## Main entrypoints
+Core runtime:
 
 - `run_four_wall.py`
-  - Main launcher for a single structure run
-- `run_jimu_timing_experiments.py`
-  - Repeat timing runs and store logs under `runs/logs/`
-- `analyze_jimu_timing.py`
-  - Summarize timing logs
+- `four_wall_task.py`
+- `four_wall_curobo_runtime.py`
+- `motion_runtime.py`
+- `curobo_utils.py`
+- `targeted_runtime.py`
+- `targeted_curobo_runtime.py`
+- `foundationpose_bridge.py`
+- `grasp_planner.py`
+- `fixed_scene_provider.py`
+- `sam6d_pose_provider.py`
 
-## Example commands
+Jimu structure and geometry files:
 
-Two-floor no-render timing run:
+- `jimu_specs.py`
+- `jimu_structures.py`
+- `jimu_place_rules.py`
+- `build_order.py`
+- `validate_jimu_structures.py`
+
+Required local assets/configs committed in this repo:
+
+- `red_jimu_tile_74x74x6p5.glb`
+- `red_jimu_tile_74x74x6p5.glb.coacd.ply`
+- `RM75-B.curobo_with_tcp.urdf`
+- `rm75.yml`
+- `rm75_rough.yml`
+- `camera_extrinsic_opencv.npy`
+- `jimu_9objects_default_sam6d.json`
+
+## External Dependencies
+
+The repo expects the local CuRobo environment and the portable ManiSkill/RM75 asset tree to be present.
+
+Default paths used by the launcher:
 
 ```powershell
-python .\run_jimu_timing_experiments.py --variant success_priority_cache --structures two_floor --repeats 3 --start-repeat 4
+D:\MiniConda\envs\sim2real-curobo\python.exe
+C:\Users\Administrator\Documents\New project\Beta_demo_v1_1\repro\curobo_snapshot
+D:\Lite\jimu_four_wall_portable_full_bundle_20260517_232909\Beta_demo-codex-v0.9\jimu_portable_repro
 ```
 
-Three-floor no-render timing run:
+You can override them with environment variables:
 
 ```powershell
-python .\run_jimu_timing_experiments.py --variant success_priority_cache --structures three_floor --repeats 3 --start-repeat 4
+$env:JIMU_PYTHON="D:\MiniConda\envs\sim2real-curobo\python.exe"
+$env:CUROBO_ROOT="C:\path\to\curobo_snapshot"
+$env:JIMU_PORTABLE_REPRO_DIR="D:\path\to\jimu_portable_repro"
 ```
 
-Single interactive playback:
+## Run 2-Floor
+
+No-video timing/validation command:
 
 ```powershell
-python .\run_four_wall.py --run-name layer1_two_room_row_human --structure-preset layer1_two_room_row --render-mode human --sim-motion-mode playback --show-goal-preview --goal-preview-alpha 0.2
+D:\MiniConda\envs\sim2real-curobo\python.exe .\run_four_wall.py `
+  --python D:\MiniConda\envs\sim2real-curobo\python.exe `
+  --run-name v0_1_two_floor_y000 `
+  --structure-preset layer1_two_room_row `
+  --target-floor-xy 0.075 0.000 `
+  --preplace-room-floors `
+  --jimu-wall-cycle-filter all `
+  --jimu-fast-standard-profile `
+  --case-timeout-s 200 `
+  --jimu-build-order shared_first_far_to_near `
+  --jimu-access-preserving-order `
+  --jimu-wall-approach-mode outside `
+  --jimu-exterior-wall-approach-mode outside `
+  --render-mode none `
+  --sim-motion-mode playback `
+  --sim-motion-playback-sleep 0.0 `
+  --sim-motion-playback-hold-steps 0 `
+  --sim-motion-playback-goal-hold-max-steps 0 `
+  --sim-motion-render-sync-every-n 0 `
+  --show-goal-preview `
+  --goal-preview-alpha 0.2 `
+  --goal-preview-color 1.0 1.0 1.0 `
+  --jimu-release-pos-tol-m 0.005 `
+  --jimu-release-rot-tol-deg 5.0 `
+  --jimu-snap-released-piece-to-goal-if-valid `
+  --jimu-final-state-collision-check `
+  --no-jimu-pin-released-piece-to-goal `
+  --no-scripted-sim-fallback
 ```
 
-Validation summary for the published snapshot is in `docs/v0.1_validation.md`.
+## Run 3-Floor
+
+No-video timing/validation command:
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\run_four_wall.py `
+  --python D:\MiniConda\envs\sim2real-curobo\python.exe `
+  --run-name v0_1_three_floor_y000 `
+  --structure-preset layer1_three_room_row `
+  --target-floor-xy 0.075 0.000 `
+  --preplace-room-floors `
+  --jimu-wall-cycle-filter all `
+  --jimu-fast-standard-profile `
+  --case-timeout-s 200 `
+  --jimu-build-order shared_first_far_to_near `
+  --jimu-access-preserving-order `
+  --jimu-wall-approach-mode outside `
+  --jimu-exterior-wall-approach-mode outside `
+  --render-mode none `
+  --sim-motion-mode playback `
+  --sim-motion-playback-sleep 0.0 `
+  --sim-motion-playback-hold-steps 0 `
+  --sim-motion-playback-goal-hold-max-steps 0 `
+  --sim-motion-render-sync-every-n 0 `
+  --show-goal-preview `
+  --goal-preview-alpha 0.2 `
+  --goal-preview-color 1.0 1.0 1.0 `
+  --jimu-release-pos-tol-m 0.005 `
+  --jimu-release-rot-tol-deg 5.0 `
+  --jimu-snap-released-piece-to-goal-if-valid `
+  --jimu-final-state-collision-check `
+  --no-jimu-pin-released-piece-to-goal `
+  --no-scripted-sim-fallback
+```
+
+To test floor-position perturbations, change only the second value in `--target-floor-xy 0.075 <y>` to `-0.030`, `0.000`, or `0.030`.
+
+## Video Capture
+
+Add these arguments to either command to save an env-rendered step-frame video:
+
+```powershell
+--record-sim-motion-video `
+--video-render-mode rgb_array `
+--sim-motion-video-path C:\codex_media\jimu\v0_1_example.mp4 `
+--sim-motion-video-fps 30 `
+--sim-motion-video-every-n 4 `
+--sim-motion-video-initial-frames 12
+```
+
+Videos are generated from `env.render()` / RGB frames and then stitched into mp4. They are not desktop recordings.
+
+## Validation Summary
+
+Latest local validation, May 20, 2026:
+
+| Structure | y offset | Success | Release checks | Final penetration | No-video elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `layer1_two_room_row` | `-0.030` | `7/7` | `7 OK / 0 FAIL` | `0` | `129.95s` |
+| `layer1_two_room_row` | `0.000` | `7/7` | `7 OK / 0 FAIL` | `0` | `117.85s` |
+| `layer1_two_room_row` | `0.030` | `7/7` | `7 OK / 0 FAIL` | `0` | `124.18s` |
+| `layer1_three_room_row` | `-0.030` | `10/10` | `10 OK / 0 FAIL` | `0` | `190.7s` |
+| `layer1_three_room_row` | `0.000` | `10/10` | `10 OK / 0 FAIL` | `0` | `183.31s` |
+| `layer1_three_room_row` | `0.030` | `10/10` | `10 OK / 0 FAIL` | `0` | `180.96s` |
+
+Aggregate:
+
+- `2-floor`: `3/3`, mean no-video elapsed about `124.0s`.
+- `3-floor`: `3/3`, mean no-video elapsed about `185.0s`.
+- All six runs: `release-pose FAIL = 0`, `penetration_violations = 0`.
+
+Process collision evidence for the six video runs:
+
+- `place_hover_release_pre_execute_validate`: all recorded checks passed.
+- `post_place_clearance_pre_execute_validate`: all recorded checks passed.
+- Candidate-level CuRobo failures may appear in logs, but failed candidates were not selected for execution.
+
+More details are in `docs/v0.1_validation.md`.
