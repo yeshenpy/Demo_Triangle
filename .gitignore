@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.curobo_torch_extensions/
+runs/

@@ -1,0 +1,5919 @@
+#!/usr/bin/env python3
+"""Jimu four-wall entrypoint."""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import importlib
+import importlib.util
+import os
+import random
+import re
+import sys
+import threading
+import time
+import types
+import imageio.v2 as imageio
+from contextlib import contextmanager
+from dataclasses import dataclass
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import trimesh
+from PIL import Image
+from transforms3d.euler import euler2mat, mat2euler
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _preparse_lerobot_root() -> Path | None:
+    argv = list(sys.argv[1:])
+    for idx, item in enumerate(argv):
+        if item == "--lerobot-root" and idx + 1 < len(argv):
+            return Path(argv[idx + 1]).expanduser()
+        if item.startswith("--lerobot-root="):
+            return Path(item.split("=", 1)[1]).expanduser()
+    env_root = os.environ.get("LEROBOT_ROOT")
+    if env_root:
+        return Path(env_root).expanduser()
+    return None
+
+
+def _find_lerobot_root() -> Path:
+    explicit = _preparse_lerobot_root()
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    candidates.extend([SCRIPT_DIR, SCRIPT_DIR.parent, Path.cwd(), Path.cwd().parent])
+    candidates.extend(SCRIPT_DIR.parents)
+    candidates.extend(Path.cwd().parents)
+    seen: set[Path] = set()
+    for candidate in candidates:
+        candidate = candidate.expanduser().resolve()
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if (candidate / "four_wall_task.py").exists():
+            return candidate
+        if (candidate / "pick_jiaobang").is_dir():
+            return candidate
+    checked = ", ".join(str(path) for path in list(seen)[:8])
+    raise FileNotFoundError(
+        "Cannot find Jimu four-wall source root. "
+        "Pass --lerobot-root /path/to/Final_Lite "
+        f"or set LEROBOT_ROOT. checked={checked}"
+    )
+
+
+REPO_ROOT = _find_lerobot_root()
+RUNTIME_SOURCE_DIR = REPO_ROOT if (REPO_ROOT / "four_wall_task.py").exists() else REPO_ROOT / "pick_jiaobang"
+if str(RUNTIME_SOURCE_DIR) not in sys.path:
+    sys.path.insert(0, str(RUNTIME_SOURCE_DIR))
+
+import jimu_structures  # noqa: E402
+import build_order  # noqa: E402
+import jimu_specs as object_specs  # noqa: E402
+import jimu_place_rules as place_rules  # noqa: E402
+import four_wall_curobo_runtime as direct  # noqa: E402
+import fixed_scene_provider as direct_sam6d  # noqa: E402
+
+
+JIMU_PROVIDER_OBJECT_NAME = "red_bricks_cube"
+JIMU_FLOOR_ROLE = "floor"
+JIMU_FIRST_LAYER_ROLES = ("right_wall", "back_wall", "left_wall", "front_wall")
+JIMU_SECOND_LAYER_ROLES = ("right_second_wall", "back_second_wall", "left_second_wall", "front_second_wall")
+JIMU_PICK_ROLES = (*JIMU_FIRST_LAYER_ROLES, *JIMU_SECOND_LAYER_ROLES)
+JIMU_SCENE_ROLES = (JIMU_FLOOR_ROLE, *JIMU_PICK_ROLES)
+LEGACY_JIMU_STRUCTURE_PRESETS = ("two_room_first_layer", "tower_two_layer", "two_room_two_layer", "tower_three_layer")
+JIMU_STRUCTURE_PRESET_CHOICES = (
+    "four_wall",
+    *jimu_structures.STRUCTURE_PRESET_CHOICES,
+    jimu_structures.CUSTOM_ROOM_GRID_PRESET,
+    *LEGACY_JIMU_STRUCTURE_PRESETS,
+)
+PORTABLE_REPRO_DIR = Path(os.environ.get("JIMU_PORTABLE_REPRO_DIR", str(SCRIPT_DIR))).expanduser()
+PORTABLE_DEFAULT_SCENE_JSON = SCRIPT_DIR / "jimu_9objects_default_sam6d.json"
+PORTABLE_DEFAULT_METRIC_MESH_FILE = SCRIPT_DIR / "red_jimu_tile_74x74x6p5.glb"
+PORTABLE_DEFAULT_MESH_FILE = SCRIPT_DIR / "red_jimu_cube.glb"
+PORTABLE_LEROBOT_SIM2REAL_ROOT = REPO_ROOT / "lerobot-sim2real"
+PORTABLE_CAMERA_EXTRINSIC = REPO_ROOT / "rm75_pick_place_app" / "assets" / "calibration" / "camera_extrinsic_opencv.npy"
+PORTABLE_MANISKILL_ROOT = PORTABLE_REPRO_DIR / "maniskill_env" / "mani_skill"
+PORTABLE_MANISKILL_ROBOTS_DIR = PORTABLE_MANISKILL_ROOT / "agents" / "robots"
+PORTABLE_MANISKILL_DT_DIR = PORTABLE_MANISKILL_ROOT / "envs" / "tasks" / "digital_twins"
+PORTABLE_MANISKILL_PICK_TASK = (
+    PORTABLE_MANISKILL_DT_DIR / "so101_arm_with_two_cameras" / "pick_jiaobang.py"
+)
+PORTABLE_MANISKILL_RM75_URDF = (
+    PORTABLE_MANISKILL_ROOT / "assets" / "robots" / "RM75_gripper" / "RM75-B" / "urdf" / "RM75-B.urdf"
+)
+PORTABLE_MANISKILL_RM75_PLANNING_URDF = PORTABLE_MANISKILL_RM75_URDF.with_name("RM75-B.planning.tiny.urdf")
+PORTABLE_MANISKILL_RM75_SRDF = PORTABLE_MANISKILL_RM75_URDF.with_name("RM75-B.permissive.srdf")
+DEFAULT_JIMU_MESH_EXTENTS_M = np.asarray([0.100058, 0.013194, 0.088722], dtype=np.float32)
+DEFAULT_JIMU_CAD_TO_SIM_RPY_DEG = (90.0, 0.0, 0.0)
+_JIMU_SECOND_LAYER_PARENT = {
+    "right_second_wall": "right_wall",
+    "back_second_wall": "back_wall",
+    "left_second_wall": "left_wall",
+    "front_second_wall": "front_wall",
+}
+_JIMU_RUNTIME_CONTEXT = threading.local()
+_ORIGINAL_TARGETED_BUILD_PLACE_PLAN_VARIANTS = None
+_ORIGINAL_FAST_CHAIN_RANK_PAIRED_RELATION_CANDIDATES = None
+_ORIGINAL_FAST_CHAIN_RELATION_MATCH_KEY = None
+_ORIGINAL_EVALUATE_CUROBO_POSE_CANDIDATES_MULTI_START = None
+_ORIGINAL_COPY_LAST_CANDIDATE_COUNTS_TO_PROFILE = None
+_ORIGINAL_PROFILE_PLAN_TO_JOINT_STATE = None
+_ORIGINAL_PROFILE_PLAN_GOALSET_TO_POSES = None
+_ORIGINAL_PROFILE_PLAN_BATCH_START_GOAL_PAIRS = None
+_ORIGINAL_ATTACH_TRANSPORT_PAYLOAD_TO_CUROBO = None
+_ORIGINAL_PROFILE_STAGE = None
+_ORIGINAL_EXECUTE_POSE_PATH_STAGE = None
+_ORIGINAL_REALMAN_SET_GRIPPER = None
+_ORIGINAL_SYNC_DEMO_GRIPPER_STATE = None
+_ORIGINAL_SELECT_RANDOM_CYCLE_TARGET = None
+_ORIGINAL_DERIVE_CYCLE_OBSTACLE_NAMES = None
+_ORIGINAL_SINGLE_SCENE_ACTIVATE_OBJECT = None
+_ORIGINAL_CACHE_SUCCESSFULLY_PLACED_OBJECT_WORLD_POSE = None
+_ORIGINAL_RECORD_PLACED_POSE_PREDICTION_ERROR = None
+_ORIGINAL_SETTLE_RELEASED_ACTIVE_OBJECT_FOR_SCENE_CACHE = None
+_JIMU_LAST_SCENE_CAPTURE_CACHE: dict | None = None
+_JIMU_SCALED_EXTENTS_CACHE: np.ndarray | None = None
+JIMU_THIRD_LAYER_Z_GAP_SCALE = 0.70
+_JIMU_WALL_BOTTOM_CLEARANCE_M = 0.003
+_JIMU_WALL_SIDE_CLEARANCE_M = 0.0
+
+
+@dataclass(frozen=True)
+class JimuRoleSpec:
+    name: str
+    target_name: str
+    local_pose: place_rules.LocalPoseSpec
+    layer: int
+    order: int = 0
+
+
+@dataclass(frozen=True)
+class JimuStructureSpec:
+    name: str
+    pick_roles: tuple[str, ...]
+    scene_roles: tuple[str, ...]
+    role_specs: dict[str, JimuRoleSpec]
+    first_layer_roles: tuple[str, ...]
+
+
+_ACTIVE_JIMU_STRUCTURE: JimuStructureSpec | None = None
+
+
+def _split_names(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = [value]
+    else:
+        raw_items = list(value)
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for part in str(item).replace(",", " ").split():
+            name = direct.curobo_wrapper.normalize_object_name(part)
+            if name is None or name in seen:
+                continue
+            seen.add(name)
+            result.append(name)
+    return result
+
+
+def _argv_has_option(option_name: str) -> bool:
+    prefix = f"{option_name}="
+    return any(arg == option_name or str(arg).startswith(prefix) for arg in sys.argv[1:])
+
+
+def _prepend_package_path(package: Any, path: Path) -> None:
+    if not path.exists() or not hasattr(package, "__path__"):
+        return
+    path_str = str(path)
+    existing = [str(item) for item in list(package.__path__)]
+    existing = [item for item in existing if item != path_str]
+    new_paths = [path_str, *existing]
+    try:
+        package.__path__[:] = new_paths
+    except Exception:
+        package.__path__ = new_paths
+
+
+def install_portable_maniskill_env(enabled: bool = True) -> bool:
+    if not enabled:
+        return False
+    if not PORTABLE_MANISKILL_PICK_TASK.exists():
+        print(f"[jimu config] portable ManiSkill env not found: {PORTABLE_MANISKILL_PICK_TASK}")
+        return False
+
+    try:
+        import gymnasium as gym
+        import mani_skill.agents.robots as robots_pkg
+        import mani_skill.envs.tasks.digital_twins as dt_pkg
+    except Exception as exc:
+        print(f"[jimu config] failed to import ManiSkill packages before portable env install: {exc}")
+        return False
+
+    _prepend_package_path(robots_pkg, PORTABLE_MANISKILL_ROBOTS_DIR)
+    _prepend_package_path(dt_pkg, PORTABLE_MANISKILL_DT_DIR)
+
+    for module_name in (
+        "mani_skill.agents.robots.realman.realman_with_gripper",
+        "mani_skill.agents.robots.realman",
+    ):
+        module = sys.modules.get(module_name)
+        module_file = Path(str(getattr(module, "__file__", "") or "")).expanduser()
+        if module is not None and PORTABLE_MANISKILL_ROOT not in module_file.parents:
+            sys.modules.pop(module_name, None)
+    if hasattr(robots_pkg, "realman"):
+        try:
+            delattr(robots_pkg, "realman")
+        except Exception:
+            pass
+
+    importlib.import_module("mani_skill.agents.robots.realman")
+
+    module_name = "jimu_portable_pick_jiaobang_env"
+    sys.modules.pop(module_name, None)
+    spec = importlib.util.spec_from_file_location(module_name, PORTABLE_MANISKILL_PICK_TASK)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load portable ManiSkill env spec: {PORTABLE_MANISKILL_PICK_TASK}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+
+    if "Two_finger_PickJiaobang-v1" not in gym.envs.registry:
+        raise RuntimeError("portable ManiSkill task did not register Two_finger_PickJiaobang-v1")
+    print(f"[jimu config] portable ManiSkill task registered: {PORTABLE_MANISKILL_PICK_TASK}")
+    if PORTABLE_MANISKILL_RM75_URDF.exists():
+        print(f"[jimu config] portable RM75 asset: {PORTABLE_MANISKILL_RM75_URDF}")
+    else:
+        print("[jimu config] portable RM75 asset missing; falling back to ManiSkill ASSET_DIR")
+    return True
+
+
+def _default_pick_roles_for_layers(layers: str | None) -> list[str]:
+    structure = get_active_jimu_structure()
+    if structure.name != "four_wall":
+        return list(structure.pick_roles)
+    mode = str(layers or "two").strip().lower()
+    if mode in {"1", "first", "first_layer", "one"}:
+        return list(JIMU_FIRST_LAYER_ROLES)
+    if mode in {"2", "two", "second", "two_layers", "full"}:
+        return list(JIMU_PICK_ROLES)
+    raise ValueError(f"invalid Jimu layer mode: {layers!r}")
+
+
+def _default_scene_roles_for_layers(layers: str | None) -> list[str]:
+    structure = get_active_jimu_structure()
+    if structure.name != "four_wall":
+        return list(structure.scene_roles)
+    return [JIMU_FLOOR_ROLE, *_default_pick_roles_for_layers(layers)]
+
+
+def _jimu_all_pick_roles() -> tuple[str, ...]:
+    return tuple(get_active_jimu_structure().pick_roles)
+
+
+def _jimu_all_scene_roles() -> tuple[str, ...]:
+    return tuple(get_active_jimu_structure().scene_roles)
+
+
+def _jimu_first_layer_roles() -> tuple[str, ...]:
+    return tuple(get_active_jimu_structure().first_layer_roles)
+
+
+def _is_jimu_role_placed(scene_capture_cache: dict | None, role: str) -> bool:
+    try:
+        return bool(direct.targeted._is_cached_scene_object_placed(scene_capture_cache, role))
+    except Exception:
+        objects = scene_capture_cache.get("objects") if isinstance(scene_capture_cache, dict) else None
+        entry = objects.get(role) if isinstance(objects, dict) else None
+        return isinstance(entry, dict) and bool(entry.get("placed", False))
+
+
+def _jimu_layer_filtered_target_pool(
+    base_args: argparse.Namespace,
+    pool: list[str],
+    scene_capture_cache: dict | None,
+) -> tuple[list[str], list[str]]:
+    if not bool(getattr(base_args, "jimu_enforce_layer_order", True)):
+        return pool, []
+    normalized_pool = [
+        direct.curobo_wrapper.normalize_object_name(item)
+        for item in list(pool or [])
+    ]
+    normalized_pool = [item for item in normalized_pool if item is not None]
+    pick_role_set = set(_jimu_all_pick_roles())
+    first_layer_roles = _jimu_first_layer_roles()
+    if not any(role in pick_role_set for role in normalized_pool):
+        return pool, []
+
+    pool_set = set(normalized_pool)
+    pending_first_layer = [
+        role
+        for role in first_layer_roles
+        if role in pool_set and not _is_jimu_role_placed(scene_capture_cache, role)
+    ]
+    if not pending_first_layer:
+        return pool, []
+    allowed = set(pending_first_layer)
+    return [role for role in normalized_pool if role in allowed], pending_first_layer
+
+
+def _jimu_role_dependency_map(
+    structure: JimuStructureSpec,
+    args: argparse.Namespace | None = None,
+) -> dict[str, tuple[str, ...]]:
+    return {node.role: node.dependencies for node in _jimu_build_order_nodes(structure, args)}
+
+
+def _jimu_first_ready_ordered_target(
+    structure: JimuStructureSpec,
+    pool: list[str],
+    scene_capture_cache: dict | None,
+    args: argparse.Namespace | None = None,
+    blocked_roles: set[str] | None = None,
+) -> tuple[str | None, str | None]:
+    pool_set = set(pool)
+    blocked = set(blocked_roles or set())
+    dependency_map = _jimu_role_dependency_map(structure, args)
+    for role in structure.pick_roles:
+        if role in blocked or role not in pool_set or _is_jimu_role_placed(scene_capture_cache, role):
+            continue
+        deps = dependency_map.get(role, ())
+        missing = [
+            dep
+            for dep in deps
+            if dep != JIMU_FLOOR_ROLE
+            and dep in structure.role_specs
+            and dep in pool_set
+            and not _is_jimu_role_placed(scene_capture_cache, dep)
+        ]
+        if missing:
+            return None, f"{role} is blocked by unplaced dependencies {missing}"
+        return role, None
+    return None, "no ordered Jimu target remains in the current layer"
+
+
+def select_random_cycle_target_jimu_layered(
+    base_args,
+    cycle_object_sequence,
+    scene_capture_cache,
+    available_rule_names,
+    failed_targets_this_cycle: set[str],
+    deferred_failed_targets: set[str] | None,
+    cycle_idx: int,
+) -> tuple[str | None, list[str], list[str]]:
+    original = _ORIGINAL_SELECT_RANDOM_CYCLE_TARGET
+    if original is None:
+        return None, [], []
+    if not bool(getattr(base_args, "jimu_enforce_layer_order", True)):
+        return original(
+            base_args,
+            cycle_object_sequence,
+            scene_capture_cache,
+            available_rule_names,
+            failed_targets_this_cycle,
+            deferred_failed_targets,
+            cycle_idx,
+        )
+    pool = direct.targeted._random_target_pool_for_cycle(
+        base_args,
+        cycle_object_sequence,
+        scene_capture_cache,
+        available_rule_names,
+        cycle_idx,
+    )
+    gated_pool, pending_first_layer = _jimu_layer_filtered_target_pool(base_args, pool, scene_capture_cache)
+    if not pending_first_layer:
+        return original(
+            base_args,
+            cycle_object_sequence,
+            scene_capture_cache,
+            available_rule_names,
+            failed_targets_this_cycle,
+            deferred_failed_targets,
+            cycle_idx,
+        )
+
+    structure = get_active_jimu_structure()
+    failed = set(failed_targets_this_cycle or set())
+    deferred = set(deferred_failed_targets or set())
+    ordered_target, block_reason = _jimu_first_ready_ordered_target(
+        structure,
+        gated_pool,
+        scene_capture_cache,
+        base_args,
+        blocked_roles=failed,
+    )
+    if ordered_target is None:
+        print(f"[jimu-order] no dependency-ready first-layer target: {block_reason}")
+        return None, gated_pool, []
+
+    if ordered_target in failed:
+        print(
+            "[jimu-order] ordered first-layer target is blocked by planning failure; "
+            f"target={ordered_target}, pending_first_layer={pending_first_layer}, "
+            f"failed_this_cycle={sorted(failed)}, deferred_failed={sorted(deferred)}"
+        )
+        return None, gated_pool, []
+
+    selected = ordered_target
+    candidates = [ordered_target]
+    print(
+        "[jimu-order] holding second layer until first layer is complete; using deterministic order: "
+        f"pending_first_layer={pending_first_layer}, candidates={candidates}, selected={selected}"
+    )
+    return selected, gated_pool, candidates
+
+
+def derive_cycle_obstacle_names_jimu_source_stack(
+    base_args,
+    cycle_idx: int,
+    selected_name: str,
+    cycle_object_sequence,
+    cached_scene_names,
+) -> list[str]:
+    original = _ORIGINAL_DERIVE_CYCLE_OBSTACLE_NAMES
+    if original is None:
+        return []
+    selected_name = direct.curobo_wrapper.normalize_object_name(selected_name)
+    structure = get_active_jimu_structure()
+    if structure.name == "four_wall" or not bool(getattr(base_args, "jimu_source_stack_mode", True)):
+        return original(base_args, cycle_idx, selected_name, cycle_object_sequence, cached_scene_names)
+
+    tracked_scene_names = _split_names(getattr(base_args, "tracked_scene_object_names", []) or [])
+    explicit_names = _split_names(getattr(base_args, "selected_obstacle_object_names", []) or [])
+    current_rule_target_names = _split_names(direct.targeted.get_required_place_target_names([selected_name]))
+    selected_layer = _jimu_structure_layer(selected_name)
+    cached_objects = {}
+    scene_capture_cache = getattr(base_args, "_jimu_scene_capture_cache", None)
+    if not isinstance(scene_capture_cache, dict):
+        scene_capture_cache = _JIMU_LAST_SCENE_CAPTURE_CACHE
+    if isinstance(scene_capture_cache, dict):
+        cached_objects = scene_capture_cache.get("objects") or {}
+    placed_names: list[str] = []
+    if isinstance(cached_objects, dict):
+        selected_group = _jimu_structure_group_name(selected_name)
+        required_set = set(current_rule_target_names)
+        for raw_name, entry in cached_objects.items():
+            name = direct.curobo_wrapper.normalize_object_name(raw_name)
+            if name is None or name == selected_name or name not in structure.role_specs:
+                continue
+            if _jimu_structure_group_name(name) != selected_group:
+                continue
+            if selected_layer >= 3 and name not in required_set:
+                continue
+            if isinstance(entry, dict) and bool(entry.get("placed", False)):
+                placed_names.append(name)
+    return direct.targeted._dedupe_names(explicit_names + tracked_scene_names + current_rule_target_names + placed_names)
+
+
+def _is_complex_source_stack_mode(args: argparse.Namespace | None) -> bool:
+    structure = get_active_jimu_structure()
+    return structure.name != "four_wall" and bool(getattr(args, "jimu_source_stack_mode", True))
+
+
+def _jimu_structure_group_name(role: str | None) -> str:
+    name = str(direct.curobo_wrapper.normalize_object_name(role) or role or "")
+    if "_wall_" in name:
+        return name.split("_wall_", 1)[0]
+    if "_floor_" in name:
+        return name.split("_floor_", 1)[0]
+    match = re.match(r"^(?P<group>.+)_l\d+_[^_]+$", name)
+    if match:
+        return str(match.group("group"))
+    if name.startswith("tower_"):
+        return "tower"
+    return name
+
+
+def _jimu_structure_layer(role: str | None) -> int:
+    name = str(direct.curobo_wrapper.normalize_object_name(role) or role or "")
+    match = re.search(r"_l(?P<layer>\d+)(?:_|$)", name)
+    if match:
+        return int(match.group("layer"))
+    match = re.match(r"^.+_l(?P<layer>\d+)_[^_]+$", name)
+    if not match:
+        return 0
+    return int(match.group("layer"))
+
+
+def _jimu_scripted_sim_fallback_enabled(args: argparse.Namespace | None) -> bool:
+    return (
+        bool(getattr(args, "jimu_scripted_sim_fallback", False))
+        and bool(getattr(args, "jimu_source_stack_mode", True))
+        and get_active_jimu_structure().name != "four_wall"
+        and not bool(getattr(args, "execute_real", False))
+    )
+
+
+def _jimu_step_env(demo, bridge_mod, args, *, repeats: int = 1) -> None:
+    for _ in range(max(int(repeats), 1)):
+        try:
+            demo.env.step(np.asarray(demo.env.action_space.sample()) * 0.0)
+        except Exception:
+            pass
+        if getattr(args, "render_mode", None) == "human":
+            try:
+                bridge_mod.render_preview(demo.env, repeats=1)
+            except Exception:
+                pass
+        record_frame = getattr(direct.targeted.base, "record_sim_video_frame", None)
+        if callable(record_frame):
+            try:
+                record_frame(demo, args, "jimu_step", force=False)
+            except Exception:
+                pass
+
+
+def _jimu_set_active_actor_pose_from_matrix(demo, T_world_obj: np.ndarray) -> bool:
+    actor = getattr(getattr(demo, "base_env", None), "obj", None)
+    if actor is None:
+        return False
+    T_world_obj = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+    pos = T_world_obj[:3, 3].astype(np.float32)
+    quat = direct.targeted.base.bridge_mod_mat2quat(T_world_obj[:3, :3]).astype(np.float32)
+    actor.set_pose(direct.targeted.Pose.create_from_pq(p=pos, q=quat))
+    try:
+        direct._single_scene_zero_actor_velocity(actor)
+    except Exception:
+        pass
+    demo._frozen_active_object_pose = (pos.copy(), quat.copy())
+    return True
+
+
+def _jimu_scripted_safe_travel_z(scene_capture_cache: dict | None, T_source: np.ndarray, T_target: np.ndarray) -> float:
+    extents = _load_scaled_jimu_extents()
+    object_clearance = float(max(extents[0], extents[2]) + 0.08)
+    max_z = float(max(np.asarray(T_source, dtype=np.float32).reshape(4, 4)[2, 3], np.asarray(T_target, dtype=np.float32).reshape(4, 4)[2, 3]))
+    if isinstance(scene_capture_cache, dict):
+        objects = scene_capture_cache.get("objects")
+        if isinstance(objects, dict):
+            for entry in objects.values():
+                if not isinstance(entry, dict) or not bool(entry.get("placed", False)):
+                    continue
+                value = entry.get("T_world_obj")
+                if value is None:
+                    continue
+                try:
+                    max_z = max(max_z, float(np.asarray(value, dtype=np.float32).reshape(4, 4)[2, 3]))
+                except Exception:
+                    continue
+    return float(max(max_z + object_clearance, 0.32))
+
+
+def _jimu_scripted_floor_pose_from_cache(scene_capture_cache: dict | None) -> np.ndarray | None:
+    if not isinstance(scene_capture_cache, dict):
+        return None
+    objects = scene_capture_cache.get("objects")
+    if not isinstance(objects, dict):
+        return None
+    floor_entry = objects.get(JIMU_FLOOR_ROLE)
+    if isinstance(floor_entry, dict) and floor_entry.get("T_world_obj") is not None:
+        try:
+            return np.asarray(floor_entry["T_world_obj"], dtype=np.float32).reshape(4, 4).copy()
+        except Exception:
+            pass
+    structure = get_active_jimu_structure()
+    for placed_name, entry in objects.items():
+        if not isinstance(entry, dict) or not bool(entry.get("placed", False)) or entry.get("T_world_obj") is None:
+            continue
+        spec = structure.role_specs.get(str(placed_name))
+        if spec is None or int(spec.layer) != 1:
+            continue
+        try:
+            T_world_wall = np.asarray(entry["T_world_obj"], dtype=np.float32).reshape(4, 4)
+            T_floor_wall = _jimu_local_pose_matrix(spec.local_pose)
+            return (T_world_wall @ np.linalg.inv(T_floor_wall).astype(np.float32)).astype(np.float32)
+        except Exception:
+            continue
+    return None
+
+
+def _jimu_scripted_target_pose(scene_capture_cache: dict | None, selected_name: str) -> np.ndarray | None:
+    structure = get_active_jimu_structure()
+    spec = structure.role_specs.get(selected_name)
+    if spec is None or not isinstance(scene_capture_cache, dict):
+        return None
+    objects = scene_capture_cache.get("objects")
+    if not isinstance(objects, dict):
+        return None
+    target_entry = objects.get(direct.curobo_wrapper.normalize_object_name(spec.target_name))
+    if (
+        (not isinstance(target_entry, dict) or target_entry.get("T_world_obj") is None)
+        and spec.target_name == JIMU_FLOOR_ROLE
+    ):
+        T_world_floor = _jimu_scripted_floor_pose_from_cache(scene_capture_cache)
+        if T_world_floor is not None:
+            T_floor_obj = direct.targeted._local_pose_spec_to_matrix(spec.local_pose)
+            return (T_world_floor @ T_floor_obj).astype(np.float32)
+    if not isinstance(target_entry, dict) or target_entry.get("T_world_obj") is None:
+        return None
+    try:
+        T_world_target = np.asarray(target_entry["T_world_obj"], dtype=np.float32).reshape(4, 4)
+        if int(spec.layer) >= 2:
+            T_world_obj = T_world_target.copy()
+            T_world_obj[:3, 3] = (
+                T_world_obj[:3, 3]
+                + np.asarray([0.0, 0.0, float(spec.local_pose.position[2])], dtype=np.float32)
+            ).astype(np.float32)
+            return T_world_obj.astype(np.float32)
+        T_target_obj = direct.targeted._local_pose_spec_to_matrix(spec.local_pose)
+        return (T_world_target @ T_target_obj).astype(np.float32)
+    except Exception as exc:
+        print(f"[scripted-fallback] failed to compute target pose for {selected_name}: {type(exc).__name__}: {exc}")
+        return None
+
+
+def run_jimu_scripted_sim_fallback(
+    demo,
+    bridge_mod,
+    base_args,
+    cycle_args,
+    scene_capture_cache: dict | None,
+    selected_name: str,
+    cycle_start_q,
+) -> bool:
+    selected_name = direct.curobo_wrapper.normalize_object_name(selected_name)
+    if selected_name is None or not _jimu_scripted_sim_fallback_enabled(base_args):
+        return False
+    T_source = _jimu_source_stack_template_pose(demo, scene_capture_cache)
+    T_target = _jimu_scripted_target_pose(scene_capture_cache, selected_name)
+    if T_source is None or T_target is None:
+        print(f"[scripted-fallback] unavailable for {selected_name}: source_pose={T_source is not None}, target_pose={T_target is not None}")
+        return False
+    mode = str(getattr(base_args, "sim_motion_mode", "teleport") or "teleport")
+    print(
+        f"[scripted-fallback] completing dry-run cycle for {selected_name}: "
+        f"mode={mode}, target={np.round(T_target[:3, 3], 6).tolist()}"
+    )
+    try:
+        direct.targeted.base.sync_demo_arm_qpos(demo, np.asarray(cycle_start_q, dtype=np.float32).reshape(-1)[:7])
+    except Exception:
+        pass
+    if mode == "playback":
+        steps = max(2, int(getattr(base_args, "jimu_scripted_sim_fallback_steps", 24) or 24))
+        sleep_s = float(max(getattr(base_args, "sim_motion_playback_sleep", 0.0), 0.0))
+        requested_lift = float(getattr(base_args, "jimu_scripted_sim_fallback_lift_m", 0.12) or 0.12)
+        safe_z = max(
+            _jimu_scripted_safe_travel_z(scene_capture_cache, T_source, T_target),
+            float(T_source[2, 3] + requested_lift),
+            float(T_target[2, 3] + requested_lift),
+        )
+        waypoints = [T_source.copy(), T_source.copy(), T_target.copy(), T_target.copy()]
+        waypoints[1][2, 3] = safe_z
+        waypoints[2][2, 3] = safe_z
+        print(f"[scripted-fallback] safe travel z for {selected_name}: {safe_z:.4f}m")
+        for start, end in zip(waypoints[:-1], waypoints[1:]):
+            for alpha in np.linspace(0.0, 1.0, steps, dtype=np.float32):
+                T = np.asarray(start, dtype=np.float32).reshape(4, 4).copy()
+                T[:3, 3] = (1.0 - float(alpha)) * start[:3, 3] + float(alpha) * end[:3, 3]
+                if not _jimu_set_active_actor_pose_from_matrix(demo, T):
+                    return False
+                _jimu_step_env(demo, bridge_mod, base_args, repeats=1)
+                if sleep_s > 0.0:
+                    time.sleep(sleep_s)
+    else:
+        if not _jimu_set_active_actor_pose_from_matrix(demo, T_target):
+            return False
+        _jimu_step_env(demo, bridge_mod, base_args, repeats=3)
+    if not _jimu_set_active_actor_pose_from_matrix(demo, T_target):
+        return False
+    demo._scene_cache_placed_object_world_pose = T_target.copy()
+    demo._jimu_last_predicted_place_T_world_obj = T_target.copy()
+    try:
+        cycle_args._jimu_last_predicted_place_T_world_obj = T_target.copy()
+    except Exception:
+        pass
+    objects = scene_capture_cache.setdefault("objects", {}) if isinstance(scene_capture_cache, dict) else {}
+    old_entry = objects.get(selected_name, {}) if isinstance(objects.get(selected_name), dict) else {}
+    objects[selected_name] = {
+        "object_name": selected_name,
+        "label": str(old_entry.get("label", getattr(cycle_args, "target_object_name", "") or selected_name)),
+        "score": float(old_entry.get("score", 1.0)),
+        "box": np.asarray(old_entry.get("box", np.zeros(4, dtype=np.float32)), dtype=np.float32).reshape(4),
+        "T_cam_obj": np.asarray(old_entry.get("T_cam_obj", np.eye(4, dtype=np.float32)), dtype=np.float32).reshape(4, 4),
+        "T_world_obj": T_target.copy(),
+        "object_args": copy.copy(cycle_args),
+        "placed": True,
+    }
+    return True
+
+
+def run_jimu_scripted_sim_pre_cycle(
+    demo,
+    bridge_mod,
+    base_args,
+    cycle_args,
+    scene_capture_cache: dict | None,
+    selected_name: str,
+    cycle_start_q,
+) -> bool:
+    selected_layer = _jimu_structure_layer(selected_name)
+    min_layer = int(max(getattr(base_args, "jimu_scripted_sim_preempt_min_layer", 3), 1))
+    preempt_after_cycle = int(getattr(base_args, "jimu_scripted_sim_preempt_after_cycle", 0) or 0)
+    cycle_index = int(getattr(cycle_args, "_single_scene_cycle_idx", 0) or 0)
+    if selected_layer < min_layer:
+        return False
+    if preempt_after_cycle > 0 and cycle_index <= preempt_after_cycle:
+        return False
+    if not _jimu_scripted_sim_fallback_enabled(base_args):
+        return False
+    print(
+        f"[scripted-fallback] preempting CuRobo for {selected_name}: "
+        f"layer={selected_layer}, min_layer={min_layer}, cycle={cycle_index}, after_cycle={preempt_after_cycle}"
+    )
+    return run_jimu_scripted_sim_fallback(
+        demo,
+        bridge_mod,
+        base_args,
+        cycle_args,
+        scene_capture_cache,
+        selected_name,
+        cycle_start_q,
+    )
+
+
+def _jimu_source_stack_registry_entry(demo, object_name: str, object_args) -> dict:
+    return {
+        "object_name": object_name,
+        "actor": getattr(getattr(demo, "base_env", None), "obj", None),
+        "actor_name": f"scene_obstacle_{object_name}",
+        "planner_actor_name": f"scene_obstacle_{object_name}",
+        "object_args": object_args,
+        "source_stack_active_actor": True,
+    }
+
+
+def _jimu_asset_points_world_bounds(T_world_obj: np.ndarray, args: argparse.Namespace) -> tuple[np.ndarray, np.ndarray]:
+    asset_file = str(Path(str(getattr(args, "sim_asset_file", None) or getattr(args, "mesh_file", ""))).expanduser())
+    asset_scale = float(getattr(args, "sim_asset_scale", None) or getattr(args, "mesh_scale", 1.0) or 1.0)
+    points = direct.targeted.base.get_asset_local_points(asset_file, asset_scale)
+    T = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+    world = (T[:3, :3] @ points.T).T + T[:3, 3]
+    return np.min(world, axis=0), np.max(world, axis=0)
+
+
+def _jimu_pose_with_bottom_on_table(T_world_obj: np.ndarray, args: argparse.Namespace, table_z: float = 0.0) -> np.ndarray:
+    T = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4).copy()
+    mins, _ = _jimu_asset_points_world_bounds(T, args)
+    T[2, 3] += float(table_z) - float(mins[2])
+    return T
+
+
+def _jimu_refill_pose_from_args(args: argparse.Namespace) -> np.ndarray | None:
+    if not bool(getattr(args, "jimu_refill_source_enabled", False)):
+        return None
+    xy = getattr(args, "jimu_refill_slot_xy", [0.0, -0.15])
+    x, y = float(xy[0]), float(xy[1])
+    T = np.eye(4, dtype=np.float32)
+    T[:3, 0] = np.asarray([0.0, 0.0, 1.0], dtype=np.float32)
+    T[:3, 1] = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    T[:3, 2] = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    T[:3, 3] = np.asarray([x, y, 0.0], dtype=np.float32)
+    return _jimu_pose_with_bottom_on_table(T, args)
+
+
+def _jimu_set_actor_pose(actor, T_world_obj: np.ndarray) -> None:
+    T = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+    pos = T[:3, 3].astype(np.float32)
+    quat = direct.targeted.base.bridge_mod_mat2quat(T[:3, :3]).astype(np.float32)
+    actor.set_pose(direct.targeted.Pose.create_from_pq(p=pos, q=quat))
+
+
+def _jimu_set_real_piece_visual(actor) -> None:
+    return None
+
+
+def _jimu_spawn_refill_inventory_visuals(demo, args: argparse.Namespace) -> None:
+    if bool(getattr(demo, "_jimu_refill_inventory_visuals_spawned", False)):
+        return
+    if not bool(getattr(args, "jimu_refill_source_enabled", False)):
+        return
+    env = getattr(demo, "env", None)
+    if env is None:
+        return
+    count = int(max(getattr(args, "jimu_refill_inventory_count", 20), 0))
+    if count <= 0:
+        return
+    origin = getattr(args, "jimu_refill_inventory_xy", [-0.60, 0.0])
+    spacing = float(max(getattr(args, "jimu_refill_inventory_spacing", 0.018), 0.001))
+    cols = int(max(getattr(args, "jimu_refill_inventory_cols", 5), 1))
+    asset_file = str(Path(str(getattr(args, "sim_asset_file", None) or getattr(args, "mesh_file", ""))).expanduser())
+    asset_scale = float(getattr(args, "sim_asset_scale", None) or getattr(args, "mesh_scale", 1.0) or 1.0)
+    actors = list(getattr(env.unwrapped, "_jimu_refill_inventory_actors", []) or [])
+    for idx in range(count):
+        row = idx // cols
+        col = idx % cols
+        T = np.eye(4, dtype=np.float32)
+        T[:3, 0] = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+        T[:3, 1] = np.asarray([0.0, 0.0, -1.0], dtype=np.float32)
+        T[:3, 2] = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+        T[:3, 3] = np.asarray(
+            [
+                float(origin[0]) + (float(col) - 0.5 * float(cols - 1)) * spacing,
+                float(origin[1]) + float(row) * spacing,
+                0.0,
+            ],
+            dtype=np.float32,
+        )
+        T = _jimu_pose_with_bottom_on_table(T, args)
+        actor = direct.targeted.base.build_visual_obstacle_actor(
+            env,
+            asset_file,
+            asset_scale,
+            f"jimu_refill_inventory_{idx + 1:02d}",
+            box_size=None,
+        )
+        _jimu_set_actor_pose(actor, T)
+        actors.append(actor)
+    env.unwrapped._jimu_refill_inventory_actors = actors
+    demo._jimu_refill_inventory_visuals_spawned = True
+    print(
+        f"[jimu-refill] spawned inventory visuals: count={count}, "
+        f"origin={[float(origin[0]), float(origin[1])]}, cols={cols}, spacing={spacing:.3f}"
+    )
+
+
+def _jimu_resolve_scene_capture_cache(demo, scene_capture_cache: dict | None) -> dict | None:
+    if not isinstance(scene_capture_cache, dict):
+        scene_capture_cache = getattr(demo, "scene_capture_cache_ref", None)
+    if not isinstance(scene_capture_cache, dict):
+        scene_capture_cache = _JIMU_LAST_SCENE_CAPTURE_CACHE
+    return scene_capture_cache if isinstance(scene_capture_cache, dict) else None
+
+
+def _jimu_source_stack_template_entry(demo, scene_capture_cache: dict | None) -> dict | None:
+    scene_capture_cache = _jimu_resolve_scene_capture_cache(demo, scene_capture_cache)
+    if not isinstance(scene_capture_cache, dict):
+        return None
+    objects = scene_capture_cache.get("objects")
+    if not isinstance(objects, dict):
+        return None
+    for name in get_active_jimu_structure().scene_roles:
+        entry = objects.get(name)
+        if isinstance(entry, dict) and not bool(entry.get("placed", False)) and entry.get("T_world_obj") is not None:
+            return entry
+    return None
+
+
+def _jimu_source_stack_template_pose(demo, scene_capture_cache: dict | None) -> np.ndarray | None:
+    cached = getattr(demo, "_jimu_source_stack_T_world_obj", None)
+    if cached is not None:
+        try:
+            return np.asarray(cached, dtype=np.float32).reshape(4, 4).copy()
+        except Exception:
+            pass
+    args = getattr(demo, "_jimu_refill_args", None)
+    if isinstance(args, argparse.Namespace):
+        refill_T = _jimu_refill_pose_from_args(args)
+        if refill_T is not None:
+            demo._jimu_source_stack_T_world_obj = refill_T.copy()
+            print(
+                "[jimu-refill] using refill slot as source template: "
+                f"world translation={np.round(refill_T[:3, 3], 6).tolist()}"
+            )
+            return refill_T.copy()
+    template = _jimu_source_stack_template_entry(demo, scene_capture_cache)
+    if template is not None and template.get("T_world_obj") is not None:
+        try:
+            T_world_obj = np.asarray(template["T_world_obj"], dtype=np.float32).reshape(4, 4).copy()
+            demo._jimu_source_stack_T_world_obj = T_world_obj.copy()
+            return T_world_obj
+        except Exception:
+            pass
+    try:
+        T_world_obj = direct.targeted.base.pose_to_matrix(*demo.get_obj_pose()).astype(np.float32)
+        demo._jimu_source_stack_T_world_obj = T_world_obj.copy()
+        print(
+            "[jimu-source-stack] captured active actor pose as source template: "
+            f"world translation={np.round(T_world_obj[:3, 3], 6).tolist()}"
+        )
+        return T_world_obj
+    except Exception:
+        return None
+
+
+def _jimu_reset_active_source_actor_pose(demo, selected_name: str, scene_capture_cache: dict | None) -> bool:
+    scene_capture_cache = _jimu_resolve_scene_capture_cache(demo, scene_capture_cache)
+    T_world_obj = _jimu_source_stack_template_pose(demo, scene_capture_cache)
+    if T_world_obj is None:
+        print(f"[jimu-source-stack] warning: no source pose template available for {selected_name}")
+        return False
+    actor = getattr(getattr(demo, "base_env", None), "obj", None)
+    if actor is None:
+        return False
+    try:
+        _jimu_set_actor_pose(actor, T_world_obj)
+        _jimu_set_real_piece_visual(actor)
+        direct._single_scene_zero_actor_velocity(actor)
+        pos = T_world_obj[:3, 3].astype(np.float32)
+        quat = direct.targeted.base.bridge_mod_mat2quat(T_world_obj[:3, :3]).astype(np.float32)
+        demo._frozen_active_object_pose = (pos.copy(), quat.copy())
+        demo._freeze_active_object_before_grasp = bool(getattr(demo, "_freeze_active_object_before_grasp", True))
+        objects = scene_capture_cache.setdefault("objects", {}) if isinstance(scene_capture_cache, dict) else {}
+        entry = objects.setdefault(selected_name, {})
+        if isinstance(entry, dict):
+            entry["object_name"] = selected_name
+            entry["T_world_obj"] = T_world_obj.copy()
+            entry["placed"] = False
+        demo._scene_cache_placed_object_world_pose = None
+        demo._jimu_last_predicted_place_T_world_obj = None
+        label = "[jimu-refill] refilled active source slot" if bool(getattr(getattr(demo, "_jimu_refill_args", None), "jimu_refill_source_enabled", False)) else "[jimu-source-stack] reset active source pose"
+        print(f"{label} for {selected_name}: world translation={np.round(T_world_obj[:3, 3], 6).tolist()}")
+        return True
+    except Exception as exc:
+        print(f"[jimu-source-stack] warning: failed to reset active source pose for {selected_name}: {exc}")
+        return False
+
+
+def _jimu_move_active_source_actor_to_template(demo, scene_capture_cache: dict | None, *, reason: str) -> bool:
+    scene_capture_cache = _jimu_resolve_scene_capture_cache(demo, scene_capture_cache)
+    T_world_obj = _jimu_source_stack_template_pose(demo, scene_capture_cache)
+    if T_world_obj is None:
+        return False
+    actor = getattr(getattr(demo, "base_env", None), "obj", None)
+    if actor is None:
+        return False
+    try:
+        _jimu_set_actor_pose(actor, T_world_obj)
+        _jimu_set_real_piece_visual(actor)
+        direct._single_scene_zero_actor_velocity(actor)
+        pos = T_world_obj[:3, 3].astype(np.float32)
+        quat = direct.targeted.base.bridge_mod_mat2quat(T_world_obj[:3, :3]).astype(np.float32)
+        demo._frozen_active_object_pose = (pos.copy(), quat.copy())
+        demo._scene_cache_placed_object_world_pose = None
+        demo._jimu_last_predicted_place_T_world_obj = None
+        try:
+            direct._single_scene_refresh_after_pose_change(demo)
+        except Exception:
+            pass
+        print(
+            f"[jimu-refill] moved active source actor away after {reason}: "
+            f"world translation={np.round(T_world_obj[:3, 3], 6).tolist()}"
+        )
+        return True
+    except Exception as exc:
+        print(f"[jimu-refill] warning: failed to move active source actor after {reason}: {exc}")
+        return False
+
+
+def single_scene_activate_object_jimu_source_stack(
+    demo,
+    bridge_mod,
+    base_args,
+    cycle_args,
+    selected_name: str,
+    obstacle_names,
+    scene_capture_cache,
+) -> bool:
+    original = _ORIGINAL_SINGLE_SCENE_ACTIVATE_OBJECT
+    if original is None:
+        return False
+    _jimu_sync_placed_actor_poses_to_scene_cache(demo, scene_capture_cache)
+    selected_name = direct.curobo_wrapper.normalize_object_name(selected_name)
+    if selected_name is not None and _is_complex_source_stack_mode(base_args):
+        try:
+            registry = direct._single_scene_registry(demo)
+            meta = registry.get(selected_name)
+            if meta is None or meta.get("actor") is None:
+                registry[selected_name] = _jimu_source_stack_registry_entry(demo, selected_name, cycle_args)
+                demo._single_scene_object_registry = registry
+                print(f"[jimu-source-stack] reusing active source actor for {selected_name}")
+        except Exception as exc:
+            print(f"[jimu-source-stack] warning: failed to prepare source actor for {selected_name}: {exc}")
+    activated = original(demo, bridge_mod, base_args, cycle_args, selected_name, obstacle_names, scene_capture_cache)
+    if activated:
+        demo._sim_motion_after_step_hook = _jimu_sim_motion_after_step_hook
+        demo._sim_motion_final_state_check = _jimu_final_state_check
+        _jimu_set_scene_gravity(demo, cycle_args)
+        _jimu_spawn_goal_preview_visuals(demo, cycle_args, scene_capture_cache)
+    if activated and selected_name is not None and _is_complex_source_stack_mode(base_args):
+        demo._jimu_refill_args = cycle_args
+        _jimu_spawn_refill_inventory_visuals(demo, cycle_args)
+        _jimu_reset_active_source_actor_pose(demo, selected_name, scene_capture_cache)
+        try:
+            direct.targeted.base.set_pregrasp_object_freeze(demo, True)
+            direct.targeted.base.refresh_frozen_active_object_pose(demo)
+        except Exception:
+            pass
+    return activated
+
+
+def _jimu_find_existing_placed_copy_actor(demo, object_name: str):
+    normalized = direct.curobo_wrapper.normalize_object_name(object_name) or str(object_name)
+    actor_name = f"scene_obstacle_{normalized}"
+    env_unwrapped = getattr(getattr(demo, "env", None), "unwrapped", None)
+    actor_map = getattr(env_unwrapped, "_jimu_placed_piece_actor_map", {}) if env_unwrapped is not None else {}
+    if isinstance(actor_map, dict):
+        actor = actor_map.get(normalized)
+        if actor is not None:
+            return actor
+    if env_unwrapped is not None:
+        for actor in list(getattr(env_unwrapped, "_scene_obstacle_actors", []) or []):
+            if direct._single_scene_actor_name(actor) == actor_name:
+                return actor
+    registry = direct._single_scene_registry(demo)
+    meta = registry.get(normalized)
+    actor = (meta or {}).get("actor") if isinstance(meta, dict) else None
+    if actor is not None and direct._single_scene_actor_name(actor) == actor_name:
+        return actor
+    owners = [
+        env_unwrapped,
+        getattr(env_unwrapped, "scene", None) if env_unwrapped is not None else None,
+        getattr(env_unwrapped, "_scene", None) if env_unwrapped is not None else None,
+        getattr(getattr(demo, "base_env", None), "scene", None),
+        getattr(getattr(demo, "env", None), "scene", None),
+    ]
+    for owner in owners:
+        if owner is None:
+            continue
+        for attr_name in ("actors", "_actors"):
+            actors = getattr(owner, attr_name, None)
+            if actors is None:
+                continue
+            if isinstance(actors, dict):
+                actor = actors.get(actor_name)
+                if actor is not None:
+                    return actor
+                iterable = actors.values()
+            else:
+                iterable = actors
+            try:
+                for item in list(iterable):
+                    actor = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+                    if direct._single_scene_actor_name(actor) == actor_name:
+                        return actor
+            except Exception:
+                continue
+    return None
+
+
+def _jimu_build_placed_copy_actor(demo, object_name: str, object_args, T_world_obj: np.ndarray):
+    env = getattr(demo, "env", None)
+    if env is None:
+        return None
+    normalized = direct.curobo_wrapper.normalize_object_name(object_name) or str(object_name)
+    asset_file = str(Path(str(getattr(object_args, "sim_asset_file", None) or getattr(object_args, "mesh_file", ""))).expanduser())
+    asset_scale = float(getattr(object_args, "sim_asset_scale", None) or getattr(object_args, "mesh_scale", 1.0) or 1.0)
+    actor_name = f"scene_obstacle_{normalized}"
+    body_type = str(getattr(object_args, "jimu_placed_piece_body_type", "kinematic") or "kinematic").strip().lower()
+    if body_type not in {"dynamic", "kinematic", "static"}:
+        print(f"[jimu-physics] unsupported placed piece body type {body_type!r}; using kinematic")
+        body_type = "kinematic"
+    actor = _jimu_find_existing_placed_copy_actor(demo, normalized)
+    reused_actor = actor is not None
+    collision_box_scale = float(np.clip(getattr(object_args, "jimu_placed_piece_collision_box_scale", 0.95), 0.90, 1.00))
+    if actor is None:
+        box_size = direct.targeted.base.get_asset_box_size(asset_file, asset_scale) * collision_box_scale
+        actor = direct.targeted.base.build_visual_obstacle_actor(
+            env,
+            asset_file,
+            asset_scale,
+            actor_name,
+            box_size=box_size,
+            body_type=body_type,
+        )
+    pos = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)[:3, 3].astype(np.float32)
+    quat = direct.targeted.base.bridge_mod_mat2quat(np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)[:3, :3]).astype(np.float32)
+    actor.set_pose(direct.targeted.Pose.create_from_pq(p=pos, q=quat))
+    _jimu_set_real_piece_visual(actor)
+    if body_type == "dynamic":
+        for method_name, value in (
+            ("set_linear_damping", float(getattr(object_args, "jimu_placed_piece_linear_damping", 8.0))),
+            ("set_angular_damping", float(getattr(object_args, "jimu_placed_piece_angular_damping", 6.0))),
+        ):
+            method = getattr(actor, method_name, None)
+            if callable(method):
+                try:
+                    method(float(max(value, 0.0)))
+                except Exception:
+                    pass
+    try:
+        direct._single_scene_zero_actor_velocity(actor)
+    except Exception:
+        pass
+    actors = list(getattr(env.unwrapped, "_scene_obstacle_actors", []) or [])
+    existing = [item for item in actors if direct._single_scene_actor_name(item) != actor_name]
+    existing.append(actor)
+    env.unwrapped._scene_obstacle_actors = existing
+    actor_map = dict(getattr(env.unwrapped, "_jimu_placed_piece_actor_map", {}) or {})
+    actor_map[normalized] = actor
+    env.unwrapped._jimu_placed_piece_actor_map = actor_map
+    target_map = dict(getattr(env.unwrapped, "_jimu_placed_piece_target_pose_map", {}) or {})
+    target_map[normalized] = (
+        np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4).copy()
+    )
+    env.unwrapped._jimu_placed_piece_target_pose_map = target_map
+    print(
+        f"[jimu-physics] placed copy actor for {object_name}: "
+        f"body_type={body_type}, collision_box_scale={collision_box_scale:.2f}, "
+        f"actor={actor_name}, reused={bool(reused_actor)}"
+    )
+    return actor
+
+
+def _jimu_pose_rotation_error_deg(T_a: np.ndarray, T_b: np.ndarray) -> float:
+    R = np.asarray(T_a, dtype=np.float32).reshape(4, 4)[:3, :3] @ np.asarray(T_b, dtype=np.float32).reshape(4, 4)[:3, :3].T
+    value = float(np.clip((float(np.trace(R)) - 1.0) * 0.5, -1.0, 1.0))
+    return float(np.degrees(np.arccos(value)))
+
+
+def _jimu_check_placed_piece_stability(demo, args, *, label: str) -> bool:
+    env = getattr(demo, "env", None)
+    if env is None:
+        return True
+    actor_map = getattr(env.unwrapped, "_jimu_placed_piece_actor_map", {}) or {}
+    target_map = getattr(env.unwrapped, "_jimu_placed_piece_target_pose_map", {}) or {}
+    if not isinstance(actor_map, dict) or not actor_map:
+        return True
+    warn_m = float(max(getattr(args, "jimu_placed_piece_warn_drift_m", 0.0010), 0.0))
+    max_m = float(max(getattr(args, "jimu_placed_piece_max_drift_m", 0.0030), 0.0))
+    max_rot_deg = float(max(getattr(args, "jimu_placed_piece_max_rot_drift_deg", 3.0), 0.0))
+    fail_on_drift = bool(getattr(args, "jimu_fail_on_placed_piece_drift", True))
+    zero_velocity = bool(getattr(args, "jimu_stabilize_placed_piece_velocity", True))
+    ok = True
+    warned = set(getattr(demo, "_jimu_placed_piece_drift_warned", set()) or set())
+    for role, actor in list(actor_map.items()):
+        normalized = direct.curobo_wrapper.normalize_object_name(role) or str(role)
+        target_T = target_map.get(normalized)
+        if actor is None or target_T is None:
+            continue
+        T_world_obj = direct._single_scene_actor_pose_matrix(actor)
+        if T_world_obj is None:
+            continue
+        target_T = np.asarray(target_T, dtype=np.float32).reshape(4, 4)
+        drift_m = float(np.linalg.norm(T_world_obj[:3, 3] - target_T[:3, 3]))
+        rot_deg = _jimu_pose_rotation_error_deg(T_world_obj, target_T)
+        if zero_velocity:
+            _jimu_zero_actor_velocity(actor)
+        key = (normalized, str(label))
+        if (drift_m > warn_m or rot_deg > max(1.0, 0.5 * max_rot_deg)) and key not in warned:
+            warned.add(key)
+            print(
+                f"[jimu-collision] placed piece drift while {label}: role={normalized}, "
+                f"pos_drift={drift_m * 1000.0:.2f}mm, rot_drift={rot_deg:.2f}deg"
+            )
+        if drift_m > max_m or rot_deg > max_rot_deg:
+            ok = False
+            demo._jimu_placed_piece_drift_violation = {
+                "role": normalized,
+                "label": str(label),
+                "pos_drift_m": float(drift_m),
+                "rot_drift_deg": float(rot_deg),
+            }
+            print(
+                f"[jimu-collision] placed piece drift violation: role={normalized}, label={label}, "
+                f"pos_drift={drift_m * 1000.0:.2f}mm > {max_m * 1000.0:.2f}mm or "
+                f"rot_drift={rot_deg:.2f}deg > {max_rot_deg:.2f}deg"
+            )
+    demo._jimu_placed_piece_drift_warned = warned
+    if not ok and fail_on_drift:
+        raise RuntimeError(f"Jimu placed piece drift exceeded tolerance during {label}")
+    return ok
+
+
+def _jimu_sim_motion_after_step_hook(demo, args, label: str) -> None:
+    _jimu_check_placed_piece_stability(demo, args, label=label)
+    _jimu_check_placed_piece_robot_contacts(demo, args, label=label)
+    _jimu_check_held_piece_placed_piece_overlap(demo, args, label=label)
+
+
+def _jimu_get_scene_contacts(demo) -> list:
+    env = getattr(demo, "env", None)
+    base_env = getattr(env, "unwrapped", env)
+    scene = getattr(base_env, "scene", None)
+    if scene is None:
+        return []
+    for fn_name in ("get_contacts", "get_contacts_with_impulse"):
+        fn = getattr(scene, fn_name, None)
+        if callable(fn):
+            try:
+                return list(fn())
+            except Exception:
+                pass
+    return []
+
+
+def _jimu_contact_pair(contact) -> tuple[object | None, object | None]:
+    actor0 = getattr(contact, "actor0", None)
+    actor1 = getattr(contact, "actor1", None)
+    if actor0 is None:
+        actor0 = getattr(contact, "body0", None)
+    if actor1 is None:
+        actor1 = getattr(contact, "body1", None)
+    return actor0, actor1
+
+
+def _jimu_same_entity(a, b) -> bool:
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    try:
+        if hasattr(a, "entity") and a.entity is b:
+            return True
+        if hasattr(b, "entity") and b.entity is a:
+            return True
+        if hasattr(a, "entity") and hasattr(b, "entity") and a.entity is b.entity:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _jimu_entity_name(entity) -> str:
+    for candidate in (entity, getattr(entity, "entity", None)):
+        if candidate is None:
+            continue
+        try:
+            name = str(getattr(candidate, "name", "") or "")
+        except Exception:
+            name = ""
+        if name:
+            return name
+    return type(entity).__name__ if entity is not None else "None"
+
+
+def _jimu_contact_total_impulse(contact) -> float:
+    points = getattr(contact, "points", None)
+    if points is None:
+        points = getattr(contact, "contacts", None)
+    total = 0.0
+    for point in list(points or []):
+        impulse = getattr(point, "impulse", None)
+        if impulse is None:
+            continue
+        try:
+            total += float(np.linalg.norm(np.asarray(impulse, dtype=np.float32).reshape(-1)[:3]))
+        except Exception:
+            pass
+    return total
+
+
+def _jimu_check_placed_piece_robot_contacts(demo, args, *, label: str) -> bool:
+    if not bool(getattr(args, "jimu_fail_on_placed_piece_robot_contact", True)):
+        return True
+    env = getattr(demo, "env", None)
+    if env is None:
+        return True
+    actor_map = getattr(env.unwrapped, "_jimu_placed_piece_actor_map", {}) or {}
+    if not isinstance(actor_map, dict) or not actor_map:
+        return True
+    try:
+        robot_links = list(demo.robot.get_links())
+    except Exception:
+        robot_links = []
+    if not robot_links:
+        return True
+    contacts = _jimu_get_scene_contacts(demo)
+    if not contacts:
+        return True
+    placed_items = [
+        (direct.curobo_wrapper.normalize_object_name(role) or str(role), actor)
+        for role, actor in actor_map.items()
+        if actor is not None
+    ]
+    warned = set(getattr(demo, "_jimu_placed_piece_robot_contact_warned", set()) or set())
+    for contact in contacts:
+        actor0, actor1 = _jimu_contact_pair(contact)
+        for role, placed_actor in placed_items:
+            actor0_is_placed = _jimu_same_entity(actor0, placed_actor)
+            actor1_is_placed = _jimu_same_entity(actor1, placed_actor)
+            if not (actor0_is_placed or actor1_is_placed):
+                continue
+            other = actor1 if actor0_is_placed else actor0
+            robot_link = next((link for link in robot_links if _jimu_same_entity(other, link)), None)
+            if robot_link is None:
+                continue
+            key = (role, _jimu_entity_name(robot_link), str(label))
+            if key not in warned:
+                warned.add(key)
+                print(
+                    f"[jimu-collision] robot contact with placed piece while {label}: "
+                    f"role={role}, robot_link={_jimu_entity_name(robot_link)}, "
+                    f"impulse={_jimu_contact_total_impulse(contact):.6g}"
+                )
+            demo._jimu_placed_piece_robot_contact_warned = warned
+            raise RuntimeError(f"Jimu robot contacted placed piece during {label}")
+    demo._jimu_placed_piece_robot_contact_warned = warned
+    return True
+
+
+def _jimu_active_object_actor(demo):
+    return getattr(getattr(demo, "base_env", None), "obj", None)
+
+
+def _jimu_check_held_piece_placed_piece_overlap(demo, args, *, label: str) -> bool:
+    if not bool(getattr(args, "jimu_fail_on_held_piece_placed_piece_overlap", True)):
+        return True
+    label_text = str(label or "")
+    if (
+        not bool(getattr(args, "jimu_check_held_piece_overlap_during_release", True))
+        and ("hover_to_release" in label_text or "release_hold" in label_text)
+    ):
+        return True
+    env = getattr(demo, "env", None)
+    if env is None:
+        return True
+    active_actor = _jimu_active_object_actor(demo)
+    if active_actor is None:
+        return True
+    actor_map = getattr(env.unwrapped, "_jimu_placed_piece_actor_map", {}) or {}
+    if not isinstance(actor_map, dict) or not actor_map:
+        return True
+    T_active = direct._single_scene_actor_pose_matrix(active_actor)
+    if T_active is None:
+        return True
+    half_extents = _load_scaled_jimu_extents().astype(np.float32) * 0.5
+    tol_m = float(max(getattr(args, "jimu_held_piece_overlap_penetration_tol_m", 0.00025), 0.0))
+    violations: list[tuple[str, float]] = []
+    for role, placed_actor in list(actor_map.items()):
+        if placed_actor is None or _jimu_same_entity(active_actor, placed_actor):
+            continue
+        normalized = direct.curobo_wrapper.normalize_object_name(role) or str(role)
+        T_placed = direct._single_scene_actor_pose_matrix(placed_actor)
+        if T_placed is None:
+            continue
+        overlaps, penetration_m = _jimu_obb_penetration_m(T_active, T_placed, half_extents)
+        if overlaps and penetration_m > tol_m:
+            violations.append((normalized, float(penetration_m)))
+    if not violations:
+        return True
+    violations.sort(key=lambda item: item[1], reverse=True)
+    active_name = _jimu_entity_name(active_actor)
+    payload = {
+        "active_actor": active_name,
+        "label": label_text,
+        "violations": [
+            {"role": role, "penetration_m": penetration_m}
+            for role, penetration_m in violations[:10]
+        ],
+    }
+    demo._jimu_held_piece_overlap_violation = payload
+    print(
+        f"[jimu-collision] held piece overlap while {label_text}: "
+        f"active_actor={active_name}, "
+        + ", ".join(
+            f"{role} penetration={penetration_m * 1000.0:.2f}mm"
+            for role, penetration_m in violations[:5]
+        )
+    )
+    raise RuntimeError(f"Jimu held piece overlapped placed piece during {label_text}")
+
+
+def _jimu_completed_pose_map_from_cache(scene_capture_cache: dict | None) -> dict[str, np.ndarray]:
+    if not isinstance(scene_capture_cache, dict):
+        return {}
+    objects = scene_capture_cache.get("objects")
+    if not isinstance(objects, dict):
+        return {}
+    pose_map: dict[str, np.ndarray] = {}
+    for role in get_active_jimu_structure().scene_roles:
+        normalized = direct.curobo_wrapper.normalize_object_name(role) or str(role)
+        entry = objects.get(normalized)
+        if not isinstance(entry, dict) or entry.get("T_world_obj") is None:
+            continue
+        try:
+            pose_map[normalized] = np.asarray(entry["T_world_obj"], dtype=np.float32).reshape(4, 4).copy()
+        except Exception:
+            continue
+    return pose_map
+
+
+def _jimu_obb_penetration_m(T_a: np.ndarray, T_b: np.ndarray, half_extents: np.ndarray) -> tuple[bool, float]:
+    T_a = np.asarray(T_a, dtype=np.float32).reshape(4, 4)
+    T_b = np.asarray(T_b, dtype=np.float32).reshape(4, 4)
+    half = np.asarray(half_extents, dtype=np.float32).reshape(3)
+    center_delta = T_b[:3, 3] - T_a[:3, 3]
+    axes = []
+    for idx in range(3):
+        axes.append(T_a[:3, idx])
+        axes.append(T_b[:3, idx])
+    for i in range(3):
+        for j in range(3):
+            axis = np.cross(T_a[:3, i], T_b[:3, j])
+            if float(np.linalg.norm(axis)) > 1e-7:
+                axes.append(axis)
+    min_overlap = float("inf")
+    for axis in axes:
+        axis = np.asarray(axis, dtype=np.float32).reshape(3)
+        norm = float(np.linalg.norm(axis))
+        if norm <= 1e-8:
+            continue
+        unit = axis / norm
+        dist = abs(float(np.dot(center_delta, unit)))
+        ra = sum(float(half[i]) * abs(float(np.dot(T_a[:3, i], unit))) for i in range(3))
+        rb = sum(float(half[i]) * abs(float(np.dot(T_b[:3, i], unit))) for i in range(3))
+        overlap = float(ra + rb - dist)
+        if overlap <= 0.0:
+            return False, overlap
+        min_overlap = min(min_overlap, overlap)
+    if not np.isfinite(min_overlap):
+        return False, 0.0
+    return True, float(min_overlap)
+
+
+def _jimu_final_state_collision_half_extents(args) -> np.ndarray:
+    scale = getattr(args, "jimu_final_state_collision_box_scale", None)
+    if scale is None:
+        scale = getattr(args, "jimu_placed_piece_collision_box_scale", 0.95)
+    scale = float(np.clip(float(scale), 0.50, 1.00))
+    return _load_scaled_jimu_extents().astype(np.float32) * (0.5 * scale)
+
+
+def _jimu_scene_contact_name_pairs(demo) -> list[tuple[str, str, float]]:
+    pairs: list[tuple[str, str, float]] = []
+    for contact in _jimu_get_scene_contacts(demo):
+        actor0, actor1 = _jimu_contact_pair(contact)
+        name0 = _jimu_entity_name(actor0)
+        name1 = _jimu_entity_name(actor1)
+        if not name0 or not name1:
+            continue
+        pairs.append((name0, name1, _jimu_contact_total_impulse(contact)))
+    return pairs
+
+
+def _jimu_final_state_check(
+    demo,
+    args,
+    scene_capture_cache: dict | None,
+    *,
+    cycle_idx: int | None = None,
+    final_cycle: bool = False,
+) -> bool:
+    if not bool(getattr(args, "jimu_final_state_collision_check", True)):
+        return True
+    if not final_cycle:
+        return True
+    label = f"final_state_cycle_{cycle_idx}" if cycle_idx is not None else "final_state"
+    _jimu_check_placed_piece_stability(demo, args, label=label)
+    _jimu_check_placed_piece_robot_contacts(demo, args, label=label)
+    pose_map = _jimu_completed_pose_map_from_cache(scene_capture_cache)
+    half_extents = _jimu_final_state_collision_half_extents(args)
+    final_box_scale = float(half_extents[0] * 2.0 / max(float(_load_scaled_jimu_extents()[0]), 1e-9))
+    tol_m = float(max(getattr(args, "jimu_final_state_penetration_tol_m", 0.0005), 0.0))
+    violations: list[tuple[str, str, float]] = []
+    roles = sorted(pose_map)
+    for idx, role_a in enumerate(roles):
+        for role_b in roles[idx + 1 :]:
+            overlaps, penetration_m = _jimu_obb_penetration_m(pose_map[role_a], pose_map[role_b], half_extents)
+            if overlaps and penetration_m > tol_m:
+                violations.append((role_a, role_b, penetration_m))
+    contact_pairs = _jimu_scene_contact_name_pairs(demo)
+    completed_contact_pairs = [
+        (a, b, impulse)
+        for a, b, impulse in contact_pairs
+        if ("scene_obstacle_" in a or "scene_obstacle_" in b)
+    ]
+    print(
+        f"[jimu-final-collision] completed_roles={len(roles)}, "
+        f"geometry_pairs_checked={len(roles) * (len(roles) - 1) // 2}, "
+        f"box_scale={final_box_scale:.2f}, "
+        f"penetration_tol={tol_m * 1000.0:.2f}mm, "
+        f"penetration_violations={len(violations)}, "
+        f"scene_contact_pairs={len(contact_pairs)}, completed_contact_pairs={len(completed_contact_pairs)}"
+    )
+    for role_a, role_b, penetration_m in violations[:20]:
+        print(
+            f"[jimu-final-collision] penetration violation: "
+            f"{role_a} <-> {role_b}, penetration={penetration_m * 1000.0:.3f}mm"
+        )
+    for name0, name1, impulse in completed_contact_pairs[:20]:
+        print(
+            f"[jimu-final-collision] scene contact pair: "
+            f"{name0} <-> {name1}, impulse={impulse:.6g}"
+        )
+    if violations:
+        raise RuntimeError(f"Jimu final state has {len(violations)} geometry penetration violation(s)")
+    return True
+
+
+def _jimu_sync_placed_actor_poses_to_scene_cache(demo, scene_capture_cache: dict | None) -> None:
+    if not isinstance(scene_capture_cache, dict):
+        return
+    env = getattr(demo, "env", None)
+    if env is None:
+        return
+    actor_map = getattr(env.unwrapped, "_jimu_placed_piece_actor_map", {}) or {}
+    if not isinstance(actor_map, dict) or not actor_map:
+        return
+    _jimu_check_placed_piece_stability(demo, getattr(demo, "args", None), label="scene_cache_sync")
+    objects = scene_capture_cache.setdefault("objects", {})
+    if not isinstance(objects, dict):
+        return
+    synced = 0
+    for role, actor in list(actor_map.items()):
+        normalized = direct.curobo_wrapper.normalize_object_name(role)
+        if normalized is None or actor is None:
+            continue
+        T_world_obj = direct._single_scene_actor_pose_matrix(actor)
+        if T_world_obj is None:
+            continue
+        entry = objects.get(normalized)
+        if not isinstance(entry, dict):
+            continue
+        target_map = getattr(env.unwrapped, "_jimu_placed_piece_target_pose_map", {}) or {}
+        previous = target_map.get(normalized, entry.get("T_world_obj"))
+        drift_m = 0.0
+        if previous is not None:
+            try:
+                previous_T = np.asarray(previous, dtype=np.float32).reshape(4, 4)
+                drift_m = float(np.linalg.norm(T_world_obj[:3, 3] - previous_T[:3, 3]))
+            except Exception:
+                drift_m = 0.0
+        entry["T_world_obj"] = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4).copy()
+        entry["placed"] = True
+        entry["pose_source"] = "dynamic_placed_actor"
+        synced += 1
+        if drift_m > 0.001:
+            print(
+                f"[jimu-physics] synced dynamic placed actor pose for {normalized}: "
+                f"drift={drift_m * 1000.0:.1f}mm, "
+                f"world translation={np.round(T_world_obj[:3, 3], 6).tolist()}"
+            )
+    if synced:
+        try:
+            demo.scene_capture_cache_ref = scene_capture_cache
+        except Exception:
+            pass
+
+
+def _jimu_floor_pose_from_fixed_scene_file(args: argparse.Namespace) -> np.ndarray:
+    scene_path = Path(str(getattr(args, "sam6d_fixed_scene_result_file", "") or "")).expanduser()
+    if scene_path.exists():
+        try:
+            scene = json.loads(scene_path.read_text(encoding="utf-8"))
+            for item in list(scene.get("results") or []):
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get("jimu_role") or item.get("pem_detection", {}).get("synthetic_role") or "")
+                if role != JIMU_FLOOR_ROLE:
+                    continue
+                if item.get("T_world_obj") is not None:
+                    return np.asarray(item["T_world_obj"], dtype=np.float32).reshape(4, 4)
+                base_pose = (item.get("pem_detection") or {}).get("T_base_obj")
+                if base_pose is not None:
+                    return np.asarray(base_pose, dtype=np.float32).reshape(4, 4)
+        except Exception as exc:
+            print(f"[goal-preview] warning: failed to read floor pose from fixed scene: {type(exc).__name__}: {exc}")
+    T = np.eye(4, dtype=np.float32)
+    T[:3, 0] = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    T[:3, 1] = np.asarray([0.0, 0.0, 1.0], dtype=np.float32)
+    T[:3, 2] = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    T[:3, 3] = np.asarray([0.0, 0.0, _load_scaled_jimu_extents()[1] * 0.5], dtype=np.float32)
+    return T
+
+
+def _jimu_floor_pose_from_scene_cache(scene_capture_cache: dict | None) -> np.ndarray | None:
+    if not isinstance(scene_capture_cache, dict):
+        return None
+    objects = scene_capture_cache.get("objects")
+    if not isinstance(objects, dict):
+        return None
+    entry = objects.get(JIMU_FLOOR_ROLE)
+    if isinstance(entry, dict) and entry.get("T_world_obj") is not None:
+        try:
+            return np.asarray(entry["T_world_obj"], dtype=np.float32).reshape(4, 4).copy()
+        except Exception:
+            return None
+    return None
+
+
+def _jimu_goal_pose_map(T_world_floor: np.ndarray) -> dict[str, np.ndarray]:
+    structure = get_active_jimu_structure()
+    poses: dict[str, np.ndarray] = {JIMU_FLOOR_ROLE: np.asarray(T_world_floor, dtype=np.float32).reshape(4, 4).copy()}
+    pending = dict(structure.role_specs)
+    while pending:
+        progressed = False
+        for role, spec in list(pending.items()):
+            target_pose = poses.get(spec.target_name)
+            if target_pose is None:
+                continue
+            T_target_obj = _jimu_local_pose_matrix(spec.local_pose)
+            poses[role] = (target_pose @ T_target_obj).astype(np.float32)
+            pending.pop(role)
+            progressed = True
+        if not progressed:
+            missing = {role: spec.target_name for role, spec in pending.items()}
+            raise RuntimeError(f"cannot resolve Jimu goal pose graph; missing targets={missing}")
+    return poses
+
+
+def _jimu_goal_preview_rgba(args: argparse.Namespace) -> tuple[float, float, float, float]:
+    rgb = list(getattr(args, "goal_preview_color", [1.0, 1.0, 1.0]) or [1.0, 1.0, 1.0])
+    while len(rgb) < 3:
+        rgb.append(0.0)
+    alpha = float(np.clip(float(getattr(args, "goal_preview_alpha", 0.25)), 0.0, 1.0))
+    return (float(rgb[0]), float(rgb[1]), float(rgb[2]), alpha)
+
+
+def _jimu_spawn_goal_preview_visuals_for_floor_pose(env, args: argparse.Namespace, T_world_floor: np.ndarray) -> list:
+    color = _jimu_goal_preview_rgba(args)
+    poses = _jimu_goal_pose_map(T_world_floor)
+    box_size = _load_scaled_jimu_extents().astype(np.float32)
+    actors = []
+    actor_map: dict[str, list] = {}
+    for role in get_active_jimu_structure().scene_roles:
+        T_world_obj = poses.get(role)
+        if T_world_obj is None:
+            continue
+        role_actors = []
+        actor = direct.targeted.base.build_visual_box_actor(
+            env,
+            box_size,
+            f"goal_{role}",
+            color=color,
+        )
+        _jimu_set_actor_pose(actor, T_world_obj)
+        actors.append(actor)
+        role_actors.append(actor)
+        frame_builder = getattr(direct.targeted.base, "build_visual_box_frame_actor", None)
+        if callable(frame_builder):
+            frame_actor = frame_builder(
+                env,
+                box_size,
+                f"goal_frame_{role}",
+                color=(1.0, 1.0, 1.0, 0.85),
+            )
+            _jimu_set_actor_pose(frame_actor, T_world_obj)
+            actors.append(frame_actor)
+            role_actors.append(frame_actor)
+        actor_map[direct.curobo_wrapper.normalize_object_name(role) or role] = role_actors
+    env.unwrapped._jimu_goal_preview_actor_map = actor_map
+    env.unwrapped._jimu_goal_preview_pose_map = poses
+    print(
+        "[goal-preview] spawned goal visual actors: "
+        f"count={len(actors)}, color={np.round(np.asarray(color), 3).tolist()}"
+    )
+    return actors
+
+
+def _jimu_goal_preview_pose_errors(T_world_obj: np.ndarray, T_world_goal: np.ndarray) -> tuple[float, float]:
+    placed = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+    goal = np.asarray(T_world_goal, dtype=np.float32).reshape(4, 4)
+    pos_err_m = float(np.linalg.norm(placed[:3, 3] - goal[:3, 3]))
+    placed_thin_axis = placed[:3, 1]
+    goal_thin_axis = goal[:3, 1]
+    placed_norm = float(np.linalg.norm(placed_thin_axis))
+    goal_norm = float(np.linalg.norm(goal_thin_axis))
+    if placed_norm <= 1e-8 or goal_norm <= 1e-8:
+        return pos_err_m, 180.0
+    cos_angle = float(np.clip(abs(float(np.dot(placed_thin_axis, goal_thin_axis)) / (placed_norm * goal_norm)), -1.0, 1.0))
+    rot_err_deg = float(np.degrees(np.arccos(cos_angle)))
+    return pos_err_m, rot_err_deg
+
+
+def _jimu_hide_goal_preview_role_if_complete(
+    demo,
+    args: argparse.Namespace,
+    role: str,
+    T_world_obj: np.ndarray,
+    *,
+    reason: str,
+) -> bool:
+    if not bool(getattr(args, "jimu_hide_goal_on_success", True)):
+        return False
+    env = getattr(demo, "env", None)
+    if env is None:
+        return False
+    normalized = direct.curobo_wrapper.normalize_object_name(role)
+    if normalized is None:
+        return False
+    actor_map = getattr(env.unwrapped, "_jimu_goal_preview_actor_map", {}) or {}
+    goal_pose_map = getattr(env.unwrapped, "_jimu_goal_preview_pose_map", {}) or {}
+    actors = list(actor_map.get(normalized) or [])
+    T_world_goal = goal_pose_map.get(normalized)
+    if T_world_goal is None:
+        T_world_goal = goal_pose_map.get(role)
+    if not actors or T_world_goal is None:
+        return False
+    pos_err_m, rot_err_deg = _jimu_goal_preview_pose_errors(T_world_obj, T_world_goal)
+    pos_tol_m = float(max(getattr(args, "jimu_goal_hide_pos_tol_m", 0.010), 0.0))
+    rot_tol_deg = float(max(getattr(args, "jimu_goal_hide_rot_tol_deg", 10.0), 0.0))
+    if pos_err_m > pos_tol_m or rot_err_deg > rot_tol_deg:
+        print(
+            f"[goal-preview] keep goal for {normalized}: "
+            f"pos_err={pos_err_m * 1000.0:.1f}mm/{pos_tol_m * 1000.0:.1f}mm, "
+            f"rot_err={rot_err_deg:.2f}deg/{rot_tol_deg:.2f}deg, reason={reason}"
+        )
+        return False
+    move_actor = getattr(direct.targeted.base, "move_actor_out_of_view", None)
+    for actor in actors:
+        try:
+            if callable(move_actor):
+                move_actor(actor)
+            else:
+                actor.set_pose(direct.targeted.Pose.create_from_pq(
+                    p=np.asarray([0.0, 0.0, -5.0], dtype=np.float32),
+                    q=np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                ))
+        except Exception:
+            pass
+    if reason == "placed_copy":
+        target_ghost = getattr(demo, "_target_object_goal_visual_actor", None)
+        if target_ghost is not None:
+            try:
+                if callable(move_actor):
+                    move_actor(target_ghost)
+                else:
+                    target_ghost.set_pose(direct.targeted.Pose.create_from_pq(
+                        p=np.asarray([0.0, 0.0, -5.0], dtype=np.float32),
+                        q=np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                    ))
+            except Exception:
+                pass
+    hidden = set(getattr(env.unwrapped, "_jimu_goal_preview_hidden_roles", set()) or set())
+    hidden.add(normalized)
+    env.unwrapped._jimu_goal_preview_hidden_roles = hidden
+    print(
+        f"[goal-preview] hid completed goal for {normalized}: "
+        f"pos_err={pos_err_m * 1000.0:.1f}mm, rot_err={rot_err_deg:.2f}deg, reason={reason}"
+    )
+    return True
+
+
+def _jimu_hide_precompleted_goal_previews(
+    demo,
+    args: argparse.Namespace,
+    scene_capture_cache: dict | None,
+) -> None:
+    if not isinstance(scene_capture_cache, dict):
+        return
+    objects = scene_capture_cache.get("objects")
+    if not isinstance(objects, dict):
+        return
+    for role, entry in list(objects.items()):
+        if not isinstance(entry, dict) or entry.get("T_world_obj") is None:
+            continue
+        try:
+            T_world_obj = np.asarray(entry["T_world_obj"], dtype=np.float32).reshape(4, 4)
+        except Exception:
+            continue
+        _jimu_hide_goal_preview_role_if_complete(demo, args, str(role), T_world_obj, reason="precompleted_scene_cache")
+
+
+def _jimu_spawn_goal_preview_visuals(demo, args: argparse.Namespace, scene_capture_cache: dict | None) -> None:
+    if bool(getattr(demo, "_jimu_goal_preview_spawned", False)):
+        return
+    if not bool(getattr(args, "show_goal_preview", False)):
+        return
+    env = getattr(demo, "env", None)
+    if env is None:
+        return
+    try:
+        direct.targeted.base.hide_env_goal_visual(env)
+    except Exception:
+        pass
+    T_world_floor = _jimu_floor_pose_from_scene_cache(scene_capture_cache)
+    if T_world_floor is None:
+        T_world_floor = _jimu_floor_pose_from_fixed_scene_file(args)
+    env.unwrapped._jimu_goal_preview_actors = _jimu_spawn_goal_preview_visuals_for_floor_pose(env, args, T_world_floor)
+    demo._jimu_goal_preview_spawned = True
+    _jimu_hide_precompleted_goal_previews(demo, args, scene_capture_cache)
+
+
+def _jimu_zero_actor_velocity(actor) -> None:
+    if actor is None:
+        return
+    zero = np.zeros(3, dtype=np.float32)
+    for method_name in ("set_linear_velocity", "set_velocity"):
+        method = getattr(actor, method_name, None)
+        if callable(method):
+            try:
+                method(zero)
+            except Exception:
+                pass
+    method = getattr(actor, "set_angular_velocity", None)
+    if callable(method):
+        try:
+            method(zero)
+        except Exception:
+            pass
+
+
+def _jimu_pin_active_object_to_pose(demo, T_world_obj: np.ndarray) -> None:
+    actor = getattr(getattr(demo, "base_env", None), "obj", None)
+    if actor is None:
+        return
+    T = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+    pos = T[:3, 3].astype(np.float32)
+    quat = direct.targeted.base.bridge_mod_mat2quat(T[:3, :3]).astype(np.float32)
+    actor.set_pose(direct.targeted.Pose.create_from_pq(p=pos, q=quat))
+    _jimu_zero_actor_velocity(actor)
+    try:
+        direct._single_scene_refresh_after_pose_change(demo)
+    except Exception:
+        pass
+
+
+def _jimu_snap_target_pose_collision_free(
+    demo,
+    args,
+    normalized: str,
+    T_world_obj: np.ndarray,
+) -> tuple[bool, str]:
+    scene_capture_cache = getattr(demo, "scene_capture_cache_ref", None)
+    pose_map = _jimu_completed_pose_map_from_cache(scene_capture_cache)
+    if not pose_map:
+        return True, "no completed pieces"
+    half_extents = _jimu_final_state_collision_half_extents(args)
+    tol_m = float(max(getattr(args, "jimu_final_state_penetration_tol_m", 0.0005), 0.0))
+    for role, other_T in pose_map.items():
+        other_name = direct.curobo_wrapper.normalize_object_name(role) or str(role)
+        if other_name == normalized:
+            continue
+        overlaps, penetration_m = _jimu_obb_penetration_m(T_world_obj, other_T, half_extents)
+        if overlaps and penetration_m > tol_m:
+            return (
+                False,
+                f"{normalized} would penetrate {other_name} by {penetration_m * 1000.0:.3f}mm",
+            )
+    return True, f"checked {len(pose_map)} completed pose(s)"
+
+
+def _jimu_update_frozen_active_object_pose(demo, T_world_obj: np.ndarray) -> None:
+    obj_pose = direct.targeted.Pose.create_from_pq(
+        p=T_world_obj[:3, 3].astype(np.float32),
+        q=direct.targeted.base.bridge_mod_mat2quat(T_world_obj[:3, :3]).astype(np.float32),
+    )
+    demo._freeze_active_object_before_grasp = True
+    demo._frozen_active_object_pose = (
+        direct.targeted.base.flatten_np(obj_pose.p)[:3].astype(np.float32).copy(),
+        direct.targeted.base.flatten_np(obj_pose.q)[:4].astype(np.float32).copy(),
+    )
+
+
+def _jimu_maybe_snap_released_piece_to_goal_if_valid(
+    demo,
+    args,
+    released_T: np.ndarray | None,
+    predicted_T_override: np.ndarray | None = None,
+) -> np.ndarray | None:
+    if not bool(getattr(args, "jimu_snap_released_piece_to_goal_if_valid", False)):
+        return released_T
+    if released_T is None:
+        print("[jimu-release-snap] skipped: released pose is unavailable")
+        return released_T
+    normalized = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if normalized is None:
+        print("[jimu-release-snap] skipped: object_name is unavailable")
+        return released_T
+    predicted_T = predicted_T_override
+    if predicted_T is None:
+        predicted_T = _jimu_predicted_place_T_world_obj_from_runtime(demo, args)
+    if predicted_T is None:
+        print(f"[jimu-release-snap] skipped for {normalized}: target pose is unavailable")
+        return released_T
+    released_T = np.asarray(released_T, dtype=np.float32).reshape(4, 4).copy()
+    predicted_T = np.asarray(predicted_T, dtype=np.float32).reshape(4, 4).copy()
+    pos_err_m, rot_err_deg = _jimu_goal_preview_pose_errors(released_T, predicted_T)
+    pos_tol_m = float(max(getattr(args, "jimu_release_pos_tol_m", 0.010), 0.0))
+    rot_tol_deg = float(max(getattr(args, "jimu_release_rot_tol_deg", 10.0), 0.0))
+    if pos_err_m > pos_tol_m or rot_err_deg > rot_tol_deg:
+        print(
+            f"[jimu-release-snap] skipped for {normalized}: released pose outside tolerance, "
+            f"pos_err={pos_err_m * 1000.0:.1f}mm/{pos_tol_m * 1000.0:.1f}mm, "
+            f"rot_err={rot_err_deg:.2f}deg/{rot_tol_deg:.2f}deg"
+        )
+        return released_T
+    collision_ok, collision_reason = _jimu_snap_target_pose_collision_free(demo, args, normalized, predicted_T)
+    if not collision_ok:
+        print(f"[jimu-release-snap] skipped for {normalized}: {collision_reason}")
+        return released_T
+    _jimu_pin_active_object_to_pose(demo, predicted_T)
+    _jimu_set_real_piece_visual(getattr(getattr(demo, "base_env", None), "obj", None))
+    _jimu_update_frozen_active_object_pose(demo, predicted_T)
+    demo._scene_cache_placed_object_world_pose = predicted_T.copy()
+    scene_capture_cache = getattr(demo, "scene_capture_cache_ref", None)
+    objects = scene_capture_cache.setdefault("objects", {}) if isinstance(scene_capture_cache, dict) else {}
+    entry = objects.setdefault(normalized, {}) if isinstance(objects, dict) else {}
+    if isinstance(entry, dict):
+        entry["T_world_obj"] = predicted_T.copy()
+        entry["placed"] = True
+    env = getattr(demo, "env", None)
+    if env is not None:
+        actor_map = getattr(env.unwrapped, "_jimu_placed_piece_actor_map", {}) or {}
+        actor = actor_map.get(normalized) if isinstance(actor_map, dict) else None
+        if actor is not None:
+            _jimu_set_actor_pose(actor, predicted_T)
+            _jimu_zero_actor_velocity(actor)
+        target_map = dict(getattr(env.unwrapped, "_jimu_placed_piece_target_pose_map", {}) or {})
+        target_map[normalized] = predicted_T.copy()
+        env.unwrapped._jimu_placed_piece_target_pose_map = target_map
+    direct.targeted.base.update_attached_box_visual(demo, visible=False)
+    direct.targeted.base.sync_planner_qpos_from_demo(demo)
+    print(
+        f"[jimu-release-snap] snapped {normalized} to target after validated release: "
+        f"pos_err={pos_err_m * 1000.0:.1f}mm/{pos_tol_m * 1000.0:.1f}mm, "
+        f"rot_err={rot_err_deg:.2f}deg/{rot_tol_deg:.2f}deg, collision={collision_reason}"
+    )
+    return predicted_T
+
+
+def _jimu_set_scene_gravity(demo, args) -> None:
+    if not bool(getattr(args, "jimu_disable_gravity", True)):
+        return
+    env = getattr(demo, "env", None)
+    sim_config_gravity = getattr(
+        getattr(getattr(env, "unwrapped", None), "sim_config", None),
+        "scene_config",
+        None,
+    )
+    sim_config_gravity = getattr(sim_config_gravity, "gravity", None)
+    if sim_config_gravity is not None:
+        print(f"[jimu-physics] ManiSkill sim_config gravity={np.round(np.asarray(sim_config_gravity), 4).tolist()}")
+    scene = getattr(getattr(env, "unwrapped", None), "scene", None)
+    set_gravity = getattr(scene, "set_gravity", None)
+    if not callable(set_gravity):
+        physx_system = getattr(scene, "physx_system", None)
+        config = getattr(physx_system, "config", None)
+        gravity = getattr(config, "gravity", None)
+        if gravity is not None:
+            print(f"[jimu-physics] current SAPIEN scene gravity={np.round(np.asarray(gravity), 4).tolist()}")
+        return
+    try:
+        set_gravity([0.0, 0.0, 0.0])
+        print("[jimu-physics] disabled scene gravity for Jimu tile assembly")
+    except Exception as exc:
+        print(f"[jimu-physics] warning: failed to disable gravity: {exc}")
+
+
+def settle_released_active_object_for_scene_cache_jimu(demo, args) -> np.ndarray | None:
+    if not bool(getattr(args, "jimu_pin_released_piece_to_goal", False)):
+        released_T = _ORIGINAL_SETTLE_RELEASED_ACTIVE_OBJECT_FOR_SCENE_CACHE(demo, args)
+        released_T = _jimu_maybe_snap_released_piece_to_goal_if_valid(demo, args, released_T)
+        if (
+            released_T is not None
+            and bool(getattr(args, "jimu_disable_gravity", True))
+            and _is_complex_source_stack_mode(args)
+        ):
+            _jimu_materialize_released_piece_before_clearance(demo, args, released_T)
+        return released_T
+    if bool(getattr(args, "jimu_disable_gravity", True)):
+        predicted_T = _jimu_predicted_place_T_world_obj_from_runtime(demo, args)
+        if predicted_T is None:
+            try:
+                place_state_cache = getattr(args, "_targeted_place_state_cache", None) or {"used_slots_by_target": {}}
+                rule = direct.targeted.get_place_rule(getattr(args, "object_name", None))
+                plans = direct.targeted.build_targeted_place_plan_variants(
+                    demo,
+                    None,
+                    getattr(demo, "scene_capture_cache_ref", None),
+                    rule,
+                    place_state_cache,
+                    args,
+                    T_tcp_obj_override=np.eye(4, dtype=np.float32),
+                ) if rule is not None else []
+                if plans:
+                    predicted_T = np.asarray(plans[0].T_world_obj_desired, dtype=np.float32).reshape(4, 4).copy()
+                    demo._jimu_last_predicted_place_T_world_obj = predicted_T.copy()
+                    args._jimu_last_predicted_place_T_world_obj = predicted_T.copy()
+            except Exception as exc:
+                print(f"[jimu-physics] warning: failed to recompute target pose before pinning: {exc}")
+        if predicted_T is not None:
+            _jimu_pin_active_object_to_pose(demo, predicted_T)
+            _jimu_set_real_piece_visual(getattr(getattr(demo, "base_env", None), "obj", None))
+            _jimu_update_frozen_active_object_pose(demo, predicted_T)
+            demo._scene_cache_placed_object_world_pose = predicted_T.copy()
+            direct.targeted.base.update_attached_box_visual(demo, visible=False)
+            direct.targeted.base.sync_planner_qpos_from_demo(demo)
+            print(
+                "[jimu-physics] debug-pinned released active object at target pose with gravity disabled: "
+                f"world translation={np.round(predicted_T[:3, 3], 6).tolist()}"
+            )
+            return predicted_T
+        print("[jimu-physics] gravity disabled but no predicted target pose is available; falling back to normal settle")
+    return _ORIGINAL_SETTLE_RELEASED_ACTIVE_OBJECT_FOR_SCENE_CACHE(demo, args)
+
+
+def _jimu_materialize_released_piece_before_clearance(demo, args, T_world_obj: np.ndarray) -> None:
+    normalized = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if normalized is None:
+        return
+    early_roles = set(getattr(demo, "_jimu_early_placed_copy_roles", set()) or set())
+    if normalized in early_roles:
+        return
+    T_world_obj = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4).copy()
+    actor = _jimu_build_placed_copy_actor(demo, normalized, args, T_world_obj)
+    if actor is None:
+        return
+    registry = direct._single_scene_registry(demo)
+    registry[normalized] = {
+        "object_name": normalized,
+        "actor": actor,
+        "actor_name": f"scene_obstacle_{normalized}",
+        "planner_actor_name": f"scene_obstacle_{normalized}",
+        "object_args": args,
+        "placed_copy_actor": True,
+    }
+    demo._single_scene_object_registry = registry
+    scene_capture_cache = getattr(demo, "scene_capture_cache_ref", None)
+    objects = scene_capture_cache.setdefault("objects", {}) if isinstance(scene_capture_cache, dict) else {}
+    entry = objects.setdefault(normalized, {}) if isinstance(objects, dict) else {}
+    if isinstance(entry, dict):
+        entry["object_name"] = normalized
+        entry["T_world_obj"] = T_world_obj.copy()
+        entry["placed"] = True
+    demo._scene_cache_placed_object_world_pose = T_world_obj.copy()
+    demo._attached_box_visual_visible = False
+    demo._attached_object_visual_active = False
+    direct.targeted.base.update_attached_box_visual(demo, visible=False)
+    moved = _jimu_move_active_source_actor_to_template(
+        demo,
+        scene_capture_cache,
+        reason=f"release materialization for {normalized}",
+    )
+    demo._scene_cache_placed_object_world_pose = T_world_obj.copy()
+    if isinstance(entry, dict):
+        entry["T_world_obj"] = T_world_obj.copy()
+        entry["placed"] = True
+    early_roles.add(normalized)
+    demo._jimu_early_placed_copy_roles = early_roles
+    _jimu_hide_goal_preview_role_if_complete(demo, args, normalized, T_world_obj, reason="release_materialized")
+    print(
+        f"[jimu-source-stack] materialized released piece before clearance for {normalized}: "
+        f"world translation={np.round(T_world_obj[:3, 3], 6).tolist()}, moved_source={bool(moved)}"
+    )
+
+
+def cache_successfully_placed_object_world_pose_jimu_source_stack(demo, object_name: str, object_args) -> None:
+    original = _ORIGINAL_CACHE_SUCCESSFULLY_PLACED_OBJECT_WORLD_POSE
+    if callable(original):
+        original(demo, object_name, object_args)
+    if not _is_complex_source_stack_mode(object_args):
+        return
+    normalized = direct.curobo_wrapper.normalize_object_name(object_name)
+    if normalized is None:
+        return
+    scene_capture_cache = getattr(demo, "scene_capture_cache_ref", None)
+    objects = scene_capture_cache.get("objects") if isinstance(scene_capture_cache, dict) else None
+    entry = objects.get(normalized) if isinstance(objects, dict) else None
+    if not isinstance(entry, dict) or entry.get("T_world_obj") is None:
+        return
+    try:
+        T_world_obj = np.asarray(entry["T_world_obj"], dtype=np.float32).reshape(4, 4)
+        early_roles = set(getattr(demo, "_jimu_early_placed_copy_roles", set()) or set())
+        if normalized in early_roles:
+            entry["placed"] = True
+            _jimu_hide_goal_preview_role_if_complete(demo, object_args, normalized, T_world_obj, reason="early_placed_copy")
+            print(
+                f"[jimu-source-stack] reused early placed copy for {normalized}: "
+                f"world translation={np.round(T_world_obj[:3, 3], 6).tolist()}"
+            )
+            return
+        if bool(getattr(object_args, "jimu_pin_released_piece_to_goal", False)):
+            predicted_T = _jimu_predicted_place_T_world_obj_from_runtime(demo, object_args)
+            if predicted_T is not None:
+                T_world_obj = predicted_T
+                entry["T_world_obj"] = T_world_obj.copy()
+                entry["placed"] = True
+                print(
+                    f"[jimu-source-stack] debug using predicted final pose for {normalized}: "
+                    f"world translation={np.round(T_world_obj[:3, 3], 6).tolist()}"
+                )
+        else:
+            entry["placed"] = True
+            print(
+                f"[jimu-source-stack] using released simulation pose for {normalized}: "
+                f"world translation={np.round(T_world_obj[:3, 3], 6).tolist()}"
+            )
+        actor = _jimu_build_placed_copy_actor(demo, normalized, object_args, T_world_obj)
+        if actor is None:
+            return
+        registry = direct._single_scene_registry(demo)
+        registry[normalized] = {
+            "object_name": normalized,
+            "actor": actor,
+            "actor_name": f"scene_obstacle_{normalized}",
+            "planner_actor_name": f"scene_obstacle_{normalized}",
+            "object_args": object_args,
+            "placed_copy_actor": True,
+        }
+        demo._single_scene_object_registry = registry
+        print(
+            f"[jimu-source-stack] kept placed copy for {normalized}: "
+            f"world translation={np.round(T_world_obj[:3, 3], 6).tolist()}"
+        )
+        _jimu_move_active_source_actor_to_template(demo, scene_capture_cache, reason=f"placing {normalized}")
+        _jimu_hide_goal_preview_role_if_complete(demo, object_args, normalized, T_world_obj, reason="placed_copy")
+    except Exception as exc:
+        print(f"[jimu-source-stack] warning: failed to keep placed copy for {normalized}: {exc}")
+
+
+def _parse_role_instance_map(value: Any) -> dict[str, int]:
+    mapping: dict[str, int] = {}
+    for item in _split_mapping_items(value):
+        if ":" not in item and "=" not in item:
+            raise ValueError(f"Invalid --jimu-role-instance-map item: {item!r}; use role:index")
+        sep = ":" if ":" in item else "="
+        role_raw, index_raw = item.split(sep, 1)
+        role = direct.curobo_wrapper.normalize_object_name(role_raw)
+        if role is None:
+            raise ValueError(f"Invalid role in --jimu-role-instance-map: {role_raw!r}")
+        mapping[role] = int(index_raw)
+    return mapping
+
+
+def _split_mapping_items(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = [value]
+    else:
+        raw_items = list(value)
+    items: list[str] = []
+    for item in raw_items:
+        for part in str(item).replace(",", " ").split():
+            if part:
+                items.append(part)
+    return items
+
+
+def _load_scaled_jimu_extents() -> np.ndarray:
+    global _JIMU_SCALED_EXTENTS_CACHE
+    if _JIMU_SCALED_EXTENTS_CACHE is not None:
+        return _JIMU_SCALED_EXTENTS_CACHE.copy()
+    candidate_paths: list[tuple[Path, float]] = []
+    if PORTABLE_DEFAULT_METRIC_MESH_FILE.exists():
+        candidate_paths.append((PORTABLE_DEFAULT_METRIC_MESH_FILE, 1.0))
+    if PORTABLE_DEFAULT_MESH_FILE.exists():
+        candidate_paths.append((PORTABLE_DEFAULT_MESH_FILE, 0.1))
+    try:
+        spec = object_specs.get_object_spec(JIMU_PROVIDER_OBJECT_NAME)
+        if spec is not None:
+            _, sim_scale = object_specs.resolve_object_spec_scales(spec)
+            candidate_paths.append((Path(spec.sim_asset_file or spec.mesh_file).expanduser(), float(sim_scale)))
+    except Exception as exc:
+        print(f"[jimu config] warning: failed to resolve red_jimu_cube spec extents, using fallback candidates: {exc}")
+    for mesh_path, sim_scale in candidate_paths:
+        if not mesh_path.exists():
+            continue
+        try:
+            loaded = trimesh.load(mesh_path, force="scene")
+            bounds = np.asarray(loaded.bounds, dtype=np.float32)
+            extents = (bounds[1] - bounds[0]) * float(sim_scale)
+            if extents.shape == (3,) and np.all(np.isfinite(extents)) and float(np.min(extents)) > 1e-6:
+                _JIMU_SCALED_EXTENTS_CACHE = extents.astype(np.float32)
+                return _JIMU_SCALED_EXTENTS_CACHE.copy()
+        except Exception as exc:
+            print(f"[jimu config] warning: failed to read red_jimu_cube extents from {mesh_path}: {exc}")
+    _JIMU_SCALED_EXTENTS_CACHE = DEFAULT_JIMU_MESH_EXTENTS_M.copy()
+    return _JIMU_SCALED_EXTENTS_CACHE.copy()
+
+
+def _jimu_mesh_file_override(args: argparse.Namespace | None = None) -> str | None:
+    raw = str(getattr(args, "jimu_mesh_file", "") if args is not None else "").strip()
+    if raw:
+        return str(Path(raw).expanduser())
+    if PORTABLE_DEFAULT_METRIC_MESH_FILE.exists():
+        return str(PORTABLE_DEFAULT_METRIC_MESH_FILE)
+    if PORTABLE_DEFAULT_MESH_FILE.exists():
+        return str(PORTABLE_DEFAULT_MESH_FILE)
+    return None
+
+
+def _jimu_mesh_default_scale(mesh_file: str | None) -> float:
+    if not mesh_file:
+        return 0.1
+    path = Path(str(mesh_file)).expanduser()
+    try:
+        loaded = trimesh.load(path, force="scene")
+        bounds = np.asarray(loaded.bounds, dtype=np.float32)
+        extents = bounds[1] - bounds[0]
+        if extents.shape == (3,) and np.all(np.isfinite(extents)) and float(np.max(extents)) < 0.2:
+            return 1.0
+    except Exception:
+        pass
+    return 0.1
+
+
+def _rpy_deg_from_matrix(rotation: np.ndarray) -> tuple[float, float, float]:
+    roll, pitch, yaw = mat2euler(np.asarray(rotation, dtype=np.float64).reshape(3, 3), axes="sxyz")
+    values = np.rad2deg([roll, pitch, yaw])
+    return tuple(float(v) for v in values)
+
+
+def _normalize_vec(vec: np.ndarray, eps: float = 1e-8) -> np.ndarray | None:
+    arr = np.asarray(vec, dtype=np.float32).reshape(3)
+    norm = float(np.linalg.norm(arr))
+    if norm <= eps:
+        return None
+    return (arr / norm).astype(np.float32)
+
+
+def _horizontal_axis(vec: np.ndarray, *, snap_cardinal: bool) -> np.ndarray | None:
+    arr = np.asarray(vec, dtype=np.float32).reshape(3).copy()
+    arr[2] = 0.0
+    axis = _normalize_vec(arr)
+    if axis is None:
+        return None
+    if not snap_cardinal:
+        return axis
+    cardinals = (
+        np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([-1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        np.array([0.0, -1.0, 0.0], dtype=np.float32),
+    )
+    return max(cardinals, key=lambda candidate: float(np.dot(axis, candidate))).copy()
+
+
+def _rotation_from_xy_z(x_axis: np.ndarray, y_axis: np.ndarray, z_axis: np.ndarray) -> np.ndarray:
+    x = _normalize_vec(x_axis)
+    y = _normalize_vec(y_axis)
+    z = _normalize_vec(z_axis)
+    if x is None or y is None or z is None:
+        raise ValueError("cannot construct Jimu canonical frame from degenerate axis")
+    R = np.column_stack([x, y, z]).astype(np.float32)
+    if float(np.linalg.det(R)) < 0.0:
+        x = -x
+        R = np.column_stack([x, y, z]).astype(np.float32)
+    return R
+
+
+def _raw_camera_pose_from_base_pose(args: argparse.Namespace, T_base_cam: np.ndarray, T_base_obj: np.ndarray) -> np.ndarray:
+    T_base_cam = np.asarray(T_base_cam, dtype=np.float32).reshape(4, 4)
+    T_base_obj = np.asarray(T_base_obj, dtype=np.float32).reshape(4, 4)
+    inv_fix = np.linalg.inv(_jimu_cad_to_sim_local_fix(args)).astype(np.float32)
+    if bool(getattr(args, "use_direct_camera_extrinsic", False)):
+        T_cam_obj_fixed = np.linalg.inv(T_base_cam).astype(np.float32) @ T_base_obj
+    else:
+        T_cam_obj_fixed = T_base_cam @ T_base_obj
+    return (T_cam_obj_fixed @ inv_fix).astype(np.float32)
+
+
+def _canonical_jimu_base_pose(
+    role: str,
+    T_base_obj: np.ndarray,
+    *,
+    floor_T_base_obj: np.ndarray | None,
+    args: argparse.Namespace,
+) -> np.ndarray:
+    T_base_obj = np.asarray(T_base_obj, dtype=np.float32).reshape(4, 4)
+    out = np.eye(4, dtype=np.float32)
+    out[:3, 3] = T_base_obj[:3, 3]
+    snap_cardinal = bool(getattr(args, "jimu_canonical_snap_cardinal", True))
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    if role == JIMU_FLOOR_ROLE:
+        x_axis = _horizontal_axis(T_base_obj[:3, 0], snap_cardinal=snap_cardinal)
+        if x_axis is None:
+            x_axis = _horizontal_axis(T_base_obj[:3, 2], snap_cardinal=snap_cardinal)
+        if x_axis is None:
+            x_axis = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        y_axis = world_up
+        z_axis = _normalize_vec(np.cross(x_axis, y_axis))
+        if z_axis is None:
+            z_axis = np.array([0.0, -1.0, 0.0], dtype=np.float32)
+        out[:3, :3] = _rotation_from_xy_z(x_axis, y_axis, z_axis)
+        return out
+
+    y_axis = _horizontal_axis(T_base_obj[:3, 1], snap_cardinal=snap_cardinal)
+    if y_axis is None:
+        best_axis = None
+        best_score = -float("inf")
+        for axis_idx in (0, 1, 2):
+            axis = _horizontal_axis(T_base_obj[:3, axis_idx], snap_cardinal=snap_cardinal)
+            if axis is None:
+                continue
+            score = 1.0 - abs(float(T_base_obj[2, axis_idx]))
+            if score > best_score:
+                best_score = score
+                best_axis = axis
+        y_axis = best_axis
+    if y_axis is None and floor_T_base_obj is not None:
+        floor_p = np.asarray(floor_T_base_obj, dtype=np.float32).reshape(4, 4)[:3, 3]
+        y_axis = _horizontal_axis(T_base_obj[:3, 3] - floor_p, snap_cardinal=snap_cardinal)
+    if y_axis is None:
+        y_axis = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    z_axis = world_up
+    x_axis = _normalize_vec(np.cross(y_axis, z_axis))
+    if x_axis is None:
+        x_axis = np.array([0.0, -1.0, 0.0], dtype=np.float32)
+    y_axis = _normalize_vec(np.cross(z_axis, x_axis))
+    if y_axis is None:
+        y_axis = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    out[:3, :3] = _rotation_from_xy_z(x_axis, y_axis, z_axis)
+    return out
+
+
+def _canonicalize_jimu_result_item(
+    item: dict,
+    role: str,
+    args: argparse.Namespace,
+    T_base_cam: np.ndarray,
+    *,
+    floor_T_base_obj: np.ndarray | None,
+) -> tuple[dict, np.ndarray]:
+    corrected = copy.deepcopy(item)
+    T_cam_obj = np.asarray(corrected["T_cam_obj"], dtype=np.float32).reshape(4, 4)
+    T_base_before = _map_cam_pose_to_base_for_assignment(args, T_base_cam, T_cam_obj)
+    if not bool(getattr(args, "jimu_canonicalize_local_frames", True)):
+        return corrected, T_base_before
+    T_base_after = _canonical_jimu_base_pose(
+        role,
+        T_base_before,
+        floor_T_base_obj=floor_T_base_obj,
+        args=args,
+    )
+    corrected["T_cam_obj"] = _raw_camera_pose_from_base_pose(args, T_base_cam, T_base_after)
+    corrected["jimu_canonical_frame_applied"] = True
+    corrected["jimu_canonical_axis_dot_base_z_before"] = T_base_before[2, :3].astype(float).tolist()
+    corrected["jimu_canonical_axis_dot_base_z_after"] = T_base_after[2, :3].astype(float).tolist()
+    corrected["jimu_canonical_base_translation"] = T_base_after[:3, 3].astype(float).tolist()
+    print(
+        f"[jimu-sam6d] canonicalized {role} local frame: "
+        f"axis_z_before={np.round(T_base_before[2, :3], 3).tolist()} "
+        f"axis_z_after={np.round(T_base_after[2, :3], 3).tolist()}"
+    )
+    return corrected, T_base_after
+
+
+def _jimu_symmetry_degrees(args: argparse.Namespace) -> list[float]:
+    raw_values = list(getattr(args, "jimu_place_symmetry_deg", [0.0, 90.0, 180.0, 270.0]) or [])
+    values: list[float] = []
+    seen: set[int] = set()
+    for value in raw_values:
+        deg = ((float(value) + 180.0) % 360.0) - 180.0
+        if abs(deg + 180.0) <= 1e-6:
+            deg = 180.0
+        bucket = int(round(deg))
+        if bucket in seen:
+            continue
+        seen.add(bucket)
+        values.append(float(deg))
+    return values or [0.0]
+
+
+def _jimu_wall_local_pose_specs() -> dict[str, place_rules.LocalPoseSpec]:
+    # The red_jimu_cube mesh uses local Y as the thin axis. In the floor frame,
+    # local Y is the floor normal, local X/Z span the plate.
+    extents = _load_scaled_jimu_extents()
+    half_x = float(extents[0] * 0.5)
+    half_thick = float(extents[1] * 0.5)
+    half_z = float(extents[2] * 0.5)
+    side_clearance = float(_JIMU_WALL_SIDE_CLEARANCE_M)
+    bottom_clearance = float(_JIMU_WALL_BOTTOM_CLEARANCE_M)
+
+    floor_lower_y = -half_thick
+    wall_center_y = floor_lower_y + bottom_clearance + half_z
+    x_offset = half_x + half_thick + side_clearance
+    z_offset = half_z + half_thick + side_clearance
+
+    rotations = {
+        "right_wall": np.column_stack(
+            [
+                [0.0, 0.0, 1.0],  # object local X along floor +Z
+                [1.0, 0.0, 0.0],  # object local Y/thickness outward
+                [0.0, 1.0, 0.0],  # object local Z vertical
+            ]
+        ),
+        "left_wall": np.column_stack(
+            [
+                [0.0, 0.0, -1.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ]
+        ),
+        "back_wall": np.column_stack(
+            [
+                [-1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+            ]
+        ),
+        "front_wall": np.column_stack(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 1.0, 0.0],
+            ]
+        ),
+    }
+    positions = {
+        "right_wall": (x_offset, wall_center_y, 0.0),
+        "left_wall": (-x_offset, wall_center_y, 0.0),
+        "back_wall": (0.0, wall_center_y, z_offset),
+        "front_wall": (0.0, wall_center_y, -z_offset),
+    }
+    return {
+        role: place_rules.LocalPoseSpec(
+            position=tuple(float(v) for v in positions[role]),
+            rpy_deg=_rpy_deg_from_matrix(rotations[role]),
+        )
+        for role in JIMU_FIRST_LAYER_ROLES
+    }
+
+
+def _translate_local_pose(
+    pose: place_rules.LocalPoseSpec,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    dz: float = 0.0,
+) -> place_rules.LocalPoseSpec:
+    return place_rules.LocalPoseSpec(
+        position=(
+            float(pose.position[0] + dx),
+            float(pose.position[1] + dy),
+            float(pose.position[2] + dz),
+        ),
+        rpy_deg=pose.rpy_deg,
+    )
+
+
+def _role_name(prefix: str, layer: int, side: str) -> str:
+    return f"{prefix}_l{int(layer)}_{side}"
+
+
+def _room_floor_role_name(structure_name: str, room_index: int) -> str:
+    if int(room_index) <= 1:
+        return JIMU_FLOOR_ROLE
+    return f"{_cell_room_prefix(structure_name, room_index)}_floor"
+
+
+def _room_role_specs(
+    room_prefix: str,
+    *,
+    target_floor_name: str,
+    sides: tuple[str, ...],
+    layers: int,
+    layer_z_gap: float,
+) -> dict[str, JimuRoleSpec]:
+    base_specs = _jimu_wall_local_pose_specs()
+    specs: dict[str, JimuRoleSpec] = {}
+    layer_z_gap = float(layer_z_gap)
+    stacked_pose = place_rules.LocalPoseSpec(
+        position=(0.0, 0.0, layer_z_gap),
+        rpy_deg=(0.0, 0.0, 0.0),
+    )
+    high_stacked_pose = place_rules.LocalPoseSpec(
+        position=(0.0, 0.0, layer_z_gap * JIMU_THIRD_LAYER_Z_GAP_SCALE),
+        rpy_deg=(0.0, 0.0, 0.0),
+    )
+    for layer in range(1, int(layers) + 1):
+        layer_sides = tuple(sides)
+        if layer >= 3 and set(layer_sides) == {"right", "back", "left", "front"}:
+            layer_sides = ("front", "left", "back", "right")
+        elif layer > 1 and len(layer_sides) == 3:
+            layer_sides = tuple(reversed(layer_sides))
+        for side in layer_sides:
+            base_role = f"{side}_wall"
+            target_name = target_floor_name if layer == 1 else _role_name(room_prefix, layer - 1, side)
+            role = _role_name(room_prefix, layer, side)
+            local_pose = (
+                base_specs[base_role]
+                if layer == 1
+                else high_stacked_pose if layer >= 3 else stacked_pose
+            )
+            specs[role] = JimuRoleSpec(
+                name=role,
+                target_name=target_name,
+                local_pose=local_pose,
+                layer=layer,
+            )
+    return specs
+
+
+def _make_structure_from_specs(name: str, specs: dict[str, JimuRoleSpec]) -> JimuStructureSpec:
+    ordered = sorted(specs.values(), key=lambda item: (int(item.layer), int(item.order), item.name))
+    pick_roles = tuple(item.name for item in ordered)
+    scene_roles = (JIMU_FLOOR_ROLE, *pick_roles)
+    first_layer_roles = tuple(item.name for item in ordered if int(item.layer) <= 1)
+    return JimuStructureSpec(
+        name=name,
+        pick_roles=pick_roles,
+        scene_roles=scene_roles,
+        role_specs={item.name: item for item in ordered},
+        first_layer_roles=first_layer_roles,
+    )
+
+
+def _jimu_role_phase(spec: JimuRoleSpec) -> tuple[int, int]:
+    layer = int(spec.layer)
+    if layer <= 0:
+        return (0, 0)
+    role = str(spec.name).lower()
+    if "_wall_shared_" in role:
+        kind_rank = 0
+    elif role.endswith("_left_l1") or role.endswith("_right_l1") or "_left_l" in role or "_right_l" in role:
+        kind_rank = 1
+    elif role.endswith("_front_l1") or role.endswith("_back_l1") or "_front_l" in role or "_back_l" in role:
+        kind_rank = 2
+    else:
+        kind_rank = 3
+    return (max(layer, 1), kind_rank)
+
+
+def _jimu_role_target_xy(structure: JimuStructureSpec, role: str, _seen: set[str] | None = None) -> tuple[float, float]:
+    if _seen is None:
+        _seen = set()
+    if role in _seen:
+        return (0.0, 0.0)
+    _seen.add(role)
+    spec = structure.role_specs.get(role)
+    if spec is None:
+        return (0.0, 0.0)
+    if int(spec.layer) >= 2 and spec.target_name in structure.role_specs:
+        return _jimu_role_target_xy(structure, spec.target_name, _seen)
+    position = tuple(float(v) for v in spec.local_pose.position)
+    return (position[0], position[2])
+
+
+def _jimu_role_kind(spec: JimuRoleSpec) -> str:
+    role = str(spec.name).lower()
+    if int(spec.layer) <= 0 or "_floor" in role or role == JIMU_FLOOR_ROLE:
+        return "floor"
+    if "_wall_shared_" in role:
+        return "shared_wall"
+    if "_wall_ext_" in role:
+        return "exterior_wall"
+    return "wall"
+
+
+_JIMU_EXTERIOR_WALL_ROLE_RE = re.compile(
+    r"_wall_ext_x(?P<x>[pn]\d+)_z(?P<z>[pn]\d+)_(?P<side>right|back|left|front)_l(?P<level>\d+)$"
+)
+
+
+def _jimu_parse_coord_token(token: str) -> int:
+    value = str(token)
+    if value.startswith("n"):
+        return -int(value[1:])
+    if value.startswith("p"):
+        return int(value[1:])
+    raise ValueError(f"invalid Jimu coordinate token: {token!r}")
+
+
+def _jimu_parse_exterior_wall_role(role: str) -> tuple[int, tuple[int, int], str] | None:
+    match = _JIMU_EXTERIOR_WALL_ROLE_RE.search(str(role))
+    if match is None:
+        return None
+    cell = (_jimu_parse_coord_token(match.group("x")), _jimu_parse_coord_token(match.group("z")))
+    return (int(match.group("level")), cell, str(match.group("side")))
+
+
+def _jimu_access_preserving_dependencies(structure: JimuStructureSpec) -> dict[str, tuple[str, ...]]:
+    exterior_by_cell: dict[tuple[int, tuple[int, int]], dict[str, str]] = {}
+    for role, spec in structure.role_specs.items():
+        if int(spec.layer) <= 0:
+            continue
+        parsed = _jimu_parse_exterior_wall_role(role)
+        if parsed is None:
+            continue
+        level, cell, side = parsed
+        exterior_by_cell.setdefault((level, cell), {})[side] = role
+
+    dependencies: dict[str, list[str]] = {}
+    for (level, _cell), side_roles in exterior_by_cell.items():
+        x_side_roles = [side_roles[side] for side in ("left", "right") if side in side_roles]
+        y_side_roles = [side_roles[side] for side in ("front", "back") if side in side_roles]
+        if len(x_side_roles) == 1 and len(y_side_roles) >= 2:
+            cap_role = x_side_roles[0]
+            for role in y_side_roles:
+                dependencies.setdefault(role, []).append(cap_role)
+        if len(y_side_roles) == 1 and len(x_side_roles) >= 2:
+            cap_role = y_side_roles[0]
+            for role in x_side_roles:
+                dependencies.setdefault(role, []).append(cap_role)
+    return {role: tuple(dict.fromkeys(deps)) for role, deps in dependencies.items()}
+
+
+def _jimu_build_order_nodes(
+    structure: JimuStructureSpec,
+    args: argparse.Namespace | None = None,
+) -> tuple[build_order.BuildOrderNode, ...]:
+    floor_roles = tuple(
+        role
+        for role in structure.pick_roles
+        if int(structure.role_specs[role].layer) <= 0
+    )
+    access_dependencies = (
+        _jimu_access_preserving_dependencies(structure)
+        if bool(getattr(args, "jimu_access_preserving_order", True) if args is not None else True)
+        else {}
+    )
+    nodes: list[build_order.BuildOrderNode] = []
+    for role in structure.pick_roles:
+        spec = structure.role_specs[role]
+        phase, kind_rank = _jimu_role_phase(spec)
+        deps: list[str] = []
+        if spec.target_name in structure.role_specs:
+            deps.append(str(spec.target_name))
+        if int(spec.layer) == 1:
+            deps.extend(floor_role for floor_role in floor_roles if floor_role != role)
+        deps.extend(access_dependencies.get(role, ()))
+        dep_tuple = tuple(dict.fromkeys(dep for dep in deps if dep != role))
+        nodes.append(
+            build_order.BuildOrderNode(
+                role=role,
+                layer=int(phase),
+                kind=_jimu_role_kind(spec),
+                kind_rank=int(kind_rank),
+                xy=_jimu_role_target_xy(structure, role),
+                dependencies=dep_tuple,
+            )
+        )
+    return tuple(nodes)
+
+
+def _jimu_build_order_reference_xy(args: argparse.Namespace | None) -> tuple[float, float]:
+    explicit = getattr(args, "jimu_build_order_reference_xy", None) if args is not None else None
+    if explicit is not None:
+        return (float(explicit[0]), float(explicit[1]))
+    refill_xy = getattr(args, "jimu_refill_slot_xy", None) if args is not None else None
+    if refill_xy is not None:
+        return (float(refill_xy[0]), float(refill_xy[1]))
+    return (0.0, -0.15)
+
+
+def _jimu_apply_build_order(structure: JimuStructureSpec, args: argparse.Namespace | None) -> JimuStructureSpec:
+    strategy = str(getattr(args, "jimu_build_order", "far_to_near") if args is not None else "far_to_near")
+    strategy = strategy.strip().lower().replace("-", "_")
+    if structure.name == "four_wall" or strategy in {"as_is", "legacy", "none"}:
+        return structure
+    reference_xy = _jimu_build_order_reference_xy(args)
+    config = build_order.BuildOrderConfig(reference_xy=reference_xy, distance_policy=strategy)
+    report = build_order.compute_build_order(
+        _jimu_build_order_nodes(structure, args),
+        config,
+        precompleted={JIMU_FLOOR_ROLE},
+    )
+    print(build_order.explain_build_order(report, config))
+    if not report.ok:
+        details = "; ".join(f"{issue.code}: {issue.message}" for issue in report.issues)
+        raise ValueError(f"failed to compute Jimu build order for {structure.name}: {details}")
+    ordered_roles = report.roles
+    first_layer = tuple(role for role in ordered_roles if int(structure.role_specs[role].layer) <= 1)
+    print(
+        f"[jimu-order] build_order={strategy}, reference_xy={np.round(np.asarray(reference_xy), 4).tolist()}, "
+        f"pick_roles={list(ordered_roles)}"
+    )
+    return JimuStructureSpec(
+        name=structure.name,
+        pick_roles=ordered_roles,
+        scene_roles=(JIMU_FLOOR_ROLE, *ordered_roles),
+        role_specs=structure.role_specs,
+        first_layer_roles=first_layer,
+    )
+
+
+def _jimu_order_cycle_names_from_active_structure(names: list[str], args: argparse.Namespace | None) -> list[str]:
+    strategy = str(getattr(args, "jimu_build_order", "far_to_near") if args is not None else "far_to_near")
+    strategy = strategy.strip().lower().replace("-", "_")
+    if strategy in {"as_is", "legacy", "none"}:
+        return names
+    structure = get_active_jimu_structure()
+    requested = [direct.curobo_wrapper.normalize_object_name(name) for name in list(names or [])]
+    requested = [name for name in requested if name is not None]
+    requested_set = set(requested)
+    ordered = [role for role in structure.pick_roles if role in requested_set]
+    ordered_set = set(ordered)
+    ordered.extend(name for name in requested if name not in ordered_set)
+    if ordered != requested:
+        print(f"[jimu-order] reordered cycle_object_names by active build order: {ordered}")
+    return ordered
+
+
+def _make_four_wall_structure() -> JimuStructureSpec:
+    first_specs = {
+        role: JimuRoleSpec(
+            name=role,
+            target_name=JIMU_FLOOR_ROLE,
+            local_pose=local_pose,
+            layer=1,
+        )
+        for role, local_pose in _jimu_wall_local_pose_specs().items()
+    }
+    second_specs = {
+        role: JimuRoleSpec(
+            name=role,
+            target_name=_JIMU_SECOND_LAYER_PARENT[role],
+            local_pose=local_pose,
+            layer=2,
+        )
+        for role, local_pose in _jimu_second_layer_local_pose_specs(None).items()
+    }
+    return _make_structure_from_specs("four_wall", {**first_specs, **second_specs})
+
+
+def _make_two_room_two_layer_structure() -> JimuStructureSpec:
+    return _make_two_room_structure(layers=2, name="two_room_two_layer")
+
+
+def _make_two_room_structure(*, layers: int, name: str) -> JimuStructureSpec:
+    return _make_room_grid_structure(name=name, layers=layers, cells=((0, 0), (1, 0)))
+
+
+def _make_tower_three_layer_structure() -> JimuStructureSpec:
+    return _make_tower_structure(layers=3, name="tower_three_layer")
+
+
+def _make_tower_structure(*, layers: int, name: str) -> JimuStructureSpec:
+    return _make_room_grid_structure(name=name, layers=layers, cells=((0, 0),))
+
+
+def _cell_room_prefix(name: str, room_index: int) -> str:
+    return f"{name}_room{int(room_index)}"
+
+
+def _room_grid_new_sides(cell: tuple[int, int], built_cells: set[tuple[int, int]]) -> tuple[str, ...]:
+    return jimu_structures.room_grid_new_sides(cell, built_cells)
+
+
+def _cell_center_local(cell: tuple[int, int], extents: np.ndarray) -> tuple[float, float]:
+    return (-float(cell[0]) * float(extents[0]), float(cell[1]) * float(extents[2]))
+
+
+def _same_wall_role_at_level(role: str, level: int) -> str:
+    prefix, sep, _suffix = str(role).rpartition("_l")
+    if not sep:
+        raise ValueError(f"wall role has no level suffix: {role!r}")
+    return f"{prefix}_l{int(level)}"
+
+
+def _jimu_wall_pose_for_edge(
+    edge: jimu_structures.WallEdge,
+    *,
+    extents: np.ndarray,
+) -> place_rules.LocalPoseSpec:
+    base_specs = _jimu_wall_local_pose_specs()
+    half_x = float(extents[0] * 0.5)
+    half_thick = float(extents[1] * 0.5)
+    half_z = float(extents[2] * 0.5)
+    side_clearance = float(_JIMU_WALL_SIDE_CLEARANCE_M)
+    if edge.kind == "shared":
+        cell_a, cell_b = edge.cells
+        ax, az = _cell_center_local(cell_a, extents)
+        bx, bz = _cell_center_local(cell_b, extents)
+        center_x = 0.5 * (ax + bx)
+        center_z = 0.5 * (az + bz)
+        center_y = half_thick + half_z
+        if edge.axis == "x":
+            side = "left" if bx < ax else "right"
+        else:
+            side = "back" if bz > az else "front"
+    else:
+        (cell,) = edge.cells
+        center_x, center_z = _cell_center_local(cell, extents)
+        center_y = -half_thick + float(_JIMU_WALL_BOTTOM_CLEARANCE_M) + half_z
+        side = str(edge.side)
+        if side == "right":
+            center_x += half_x + half_thick + side_clearance
+        elif side == "left":
+            center_x -= half_x + half_thick + side_clearance
+        elif side == "back":
+            center_z += half_z + half_thick + side_clearance
+        elif side == "front":
+            center_z -= half_z + half_thick + side_clearance
+        else:
+            raise ValueError(f"unknown Jimu exterior wall side: {side!r}")
+    base_role = f"{side}_wall"
+    return place_rules.LocalPoseSpec(
+        position=(float(center_x), float(center_y), float(center_z)),
+        rpy_deg=base_specs[base_role].rpy_deg,
+    )
+
+
+def _make_room_grid_structure(
+    *,
+    name: str,
+    layers: int,
+    cells: tuple[tuple[int, int], ...],
+) -> JimuStructureSpec:
+    extents = _load_scaled_jimu_extents()
+    layer_z_gap = float(extents[2])
+    specs: dict[str, JimuRoleSpec] = {}
+    order = 0
+    graph = jimu_structures.build_assembly_graph(name, layers=layers, cells=cells)
+    for floor in graph.floors:
+        if floor.is_anchor:
+            continue
+        order += 1
+        center_x, center_z = _cell_center_local(floor.cell, extents)
+        specs[floor.role] = JimuRoleSpec(
+            name=floor.role,
+            target_name=JIMU_FLOOR_ROLE,
+            local_pose=place_rules.LocalPoseSpec(
+                position=(float(center_x), 0.0, float(center_z)),
+                rpy_deg=(0.0, 0.0, 0.0),
+            ),
+            layer=0,
+            order=order,
+        )
+
+    for level in range(1, int(graph.layers) + 1):
+        for kind in ("shared", "exterior"):
+            for edge in graph.walls:
+                if int(edge.level) != level or edge.kind != kind:
+                    continue
+                order += 1
+                if level == 1:
+                    target_name = JIMU_FLOOR_ROLE
+                    local_pose = _jimu_wall_pose_for_edge(edge, extents=extents)
+                else:
+                    target_name = _same_wall_role_at_level(edge.role, level - 1)
+                    local_pose = place_rules.LocalPoseSpec(
+                        position=(0.0, 0.0, layer_z_gap if level < 3 else layer_z_gap * JIMU_THIRD_LAYER_Z_GAP_SCALE),
+                        rpy_deg=(0.0, 0.0, 0.0),
+                    )
+                specs[edge.role] = JimuRoleSpec(
+                    name=edge.role,
+                    target_name=target_name,
+                    local_pose=local_pose,
+                    layer=level,
+                    order=order,
+                )
+    structure = _make_structure_from_specs(name, specs)
+    _validate_jimu_structure_no_duplicate_wall_slots(structure)
+    _validate_jimu_structure_wall_clearance(structure)
+    return structure
+
+
+def _validate_jimu_structure_no_duplicate_wall_slots(structure: JimuStructureSpec) -> None:
+    seen: dict[tuple[tuple[float, float, float], tuple[float, float, float]], str] = {}
+    for name, spec in structure.role_specs.items():
+        if int(spec.layer) != 1:
+            continue
+        anchor_T = _jimu_anchor_local_pose_matrix(structure, spec.target_name)
+        T = anchor_T @ _jimu_local_pose_matrix(spec.local_pose)
+        pos = tuple(round(float(v), 4) for v in T[:3, 3])
+        rpy = tuple(round(float(v), 2) for v in _rpy_deg_from_matrix(T[:3, :3]))
+        key = (pos, rpy)
+        previous = seen.get(key)
+        if previous is not None:
+            raise ValueError(f"duplicate first-layer Jimu wall pose in {structure.name}: {previous} and {name}")
+        seen[key] = name
+
+
+def _jimu_local_pose_matrix(pose: place_rules.LocalPoseSpec) -> np.ndarray:
+    T = np.eye(4, dtype=np.float32)
+    T[:3, :3] = euler2mat(*np.deg2rad(np.asarray(pose.rpy_deg, dtype=np.float32)), axes="sxyz").astype(np.float32)
+    T[:3, 3] = np.asarray(pose.position, dtype=np.float32).reshape(3)
+    return T
+
+
+def _jimu_anchor_local_pose_matrix(structure: JimuStructureSpec, target_name: str) -> np.ndarray:
+    if target_name == JIMU_FLOOR_ROLE:
+        return np.eye(4, dtype=np.float32)
+    target_spec = structure.role_specs.get(target_name)
+    if target_spec is None or int(target_spec.layer) != 0:
+        return np.eye(4, dtype=np.float32)
+    return _jimu_local_pose_matrix(target_spec.local_pose)
+
+
+def _jimu_wall_world_aabb_for_spec(structure: JimuStructureSpec, spec: JimuRoleSpec) -> tuple[np.ndarray, np.ndarray] | None:
+    if int(spec.layer) != 1:
+        return None
+    extents = _load_scaled_jimu_extents().astype(np.float32)
+    T = _jimu_anchor_local_pose_matrix(structure, spec.target_name) @ _jimu_local_pose_matrix(spec.local_pose)
+    corners = []
+    for sx in (-0.5, 0.5):
+        for sy in (-0.5, 0.5):
+            for sz in (-0.5, 0.5):
+                local = np.asarray([sx * extents[0], sy * extents[1], sz * extents[2]], dtype=np.float32)
+                corners.append((T[:3, :3] @ local) + T[:3, 3])
+    pts = np.asarray(corners, dtype=np.float32)
+    return np.min(pts, axis=0), np.max(pts, axis=0)
+
+
+def _validate_jimu_structure_wall_clearance(structure: JimuStructureSpec) -> None:
+    boxes: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for name, spec in structure.role_specs.items():
+        box = _jimu_wall_world_aabb_for_spec(structure, spec)
+        if box is None:
+            continue
+        lo, hi = box
+        boxes.append((name, lo, hi))
+    tolerance = max(0.002, float(_load_scaled_jimu_extents()[1]) * 1.1)
+    for index, (name_a, lo_a, hi_a) in enumerate(boxes):
+        for name_b, lo_b, hi_b in boxes[index + 1:]:
+            overlap = np.minimum(hi_a, hi_b) - np.maximum(lo_a, lo_b)
+            if float(overlap[0]) > tolerance and float(overlap[2]) > tolerance:
+                raise ValueError(
+                    "overlapping first-layer Jimu wall footprints in "
+                    f"{structure.name}: {name_a} and {name_b}, overlap_xz="
+                    f"{np.round(overlap[[0, 2]], 5).tolist()}"
+                )
+
+
+def _make_layer_structure_family(preset: str) -> JimuStructureSpec:
+    layout = jimu_structures.get_structure_layout(preset)
+    return _make_room_grid_structure(name=layout.name, layers=layout.layers, cells=layout.cells)
+
+
+def get_active_jimu_structure() -> JimuStructureSpec:
+    global _ACTIVE_JIMU_STRUCTURE
+    if _ACTIVE_JIMU_STRUCTURE is None:
+        _ACTIVE_JIMU_STRUCTURE = _make_four_wall_structure()
+    return _ACTIVE_JIMU_STRUCTURE
+
+
+def set_active_jimu_structure(args: argparse.Namespace | None = None) -> JimuStructureSpec:
+    global _ACTIVE_JIMU_STRUCTURE, _JIMU_WALL_BOTTOM_CLEARANCE_M, _JIMU_WALL_SIDE_CLEARANCE_M
+    _JIMU_WALL_BOTTOM_CLEARANCE_M = float(
+        getattr(args, "jimu_wall_bottom_clearance_m", 0.003) if args is not None else 0.003
+    )
+    _JIMU_WALL_SIDE_CLEARANCE_M = float(
+        getattr(args, "jimu_wall_side_clearance_m", 0.0) if args is not None else 0.0
+    )
+    preset = str(getattr(args, "jimu_structure_preset", "four_wall") if args is not None else "four_wall")
+    preset = jimu_structures.normalize_structure_preset(preset)
+    if preset in {"four_wall", "default", "first_layer", "two_layer"}:
+        structure = _make_four_wall_structure()
+    elif preset == jimu_structures.CUSTOM_ROOM_GRID_PRESET:
+        cells = jimu_structures.parse_room_cells(getattr(args, "jimu_custom_room_cells", "0,0"))
+        layout = jimu_structures.make_custom_layout(
+            name=getattr(args, "jimu_custom_structure_name", jimu_structures.CUSTOM_ROOM_GRID_PRESET),
+            layers=int(getattr(args, "jimu_custom_room_layers", 1)),
+            cells=cells,
+        )
+        structure = _make_room_grid_structure(name=layout.name, layers=layout.layers, cells=layout.cells)
+    elif jimu_structures.is_layer_structure_preset(preset):
+        structure = _make_layer_structure_family(preset)
+    elif preset in {"two_room_first_layer", "two_room", "two_rooms", "multi_room"}:
+        structure = _make_two_room_structure(layers=1, name="two_room_first_layer")
+    elif preset in {"two_room_two_layer", "duplex"}:
+        structure = _make_two_room_two_layer_structure()
+    elif preset in {"tower_two_layer", "tower"}:
+        structure = _make_tower_structure(layers=2, name="tower_two_layer")
+    elif preset in {"tower_three_layer", "three_layer", "three_layers"}:
+        structure = _make_tower_three_layer_structure()
+    else:
+        raise ValueError(f"unknown Jimu structure preset: {preset!r}")
+    structure = _jimu_apply_build_order(structure, args)
+    _ACTIVE_JIMU_STRUCTURE = structure
+    return structure
+
+
+def _jimu_second_layer_local_pose_specs(args: argparse.Namespace | None = None) -> dict[str, place_rules.LocalPoseSpec]:
+    extents = _load_scaled_jimu_extents()
+    wall_height = float(extents[2])
+    z_extra = float(getattr(args, "jimu_second_layer_z_extra", 0.0) if args is not None else 0.0)
+    center_offset_z = wall_height + z_extra
+    return {
+        role: place_rules.LocalPoseSpec(
+            position=(0.0, 0.0, center_offset_z),
+            rpy_deg=(0.0, 0.0, 0.0),
+        )
+        for role in JIMU_SECOND_LAYER_ROLES
+    }
+
+
+def _jimu_cad_to_sim_rpy_deg(args: argparse.Namespace | None = None) -> tuple[float, float, float]:
+    mode = str(getattr(args, "jimu_cad_to_sim_correction", "none") if args is not None else "none").strip().lower()
+    if mode in {"none", "auto", "off", "identity"}:
+        return (0.0, 0.0, 0.0)
+    raw = str(getattr(args, "jimu_cad_to_sim_local_rpy_deg", "") if args is not None else "").strip()
+    if raw:
+        values = []
+        for part in raw.replace(",", " ").split():
+            values.append(float(part))
+        if len(values) != 3:
+            raise ValueError("--jimu-cad-to-sim-local-rpy-deg must contain exactly 3 values")
+        return tuple(float(v) for v in values)
+    if mode in {"red_jimu_cube", "red_bricks_cube"}:
+        return DEFAULT_JIMU_CAD_TO_SIM_RPY_DEG
+    return (0.0, 0.0, 0.0)
+
+
+def _jimu_cad_to_sim_local_fix(args: argparse.Namespace | None = None) -> np.ndarray:
+    rpy = np.asarray(_jimu_cad_to_sim_rpy_deg(args), dtype=np.float32)
+    fix = np.eye(4, dtype=np.float32)
+    if np.any(np.abs(rpy) > 1e-6):
+        fix[:3, :3] = euler2mat(*np.deg2rad(rpy), axes="sxyz").astype(np.float32)
+    return fix
+
+
+def install_jimu_object_specs(args: argparse.Namespace | None = None) -> None:
+    base_spec = object_specs.get_object_spec(JIMU_PROVIDER_OBJECT_NAME)
+    if base_spec is None:
+        raise RuntimeError(f"Missing base object spec: {JIMU_PROVIDER_OBJECT_NAME}")
+    mesh_file = _jimu_mesh_file_override(args)
+    if mesh_file:
+        mesh_scale = _jimu_mesh_default_scale(mesh_file)
+        base_spec = replace(
+            base_spec,
+            mesh_file=mesh_file,
+            mesh_scale=mesh_scale,
+            sim_asset_file=mesh_file,
+            sim_asset_scale=mesh_scale,
+            real_longest_axis_m=None,
+        )
+        object_specs.OBJECT_SPECS[JIMU_PROVIDER_OBJECT_NAME] = base_spec
+        global _JIMU_SCALED_EXTENTS_CACHE
+        _JIMU_SCALED_EXTENTS_CACHE = None
+    structure = set_active_jimu_structure(args)
+    local_rotation_offset = _jimu_cad_to_sim_rpy_deg(args)
+    for role in structure.scene_roles:
+        object_specs.OBJECT_SPECS[role] = replace(
+            base_spec,
+            name=role,
+            grounding_prompt="small square plastic building block.",
+            foundationpose_local_rotation_offset_deg=local_rotation_offset,
+        )
+        object_specs.OBJECT_NAME_ALIASES[role] = role
+
+
+def install_jimu_place_rules(args: argparse.Namespace | None = None) -> None:
+    hover_height = float(getattr(args, "jimu_wall_hover_height", 0.08) if args is not None else 0.08)
+    release_retreat_height = float(
+        getattr(args, "jimu_wall_release_retreat_height", 0.08) if args is not None else 0.08
+    )
+    structure = get_active_jimu_structure()
+    for role, spec in structure.role_specs.items():
+        layer_hover_height = hover_height
+        layer_release_retreat_height = release_retreat_height
+        preserve_long_axis_vertical = int(spec.layer) >= 1
+        if int(spec.layer) >= 2:
+            layer_hover_height = float(getattr(args, "jimu_second_layer_hover_height", hover_height) if args is not None else hover_height)
+            layer_release_retreat_height = float(
+                getattr(args, "jimu_second_layer_release_retreat_height", release_retreat_height)
+                if args is not None
+                else release_retreat_height
+            )
+        place_rules.PLACE_RULES[role] = place_rules.PlaceRule(
+            source_object_name=role,
+            target_object_name=spec.target_name,
+            primitive="jimu_relative_pose",
+            hover_height=layer_hover_height,
+            release_retreat_height=layer_release_retreat_height,
+            preserve_long_axis_vertical=preserve_long_axis_vertical,
+            object_pose_local=spec.local_pose,
+        )
+
+
+def install_jimu_runtime_config(args: argparse.Namespace | None = None) -> None:
+    install_jimu_object_specs(args)
+    install_jimu_place_rules(args)
+
+
+def _map_cam_pose_to_base_for_assignment(args: argparse.Namespace, T_base_cam: np.ndarray, T_cam_obj: np.ndarray) -> np.ndarray:
+    T_base_cam = np.asarray(T_base_cam, dtype=np.float32).reshape(4, 4)
+    T_cam_obj = np.asarray(T_cam_obj, dtype=np.float32).reshape(4, 4)
+    T_cam_obj = (T_cam_obj @ _jimu_cad_to_sim_local_fix(args)).astype(np.float32)
+    if bool(getattr(args, "use_direct_camera_extrinsic", False)):
+        return (T_base_cam @ T_cam_obj).astype(np.float32)
+    return (np.linalg.inv(T_base_cam).astype(np.float32) @ T_cam_obj).astype(np.float32)
+
+
+def _candidate_entries(summary: dict, args: argparse.Namespace, T_base_cam: np.ndarray, provider_name: str) -> list[dict]:
+    provider_name = direct.curobo_wrapper.normalize_object_name(provider_name) or provider_name
+    entries: list[dict] = []
+    for fallback_index, item in enumerate(list(summary.get("results") or [])):
+        if not isinstance(item, dict) or not bool(item.get("ok", True)) or item.get("T_cam_obj") is None:
+            continue
+        item_name = direct.curobo_wrapper.normalize_object_name(item.get("object_name"))
+        if item_name != provider_name:
+            continue
+        T_cam_obj = np.asarray(item["T_cam_obj"], dtype=np.float32).reshape(4, 4)
+        T_base_obj = _map_cam_pose_to_base_for_assignment(args, T_base_cam, T_cam_obj)
+        try:
+            sam3_instance_index = int(item.get("sam3_instance_index", fallback_index))
+        except Exception:
+            sam3_instance_index = int(fallback_index)
+        entries.append(
+            {
+                "fallback_index": int(fallback_index),
+                "sam3_instance_index": int(sam3_instance_index),
+                "item": item,
+                "T_base_obj": T_base_obj,
+            }
+        )
+    return entries
+
+
+def _find_candidate_by_instance(entries: list[dict], requested_index: int, used_ids: set[int]) -> dict:
+    for entry in entries:
+        if id(entry) in used_ids:
+            continue
+        if int(entry["sam3_instance_index"]) == int(requested_index):
+            return entry
+    for entry in entries:
+        if id(entry) in used_ids:
+            continue
+        if int(entry["fallback_index"]) == int(requested_index):
+            return entry
+    raise RuntimeError(f"SAM6D result instance {requested_index} is not available")
+
+
+def _select_floor_candidate(entries: list[dict], args: argparse.Namespace, used_ids: set[int]) -> tuple[dict, dict]:
+    available = [entry for entry in entries if id(entry) not in used_ids]
+    if not available:
+        raise RuntimeError("No SAM6D candidates remain for floor assignment")
+    threshold = float(getattr(args, "jimu_floor_normal_threshold", 0.65))
+    annotated = []
+    for entry in available:
+        T_base_obj = np.asarray(entry["T_base_obj"], dtype=np.float32).reshape(4, 4)
+        local_y_dot_z = abs(float(T_base_obj[2, 1]))
+        annotated.append(
+            {
+                "entry": entry,
+                "local_y_abs_dot_base_z": local_y_dot_z,
+                "base_z": float(T_base_obj[2, 3]),
+                "score": float(entry["item"].get("score", 0.0)),
+            }
+        )
+    flat = [item for item in annotated if item["local_y_abs_dot_base_z"] >= threshold]
+    if flat:
+        chosen_info = max(flat, key=lambda item: (item["local_y_abs_dot_base_z"], item["score"]))
+        method = "local_y_normal_z"
+    else:
+        chosen_info = min(annotated, key=lambda item: item["base_z"])
+        method = "lowest_center_z"
+    debug = {
+        "method": method,
+        "normal_threshold": threshold,
+        "candidates": [
+            {
+                "fallback_index": int(item["entry"]["fallback_index"]),
+                "sam3_instance_index": int(item["entry"]["sam3_instance_index"]),
+                "local_y_abs_dot_base_z": float(item["local_y_abs_dot_base_z"]),
+                "base_z": float(item["base_z"]),
+                "score": float(item["score"]),
+            }
+            for item in annotated
+        ],
+    }
+    return chosen_info["entry"], debug
+
+
+def _assign_jimu_roles(
+    args: argparse.Namespace,
+    entries: list[dict],
+    role_names: list[str],
+) -> tuple[dict[str, dict], dict]:
+    if len(entries) < len(role_names):
+        raise RuntimeError(
+            f"SAM6D produced only {len(entries)} Jimu block pose(s), but {len(role_names)} role(s) are required: {role_names}"
+        )
+
+    role_set = set(role_names)
+    explicit_map = _parse_role_instance_map(getattr(args, "jimu_role_instance_map", None))
+    unknown_roles = sorted(set(explicit_map) - role_set)
+    if unknown_roles:
+        raise ValueError(f"--jimu-role-instance-map contains role(s) not in this scene: {unknown_roles}")
+
+    used_ids: set[int] = set()
+    assigned: dict[str, dict] = {}
+    for role, requested_index in explicit_map.items():
+        entry = _find_candidate_by_instance(entries, requested_index, used_ids)
+        assigned[role] = entry
+        used_ids.add(id(entry))
+
+    if JIMU_FLOOR_ROLE in role_set and JIMU_FLOOR_ROLE not in assigned:
+        floor_entry, floor_debug = _select_floor_candidate(entries, args, used_ids)
+        assigned[JIMU_FLOOR_ROLE] = floor_entry
+        used_ids.add(id(floor_entry))
+    else:
+        floor_debug = {"method": "explicit_instance_map"}
+
+    for role in role_names:
+        if role in assigned:
+            continue
+        for entry in entries:
+            if id(entry) in used_ids:
+                continue
+            assigned[role] = entry
+            used_ids.add(id(entry))
+            break
+        if role not in assigned:
+            raise RuntimeError(f"No SAM6D candidate remains for role {role}")
+
+    debug = {
+        "floor_selection": floor_debug,
+        "explicit_instance_map": explicit_map,
+        "assignments": {
+            role: {
+                "fallback_index": int(entry["fallback_index"]),
+                "sam3_instance_index": int(entry["sam3_instance_index"]),
+                "score": float(entry["item"].get("score", 0.0)),
+                "base_translation": np.asarray(entry["T_base_obj"], dtype=np.float32)[:3, 3].astype(float).tolist(),
+                "axis_dot_base_z": np.asarray(entry["T_base_obj"], dtype=np.float32)[2, :3].astype(float).tolist(),
+                "abs_axis_dot_base_z": np.abs(np.asarray(entry["T_base_obj"], dtype=np.float32)[2, :3]).astype(float).tolist(),
+            }
+            for role, entry in assigned.items()
+        },
+    }
+    return assigned, debug
+
+
+def _ensure_floor_local_y_points_up(item: dict, args: argparse.Namespace, T_base_cam: np.ndarray) -> dict:
+    corrected = copy.deepcopy(item)
+    T_cam_obj = np.asarray(corrected["T_cam_obj"], dtype=np.float32).reshape(4, 4)
+    T_base_obj = _map_cam_pose_to_base_for_assignment(args, T_base_cam, T_cam_obj)
+    local_y_dot_up = float(T_base_obj[2, 1])
+    corrected["jimu_floor_local_y_dot_base_z_before"] = local_y_dot_up
+    if local_y_dot_up < 0.0:
+        flip = np.eye(4, dtype=np.float32)
+        flip[1, 1] = -1.0
+        flip[2, 2] = -1.0
+        T_cam_obj = (T_cam_obj @ flip).astype(np.float32)
+        corrected["T_cam_obj"] = T_cam_obj
+        corrected["jimu_floor_local_y_flip_applied"] = True
+        T_base_obj_after = _map_cam_pose_to_base_for_assignment(args, T_base_cam, T_cam_obj)
+        corrected["jimu_floor_local_y_dot_base_z_after"] = float(T_base_obj_after[2, 1])
+        print(
+            "[jimu-sam6d] flipped floor local frame by 180deg around local X "
+            f"so floor +Y points upward ({local_y_dot_up:.3f} -> {float(T_base_obj_after[2, 1]):.3f})"
+        )
+    else:
+        corrected["jimu_floor_local_y_flip_applied"] = False
+        corrected["jimu_floor_local_y_dot_base_z_after"] = local_y_dot_up
+    return corrected
+
+
+def _print_assignment(debug: dict) -> None:
+    print("[jimu-sam6d] role assignment:")
+    for role in list((debug.get("assignments") or {}).keys()):
+        item = (debug.get("assignments") or {}).get(role)
+        if not item:
+            continue
+        print(
+            "  "
+            f"{role} <- result_index={item['fallback_index']} "
+            f"sam3_instance={item['sam3_instance_index']} "
+            f"score={item['score']:.3f} "
+            f"base_t={np.round(np.asarray(item['base_translation'], dtype=np.float32), 4).tolist()} "
+            f"axis_dot_base_z(x,y,z)="
+            f"{np.round(np.asarray(item['axis_dot_base_z'], dtype=np.float32), 3).tolist()}"
+        )
+
+
+def _jimu_cache_key(args: argparse.Namespace, role_names: list[str], provider_names: list[str]) -> tuple:
+    return (
+        "jimu_layered_wall_sam6d",
+        tuple(role_names),
+        tuple(provider_names),
+        direct_sam6d._sam6d_cache_key(args, provider_names),
+        str(
+            getattr(args, "jimu_sam6d_provider_script", "")
+            or getattr(args, "sam6d_provider_script", direct_sam6d.DEFAULT_SAM6D_PROVIDER_SCRIPT)
+        ),
+    )
+
+
+def _run_jimu_sam6d_provider_batch(
+    args: argparse.Namespace,
+    provider_names: list[str],
+    *,
+    sam3_result_json: str = "",
+    frame_dir: str = "",
+    same_object_instance_start_index: int = 0,
+) -> tuple[dict[str, Any], Path]:
+    provider_script = str(
+        getattr(args, "jimu_sam6d_provider_script", "")
+        or getattr(args, "sam6d_provider_script", direct_sam6d.DEFAULT_SAM6D_PROVIDER_SCRIPT)
+    )
+    run_args = argparse.Namespace(
+        sam6d_provider_script=str(Path(provider_script).expanduser()),
+        sam6d_output_root=str(Path(getattr(args, "sam6d_output_root", SCRIPT_DIR / "sam6d_jimu_direct_runs")).expanduser()),
+        sam6d_mask_mode=str(getattr(args, "sam6d_mask_mode", "sam3_text")),
+        sam6d_root=str(Path(getattr(args, "sam6d_root", direct_sam6d.sam6d_provider.DEFAULT_SAM6D_ROOT)).expanduser()),
+        camera_width=int(getattr(args, "camera_width", 640)),
+        camera_height=int(getattr(args, "camera_height", 480)),
+        camera_fps=int(getattr(args, "camera_fps", 30)),
+        warmup_frames=int(getattr(args, "warmup_frames", 30)),
+        camera_serial=str(getattr(args, "camera_serial", "") or ""),
+        camera_extrinsic_opencv_path=str(
+            Path(
+                getattr(
+                    args,
+                    "camera_extrinsic_opencv_path",
+                    direct_sam6d.sam6d_provider.DEFAULT_CAMERA_EXTRINSIC_OPENCV_PATH,
+                )
+            ).expanduser()
+        ),
+        use_direct_camera_extrinsic=bool(getattr(args, "use_direct_camera_extrinsic", False)),
+        sam3_python=str(Path(getattr(args, "sam3_python", direct_sam6d.sam6d_provider.DEFAULT_SAM3_PYTHON)).expanduser()),
+        sam3_provider_script=str(
+            Path(getattr(args, "sam3_provider_script", direct_sam6d.sam6d_provider.DEFAULT_SAM3_PROVIDER_SCRIPT)).expanduser()
+        ),
+        sam3_checkpoint_path=str(
+            Path(getattr(args, "sam3_checkpoint_path", direct_sam6d.sam6d_provider.DEFAULT_SAM3_CHECKPOINT_PATH)).expanduser()
+        ),
+        sam3_resolution=int(getattr(args, "sam3_resolution", 1008)),
+        sam3_device=str(getattr(args, "sam3_device", "") or ""),
+        sam3_full_scene_keep_multi_instances=True,
+        sam3_max_masks_per_item=max(int(getattr(args, "sam3_max_masks_per_item", 1) or 1), len(provider_names)),
+        sam3_confidence_threshold=float(getattr(args, "sam3_confidence_threshold", 0.20)),
+        sam3_morph_kernel=int(getattr(args, "sam3_morph_kernel", 3)),
+        sam6d_frame_dir=str(frame_dir or getattr(args, "sam6d_frame_dir", "") or ""),
+        sam3_full_scene_result_json=str(sam3_result_json or getattr(args, "sam3_full_scene_result_json", "") or ""),
+        sam3_instance_index=int(getattr(args, "sam3_instance_index", 0)),
+        same_object_instance_start_index=int(max(0, same_object_instance_start_index)),
+        sam6d_confirm_segmentation=bool(getattr(args, "sam6d_confirm_segmentation", True)),
+        sam6d_require_full_scene_masks=bool(getattr(args, "sam6d_require_full_scene_masks", True)),
+        sam6d_show_segmentation_window=bool(getattr(args, "sam6d_show_segmentation_window", True)),
+        sam6d_no_pem_warmup_during_sam3=bool(getattr(args, "sam6d_no_pem_warmup_during_sam3", True)),
+        sam6d_no_post_pem_mask_refine=bool(getattr(args, "sam6d_no_post_pem_mask_refine", True)),
+        sam6d_no_full_scene_pem_visualization=bool(getattr(args, "sam6d_no_full_scene_pem_visualization", False)),
+        sam6d_no_pem_save_visualization=bool(getattr(args, "sam6d_no_pem_save_visualization", False)),
+        sam6d_pem_feature_cache_root=str(
+            Path(
+                getattr(
+                    args,
+                    "sam6d_pem_feature_cache_root",
+                    RUNTIME_SOURCE_DIR / "sam6d_pem_feature_cache",
+                )
+            ).expanduser()
+        ),
+        sam6d_post_pem_mask_refine_objects=str(getattr(args, "sam6d_post_pem_mask_refine_objects", "")),
+        sam6d_post_pem_mask_refine_trigger_px=float(getattr(args, "sam6d_post_pem_mask_refine_trigger_px", 6.0)),
+        sam6d_provider_timeout_s=float(getattr(args, "sam6d_provider_timeout_s", 240.0) or 240.0),
+    )
+    print("[jimu-sam6d] using portable same-object SAM3/SAM6D subprocess call")
+    return direct_sam6d._run_sam6d_provider(run_args, provider_names)
+
+
+def _sam3_result_json_from_summary(summary: dict, result_path: Path) -> Path | None:
+    scene_dir = summary.get("scene_dir")
+    candidates: list[Path] = []
+    if scene_dir:
+        candidates.append(Path(scene_dir) / "sam3_full_scene_text" / "sam3_batch_result.json")
+    candidates.append(Path(result_path).parent / "sam3_full_scene_text" / "sam3_batch_result.json")
+    candidates.append(Path(result_path).parent.parent / "sam3_full_scene_text" / "sam3_batch_result.json")
+    for candidate in candidates:
+        candidate = candidate.expanduser()
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _shared_frame_dir_from_summary(summary: dict, result_path: Path) -> Path | None:
+    scene_dir = summary.get("scene_dir")
+    candidates: list[Path] = []
+    if scene_dir:
+        candidates.append(Path(scene_dir) / "shared_frame")
+    candidates.append(Path(result_path).parent / "shared_frame")
+    candidates.append(Path(result_path).parent.parent / "shared_frame")
+    for candidate in candidates:
+        candidate = candidate.expanduser()
+        if (candidate / "rgb.png").exists() and (candidate / "depth.png").exists() and (candidate / "camera.json").exists():
+            return candidate
+    return None
+
+
+def _write_merged_sam6d_summary(chunks: list[tuple[dict, Path]], object_count: int, batch_size: int) -> Path:
+    first_summary, first_path = chunks[0]
+    scene_dir = Path(first_summary.get("scene_dir") or Path(first_path).parent).expanduser()
+    merged_path = scene_dir / f"full_scene_pose_results_merged_batch{batch_size}.json"
+    results: list[dict] = []
+    for summary, _ in chunks:
+        results.extend(list(summary.get("results") or []))
+    merged = {
+        "scene_dir": str(scene_dir),
+        "object_count": int(object_count),
+        "ok_count": sum(1 for item in results if bool(item.get("ok", True))),
+        "results": results,
+        "chunked_same_object_pem": True,
+        "chunk_count": len(chunks),
+        "max_pem_batch_size": int(batch_size),
+        "chunk_result_paths": [str(path) for _, path in chunks],
+    }
+    with open(merged_path, "w") as f:
+        import json
+
+        json.dump(merged, f, indent=2)
+    return merged_path
+
+
+def _run_jimu_sam6d_provider(args: argparse.Namespace, provider_names: list[str]) -> tuple[dict[str, Any], Path]:
+    max_batch = max(1, int(getattr(args, "jimu_sam6d_max_pem_batch_size", 5) or 5))
+    normalized_names = [direct.curobo_wrapper.normalize_object_name(name) or str(name) for name in provider_names]
+    same_object = len(set(normalized_names)) == 1
+    if len(provider_names) <= max_batch or not same_object:
+        return _run_jimu_sam6d_provider_batch(args, provider_names)
+
+    print(
+        "[jimu-sam6d] splitting same-object PEM to avoid GPU OOM: "
+        f"instances={len(provider_names)}, max_batch={max_batch}"
+    )
+    chunks: list[tuple[dict, Path]] = []
+    first_names = provider_names[:max_batch]
+    first_summary, first_path = _run_jimu_sam6d_provider_batch(args, first_names, same_object_instance_start_index=0)
+    chunks.append((first_summary, first_path))
+    sam3_result_json = _sam3_result_json_from_summary(first_summary, first_path)
+    shared_frame_dir = _shared_frame_dir_from_summary(first_summary, first_path)
+    if sam3_result_json is None or shared_frame_dir is None:
+        raise RuntimeError(
+            "Jimu SAM6D chunking could not find reusable SAM3/shared-frame outputs from the first batch; "
+            f"result={first_path}"
+        )
+
+    for start in range(max_batch, len(provider_names), max_batch):
+        chunk_names = provider_names[start : start + max_batch]
+        print(
+            "[jimu-sam6d] running same-object PEM chunk "
+            f"start={start}, count={len(chunk_names)}, sam3={sam3_result_json}"
+        )
+        summary, result_path = _run_jimu_sam6d_provider_batch(
+            args,
+            chunk_names,
+            sam3_result_json=str(sam3_result_json),
+            frame_dir=str(shared_frame_dir),
+            same_object_instance_start_index=start,
+        )
+        chunks.append((summary, result_path))
+
+    merged_path = _write_merged_sam6d_summary(chunks, len(provider_names), max_batch)
+    merged_summary = direct_sam6d._load_provider_summary(merged_path)
+    merged_summary["provider_result_path"] = str(merged_path)
+    print(
+        "[jimu-sam6d] merged chunked SAM6D result: "
+        f"ok_count={merged_summary.get('ok_count')}/{merged_summary.get('object_count')} result={merged_path}"
+    )
+    return merged_summary, merged_path
+
+
+def capture_or_reuse_jimu_sam6d_scene(args, bridge_mod, scene_capture_cache=None):
+    global _JIMU_LAST_SCENE_CAPTURE_CACHE
+    target_name = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if target_name is None:
+        raise ValueError("--object-name is required for Jimu SAM6D scene capture")
+
+    scene_role_set = set(_jimu_all_scene_roles())
+    role_names = _split_names(getattr(args, "jimu_scene_roles", None)) or list(_jimu_all_scene_roles())
+    if target_name not in role_names:
+        role_names.append(target_name)
+    role_names = [name for name in role_names if name in scene_role_set]
+    if JIMU_FLOOR_ROLE not in role_names:
+        role_names.insert(0, JIMU_FLOOR_ROLE)
+    build_roles = _split_names(getattr(args, "cycle_object_names", None)) or _default_pick_roles_for_layers(
+        getattr(args, "jimu_build_layers", "two")
+    )
+    for role in build_roles:
+        if role not in role_names:
+            role_names.append(role)
+
+    selected_obstacles = direct_sam6d._selected_obstacle_names(args, target_name)
+    required_names = list(role_names)
+    required_obstacles = [name for name in required_names if name != target_name]
+    provider_name = direct.curobo_wrapper.normalize_object_name(
+        getattr(args, "jimu_provider_object_name", JIMU_PROVIDER_OBJECT_NAME)
+    ) or JIMU_PROVIDER_OBJECT_NAME
+    provider_names = [provider_name] * len(role_names)
+    cache_key = _jimu_cache_key(args, role_names, provider_names)
+
+    if (
+        bool(getattr(args, "sam6d_reuse_scene_across_cycles", True))
+        and isinstance(scene_capture_cache, dict)
+        and scene_capture_cache.get("key") == cache_key
+    ):
+        cached_objects = dict(scene_capture_cache.get("objects", {}) or {})
+        if target_name in cached_objects and all(name in cached_objects for name in required_obstacles):
+            print("[jimu-sam6d] reusing cached Jimu SAM6D scene")
+            _JIMU_LAST_SCENE_CAPTURE_CACHE = scene_capture_cache
+            try:
+                args._jimu_scene_capture_cache = scene_capture_cache
+            except Exception:
+                pass
+            return (
+                None,
+                np.asarray(scene_capture_cache["T_base_cam"], dtype=np.float32),
+                np.asarray(cached_objects[target_name]["T_cam_obj"], dtype=np.float32).reshape(4, 4),
+                direct_sam6d._scene_obstacle_entries_from_cache(args, cached_objects, selected_obstacles),
+            )
+
+    if (
+        bool(getattr(args, "_planning_prefetch_capture_only", False))
+        and not bool(getattr(args, "sam6d_allow_prefetch_scene_recapture", False))
+    ):
+        cached_objects = {}
+        if isinstance(scene_capture_cache, dict):
+            cached_objects = dict(scene_capture_cache.get("objects", {}) or {})
+        missing_required = [name for name in required_names if name not in cached_objects]
+        raise RuntimeError(
+            "Jimu SAM6D prefetch scene cache miss; refusing to recapture in the background. "
+            f"target={target_name}, missing_required={missing_required}, cached={sorted(cached_objects.keys())}"
+        )
+
+    summary, result_path = direct_sam6d._load_fixed_sam6d_summary(args)
+    if summary is None:
+        with direct._CUROBO_GPU_LOCK:
+            summary, result_path = _run_jimu_sam6d_provider(args, provider_names)
+
+    T_base_cam = bridge_mod.load_matrix(args.camera_extrinsic_opencv_path).astype(np.float32)
+    entries = _candidate_entries(summary, args, T_base_cam, provider_name)
+    assigned, assignment_debug = _assign_jimu_roles(args, entries, role_names)
+    if bool(getattr(args, "jimu_print_role_assignment", True)):
+        _print_assignment(assignment_debug)
+
+    cached_objects = {}
+    canonical_base_poses: dict[str, np.ndarray] = {}
+    for role in role_names:
+        entry = assigned[role]
+        item = copy.deepcopy(entry["item"])
+        floor_T = canonical_base_poses.get(JIMU_FLOOR_ROLE)
+        item, canonical_T = _canonicalize_jimu_result_item(
+            item,
+            role,
+            args,
+            T_base_cam,
+            floor_T_base_obj=floor_T,
+        )
+        canonical_base_poses[role] = canonical_T
+        item["jimu_role"] = role
+        item["jimu_provider_object_name"] = provider_name
+        item["jimu_provider_result_index"] = int(entry["fallback_index"])
+        item["sam3_instance_index"] = int(entry["sam3_instance_index"])
+        cached_objects[role] = direct_sam6d._cache_entry_from_sam6d_result(args, bridge_mod, role, item)
+        cached_objects[role]["jimu_provider_object_name"] = provider_name
+        cached_objects[role]["jimu_provider_result_index"] = int(entry["fallback_index"])
+
+    missing_required = [name for name in required_names if name not in cached_objects]
+    if missing_required and bool(getattr(args, "sam6d_strict_scene", True)):
+        raise RuntimeError(f"Jimu SAM6D strict scene is enabled and required roles are missing: {missing_required}")
+
+    if isinstance(scene_capture_cache, dict):
+        scene_capture_cache.clear()
+        scene_capture_cache.update(
+            {
+                "key": cache_key,
+                "fp_rt": None,
+                "T_base_cam": T_base_cam.copy(),
+                "objects": cached_objects,
+                "sam6d_summary_path": str(result_path),
+                "sam6d_scene_dir": str(summary.get("scene_dir", Path(result_path).parent)),
+                "jimu_assignment": assignment_debug,
+            }
+        )
+        try:
+            args._jimu_scene_capture_cache = scene_capture_cache
+        except Exception:
+            pass
+        _JIMU_LAST_SCENE_CAPTURE_CACHE = scene_capture_cache
+
+    print(
+        f"[jimu-sam6d] using target {target_name}: "
+        f"camera translation={np.round(cached_objects[target_name]['T_cam_obj'][:3, 3], 6).tolist()}"
+    )
+    return (
+        None,
+        T_base_cam,
+        cached_objects[target_name]["T_cam_obj"],
+        direct_sam6d._scene_obstacle_entries_from_cache(args, cached_objects, selected_obstacles),
+    )
+
+
+def relocalize_active_target_after_empty_grasp_jimu(demo, bridge_mod, args, scene_capture_cache=None) -> bool:
+    target_name = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if target_name is None:
+        return False
+    relocalize_args = copy.copy(args)
+    relocalize_args.sam6d_reuse_scene_across_cycles = False
+    try:
+        _, T_base_cam, T_cam_obj, _ = capture_or_reuse_jimu_sam6d_scene(
+            relocalize_args,
+            bridge_mod,
+            scene_capture_cache=scene_capture_cache,
+        )
+        T_world_obj = bridge_mod.map_camera_pose_to_pick_world(T_cam_obj, T_base_cam, demo.env, args)
+        bridge_mod.apply_pose_to_pick_object(demo.env, T_world_obj)
+        direct._update_relocalized_target_scene_cache(demo, scene_capture_cache, target_name, T_cam_obj, T_world_obj, args)
+        print(f"[jimu-sam6d] relocalized active target after empty grasp: {target_name}")
+        return True
+    except Exception as exc:
+        print(f"[jimu-sam6d] relocalize after empty grasp failed for {target_name}: {exc}")
+        return False
+
+
+def build_targeted_place_plan_variants_jimu(
+    demo,
+    bridge_mod,
+    scene_capture_cache,
+    rule,
+    place_state_cache,
+    args,
+    *,
+    T_tcp_obj_override: np.ndarray | None = None,
+):
+    original = _ORIGINAL_TARGETED_BUILD_PLACE_PLAN_VARIANTS
+    if original is None:
+        return []
+    plans = list(
+        original(
+            demo,
+            bridge_mod,
+            scene_capture_cache,
+            rule,
+            place_state_cache,
+            args,
+            T_tcp_obj_override=T_tcp_obj_override,
+        )
+        or []
+    )
+    source_name = direct.curobo_wrapper.normalize_object_name(getattr(rule, "source_object_name", None))
+    if (
+        source_name not in set(_jimu_all_pick_roles())
+        or bool(getattr(args, "jimu_parallel_grasp_place", True))
+        or not bool(getattr(args, "jimu_place_symmetry_enabled", False))
+    ):
+        return plans
+    degrees = [deg for deg in _jimu_symmetry_degrees(args) if abs(float(deg)) > 1e-6]
+    if not degrees:
+        return plans
+
+    augmented = list(plans)
+    for plan in plans:
+        T_world_obj = getattr(plan, "T_world_obj_desired", None)
+        if T_world_obj is None:
+            continue
+        T_world_obj = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+        T_world_tcp = direct._pose_to_matrix_from_pose_obj(plan.place_pose).astype(np.float32)
+        T_tcp_obj = (np.linalg.inv(T_world_tcp).astype(np.float32) @ T_world_obj).astype(np.float32)
+        inv_T_tcp_obj = np.linalg.inv(T_tcp_obj).astype(np.float32)
+        place_p = direct.targeted.base.flatten_np(plan.place_pose.p)[:3].astype(np.float32)
+        pre_p = direct.targeted.base.flatten_np(plan.pre_place_pose.p)[:3].astype(np.float32)
+        retreat_p = direct.targeted.base.flatten_np(plan.retreat_pose.p)[:3].astype(np.float32)
+        pre_delta = pre_p - place_p
+        retreat_delta = retreat_p - place_p
+        base_label = str(plan.variant_label or "")
+        for deg in degrees:
+            R_local = np.eye(4, dtype=np.float32)
+            R_local[:3, :3] = euler2mat(0.0, np.deg2rad(float(deg)), 0.0, axes="sxyz").astype(np.float32)
+            T_world_obj_sym = (T_world_obj @ R_local).astype(np.float32)
+            T_world_tcp_sym = (T_world_obj_sym @ inv_T_tcp_obj).astype(np.float32)
+            place_pose = direct._pose_from_world_matrix(T_world_tcp_sym)
+            sym_place_p = T_world_tcp_sym[:3, 3].astype(np.float32)
+            pre_place_pose = direct.targeted.base.make_pose_with_position(place_pose, sym_place_p + pre_delta)
+            retreat_pose = direct.targeted.base.make_pose_with_position(place_pose, sym_place_p + retreat_delta)
+            sym_label = f"yaw_{int(round(float(deg)))}deg"
+            labels = [label for label in (base_label, sym_label) if label]
+            augmented.append(
+                direct.targeted.TargetedPlacePlan(
+                    rule=plan.rule,
+                    target_name=plan.target_name,
+                    slot_name=plan.slot_name,
+                    variant_label="+".join(labels) if labels else sym_label,
+                    T_world_obj_desired=T_world_obj_sym,
+                    staging_pose=None,
+                    pre_place_pose=pre_place_pose,
+                    place_pose=place_pose,
+                    retreat_pose=retreat_pose,
+                    tcp_verticality=float(getattr(plan, "tcp_verticality", 0.0)),
+                )
+            )
+    if len(augmented) != len(plans):
+        print(
+            f"[jimu place] added {len(augmented) - len(plans)} symmetry place plan(s) "
+            f"for {source_name}: degrees={np.round(np.asarray(_jimu_symmetry_degrees(args), dtype=np.float32), 1).tolist()}"
+        )
+    return augmented
+
+
+def _select_jimu_symmetry_place_candidates(place_candidates, args) -> list[dict]:
+    candidates = sorted([dict(item) for item in list(place_candidates or [])], key=direct._pre_place_screen_sort_key)
+    if not candidates:
+        return []
+    target_degs = _jimu_symmetry_degrees(args)
+    max_per_grasp = int(getattr(args, "jimu_fast_chain_symmetry_expand_max_per_grasp", 12) or 0)
+    selected: list[dict] = []
+    seen_keys: set[tuple] = set()
+    for target_deg in target_degs:
+        if max_per_grasp > 0 and len(selected) >= max_per_grasp:
+            break
+        matches = [
+            item
+            for item in candidates
+            if direct._yaw_distance_deg(
+                direct._variant_yaw_deg_from_labels(item.get("variant_label"), item.get("label")),
+                float(target_deg),
+            )
+            <= 1.0
+        ]
+        for item in matches:
+            key = (
+                direct._pose_dedupe_key(item.get("pose")),
+                direct._pose_dedupe_key(item.get("release_pose", item.get("place_pose"))),
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            out = dict(item)
+            out["_fast_chain_yaw_expansion"] = True
+            out["_fast_chain_yaw_expansion_token"] = direct._fast_chain_yaw_expansion_token(out, "gluestick")
+            selected.append(out)
+            break
+    return selected
+
+
+def _pose_position_or_none(pose) -> np.ndarray | None:
+    if pose is None:
+        return None
+    try:
+        return direct.targeted.base.flatten_np(pose.p)[:3].astype(np.float32)
+    except Exception:
+        return None
+
+
+def _jimu_release_object_center_from_candidate(place_candidate: dict, T_tcp_obj: np.ndarray) -> np.ndarray | None:
+    T_world_obj = _jimu_target_object_pose_from_candidate(place_candidate, T_tcp_obj)
+    if T_world_obj is not None:
+        return T_world_obj[:3, 3].astype(np.float32)
+    return None
+
+
+def _jimu_target_object_pose_from_candidate(place_candidate: dict, T_tcp_obj: np.ndarray) -> np.ndarray | None:
+    T_world_obj = place_candidate.get("T_world_obj_desired")
+    if T_world_obj is None:
+        T_world_obj = getattr(place_candidate.get("place_plan", None), "T_world_obj_desired", None)
+    if T_world_obj is not None:
+        try:
+            return np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4).astype(np.float32)
+        except Exception:
+            return None
+    release_src = place_candidate.get("release_pose", place_candidate.get("place_pose", place_candidate.get("pose")))
+    if release_src is not None:
+        try:
+            T_world_tcp = direct._pose_to_matrix_from_pose_obj(release_src).astype(np.float32)
+            return (T_world_tcp @ T_tcp_obj).astype(np.float32)
+        except Exception:
+            pass
+    return None
+
+
+def _world_z_rotation(deg: float) -> np.ndarray:
+    rad = np.deg2rad(float(deg))
+    c = float(np.cos(rad))
+    s = float(np.sin(rad))
+    return np.asarray(
+        [
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+
+
+def _jimu_world_z_yaw_delta_deg(T_world_obj_from: np.ndarray, T_world_obj_to: np.ndarray) -> float:
+    R_from = np.asarray(T_world_obj_from, dtype=np.float32).reshape(4, 4)[:3, :3]
+    R_to = np.asarray(T_world_obj_to, dtype=np.float32).reshape(4, 4)[:3, :3]
+    dot_sum = 0.0
+    cross_sum = 0.0
+    for axis_idx in range(3):
+        a = R_from[:2, axis_idx].astype(np.float64)
+        b = R_to[:2, axis_idx].astype(np.float64)
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na <= 1e-5 or nb <= 1e-5:
+            continue
+        a /= na
+        b /= nb
+        weight = na * nb
+        dot_sum += weight * float(a[0] * b[0] + a[1] * b[1])
+        cross_sum += weight * float(a[0] * b[1] - a[1] * b[0])
+    if abs(dot_sum) <= 1e-9 and abs(cross_sum) <= 1e-9:
+        return 0.0
+    yaw = float(np.rad2deg(np.arctan2(cross_sum, dot_sum)))
+    return ((yaw + 180.0) % 360.0) - 180.0
+
+
+def _snap_yaw_deg(yaw_deg: float, step_deg: float) -> float:
+    step = float(step_deg)
+    if step <= 1e-6:
+        return float(yaw_deg)
+    snapped = round(float(yaw_deg) / step) * step
+    return ((snapped + 180.0) % 360.0) - 180.0
+
+
+def _make_jimu_parallel_grasp_place_candidate(
+    grasp_candidate: dict,
+    place_candidate: dict,
+    args,
+    rule,
+) -> dict | None:
+    """Keep TCP->object fixed, then rotate the carried object about world Z into the target yaw."""
+    try:
+        T_tcp_obj = np.asarray(grasp_candidate.get("T_tcp_obj"), dtype=np.float32).reshape(4, 4)
+    except Exception:
+        return None
+    grasp_pose = grasp_candidate.get("pose", grasp_candidate.get("grasp_pose", grasp_candidate.get("pregrasp_pose")))
+    if grasp_pose is None:
+        return None
+    try:
+        T_world_tcp_grasp = direct._pose_to_matrix_from_pose_obj(grasp_pose).astype(np.float32)
+    except Exception:
+        return None
+    target_center = _jimu_release_object_center_from_candidate(place_candidate, T_tcp_obj)
+    if target_center is None or not np.all(np.isfinite(target_center)):
+        return None
+    T_world_obj_grasp = (T_world_tcp_grasp @ T_tcp_obj).astype(np.float32)
+    T_world_obj_target = _jimu_target_object_pose_from_candidate(place_candidate, T_tcp_obj)
+    if T_world_obj_target is None:
+        T_world_obj_target = T_world_obj_grasp.copy()
+        T_world_obj_target[:3, 3] = target_center.astype(np.float32)
+    yaw_delta_deg = _jimu_world_z_yaw_delta_deg(T_world_obj_grasp, T_world_obj_target)
+    if bool(getattr(args, "jimu_parallel_grasp_place_snap_yaw_90", True)):
+        yaw_delta_deg = _snap_yaw_deg(yaw_delta_deg, 90.0)
+    R_z = _world_z_rotation(yaw_delta_deg)
+
+    T_world_tcp_release = np.eye(4, dtype=np.float32)
+    T_world_tcp_release[:3, :3] = (R_z @ T_world_tcp_grasp[:3, :3]).astype(np.float32)
+    T_world_tcp_release[:3, 3] = (
+        target_center - T_world_tcp_release[:3, :3] @ T_tcp_obj[:3, 3].astype(np.float32)
+    ).astype(np.float32)
+    release_pose = direct._pose_from_world_matrix(T_world_tcp_release)
+
+    place_mode = str(place_candidate.get("place_mode", "vertical_place") or "vertical_place")
+    approach_dir = _normalize_vec(np.asarray(place_candidate.get("jimu_approach_direction_world", []), dtype=np.float32))
+    approach_distance = float(max(place_candidate.get("jimu_approach_distance_m", 0.0) or 0.0, 0.0))
+    if approach_dir is not None and approach_distance > 1e-6:
+        hover_pose = direct.targeted.base.make_pose_with_position(
+            release_pose,
+            (T_world_tcp_release[:3, 3] + approach_dir * approach_distance).astype(np.float32),
+        )
+    else:
+        try:
+            hover_pose = direct.build_hover_pose(
+                release_pose,
+                place_mode,
+                args,
+                rule,
+                candidate_pre_place_pose=None,
+            )
+        except Exception:
+            hover_height = float(max(getattr(args, "vertical_place_hover_height_m", 0.08), 0.0))
+            hover_pose = direct.targeted.base.make_pose_with_position(
+                release_pose,
+                (T_world_tcp_release[:3, 3] + np.asarray([0.0, 0.0, hover_height], dtype=np.float32)).astype(np.float32),
+            )
+    hover_extra = float(max(place_candidate.get("hover_extra_height_m", 0.0) or 0.0, 0.0))
+    if hover_extra > 1e-6:
+        try:
+            hover_pose = direct._extend_hover_pose_along_release_approach(release_pose, hover_pose, hover_extra)
+        except Exception:
+            pass
+
+    predicted_obj = (T_world_tcp_release @ T_tcp_obj).astype(np.float32)
+    item = dict(place_candidate)
+    base_label = str(item.get("label", "transport_hover") or "transport_hover")
+    base_variant = str(item.get("variant_label", "") or "")
+    yaw_label = f"z_yaw_{float(yaw_delta_deg):+.1f}"
+    item["label"] = f"{base_label}_parallel_grasp_{yaw_label}"
+    item["pose"] = hover_pose
+    item["hover_pose"] = hover_pose
+    item["pre_place_pose"] = hover_pose
+    item["place_pose"] = release_pose
+    item["release_pose"] = release_pose
+    item["raw_release_pose"] = release_pose
+    item["retreat_pose"] = hover_pose
+    item["variant_label"] = f"{base_variant}+parallel_grasp+{yaw_label}" if base_variant else f"parallel_grasp+{yaw_label}"
+    item["T_world_obj_desired"] = predicted_obj
+    item["jimu_parallel_grasp_place"] = True
+    item["jimu_parallel_world_z_yaw_deg"] = float(yaw_delta_deg)
+    item["jimu_parallel_target_center"] = target_center.astype(float).tolist()
+    item["jimu_parallel_release_tcp_position"] = T_world_tcp_release[:3, 3].astype(float).tolist()
+    item["jimu_parallel_source_place_label"] = base_label
+    if approach_dir is not None and approach_distance > 1e-6:
+        item["jimu_approach_direction_world"] = approach_dir.astype(float).tolist()
+        item["jimu_approach_distance_m"] = float(approach_distance)
+        item["jimu_approach_mode"] = str(place_candidate.get("jimu_approach_mode", "explicit"))
+    item["_fast_chain_yaw_expansion"] = True
+    item["_fast_chain_yaw_expansion_token"] = "parallel_grasp"
+    try:
+        item["pad_tilt"] = float(direct._tcp_pad_tilt_z(release_pose))
+    except Exception:
+        pass
+    for stale_key in (
+        "result",
+        "q_path",
+        "q_goal",
+        "q_hover",
+        "q_release",
+        "fast_chain_hover_q",
+        "fast_chain_release_q",
+        "fast_chain_score",
+        "pair_score",
+        "ik_pos_error",
+        "ik_rot_error",
+        "ik_score",
+    ):
+        item.pop(stale_key, None)
+    return item
+
+
+def _jimu_predicted_place_T_world_obj_from_runtime(demo, object_args) -> np.ndarray | None:
+    for value in (
+        getattr(object_args, "_jimu_last_predicted_place_T_world_obj", None),
+        getattr(demo, "_jimu_last_predicted_place_T_world_obj", None),
+    ):
+        if value is None:
+            continue
+        try:
+            return np.asarray(value, dtype=np.float32).reshape(4, 4).copy()
+        except Exception:
+            continue
+    return None
+
+
+def _jimu_runtime_place_prediction(place_choice) -> np.ndarray | None:
+    if not isinstance(place_choice, dict):
+        return None
+    for value in (
+        place_choice.get("T_world_obj_desired"),
+        getattr(place_choice.get("place_plan", None), "T_world_obj_desired", None),
+    ):
+        if value is None:
+            continue
+        try:
+            return np.asarray(value, dtype=np.float32).reshape(4, 4).copy()
+        except Exception:
+            continue
+    return None
+
+
+def record_placed_pose_prediction_error_jimu_source_stack(args, demo, place_choice) -> None:
+    predicted_T = _jimu_runtime_place_prediction(place_choice)
+    if predicted_T is not None and _is_complex_source_stack_mode(args):
+        demo._jimu_last_predicted_place_T_world_obj = predicted_T.copy()
+        try:
+            args._jimu_last_predicted_place_T_world_obj = predicted_T.copy()
+        except Exception:
+            pass
+        if bool(getattr(args, "jimu_pin_released_piece_to_goal", False)):
+            demo._scene_cache_placed_object_world_pose = predicted_T.copy()
+            cache_message = "cached predicted final target pose before scene-cache update"
+        else:
+            cache_message = "remembered predicted final target pose without overriding released pose"
+        print(
+            f"[jimu-source-stack] {cache_message}: "
+            f"object={getattr(args, 'object_name', None)}, "
+            f"world translation={np.round(predicted_T[:3, 3], 6).tolist()}"
+        )
+        if bool(getattr(args, "jimu_snap_released_piece_to_goal_if_valid", False)):
+            actual_T = getattr(demo, "_scene_cache_placed_object_world_pose", None)
+            snapped_T = _jimu_maybe_snap_released_piece_to_goal_if_valid(
+                demo,
+                args,
+                actual_T,
+                predicted_T_override=predicted_T,
+            )
+            if snapped_T is not None and actual_T is not None and not np.allclose(
+                np.asarray(snapped_T, dtype=np.float32).reshape(4, 4),
+                np.asarray(actual_T, dtype=np.float32).reshape(4, 4),
+                atol=1e-7,
+            ):
+                demo._scene_cache_placed_object_world_pose = snapped_T.copy()
+    original = _ORIGINAL_RECORD_PLACED_POSE_PREDICTION_ERROR
+    if callable(original):
+        return original(args, demo, place_choice)
+    return None
+
+
+def _select_jimu_parallel_place_source_candidates(place_candidates, args) -> list[dict]:
+    ordered = sorted([dict(item) for item in list(place_candidates or [])], key=direct._pre_place_screen_sort_key)
+    if not ordered:
+        return []
+    try:
+        limit = max(1, int(getattr(args, "jimu_parallel_grasp_place_max_sources_per_grasp", 1) or 1))
+    except Exception:
+        limit = 1
+    selected: list[dict] = []
+    seen: set[tuple] = set()
+    for item in ordered:
+        key = (
+            direct._pose_dedupe_key(item.get("pose")),
+            direct._pose_dedupe_key(item.get("release_pose", item.get("place_pose"))),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(item)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _jimu_tilt_abs_relation_label(label: str) -> str:
+    text = str(label or "").lower()
+    # Jimu plates are symmetric for the paired-relation screen: a +tilt and a
+    # -tilt with the same magnitude should share the same hover/release bucket.
+    text = re.sub(
+        r"tilt_(?:toward|away)_robot_([+-]?\d+(?:\.\d+)?)deg",
+        lambda m: f"tilt_abs_{abs(float(m.group(1))):.1f}deg",
+        text,
+    )
+    text = re.sub(
+        r"tilt_([+-]?\d+(?:\.\d+)?)deg",
+        lambda m: f"tilt_abs_{abs(float(m.group(1))):.1f}deg",
+        text,
+    )
+    text = re.sub(r"tilt_([+-]?\d+(?:\.\d+)?)(?=_(?:x|y|shift|lift|yaw|$))", lambda m: f"tilt_abs_{abs(float(m.group(1))):.1f}", text)
+    return text
+
+
+def fast_chain_relation_match_key_jimu(item: dict | None, source_name: str | None) -> tuple:
+    source = direct.curobo_wrapper.normalize_object_name(source_name)
+    if source not in set(_jimu_all_pick_roles()):
+        original = _ORIGINAL_FAST_CHAIN_RELATION_MATCH_KEY
+        if original is None:
+            return ("label", "" if item is None else str(item.get("label", "") or ""))
+        return original(item, source_name)
+    label = "" if item is None else str(item.get("label", "") or "")
+    return ("jimu_tilt_abs_label", _jimu_tilt_abs_relation_label(label))
+
+
+def fast_chain_rank_paired_relation_candidates_jimu(
+    planner,
+    demo,
+    bridge_mod,
+    args,
+    scene_capture_cache,
+    place_state_cache,
+    rule,
+    grasp_relation_candidates,
+    start_q,
+    *,
+    source_name: str | None,
+    label: str,
+    disabled_world_collision_links: list[str] | None,
+):
+    original = _ORIGINAL_FAST_CHAIN_RANK_PAIRED_RELATION_CANDIDATES
+    source = direct.curobo_wrapper.normalize_object_name(source_name)
+    if (
+        source not in set(_jimu_all_pick_roles())
+        or not bool(getattr(args, "jimu_parallel_grasp_place", True))
+    ):
+        if original is None:
+            return [], {"status": "NO_ORIGINAL_FAST_CHAIN_RANKER"}
+        return original(
+            planner,
+            demo,
+            bridge_mod,
+            args,
+            scene_capture_cache,
+            place_state_cache,
+            rule,
+            grasp_relation_candidates,
+            start_q,
+            source_name=source_name,
+            label=label,
+            disabled_world_collision_links=disabled_world_collision_links,
+        )
+
+    relation_slots = direct._fast_chain_relation_ik_slots(args)
+    records: list[dict] = []
+    missing_place_count = 0
+    missing_relation_count = 0
+    skipped_grasp_chain_count = 0
+    for grasp_candidate in list(grasp_relation_candidates or [])[:relation_slots]:
+        if grasp_candidate.get("T_tcp_obj") is None:
+            missing_relation_count += 1
+            continue
+        if not (
+            bool(grasp_candidate.get("_winner_preselect_pregrasp_success", False))
+            and bool(grasp_candidate.get("_winner_preselect_grasp_success", False))
+            and bool(grasp_candidate.get("_winner_preselect_grasp_approach_q_path"))
+        ):
+            skipped_grasp_chain_count += 1
+            continue
+        place_candidates = direct._build_direct_place_candidates(
+            demo,
+            bridge_mod,
+            scene_capture_cache,
+            rule,
+            place_state_cache,
+            args,
+            T_tcp_obj_override=grasp_candidate.get("T_tcp_obj"),
+        )
+        source_place_candidates = _select_jimu_parallel_place_source_candidates(place_candidates, args)
+        if not source_place_candidates:
+            missing_place_count += 1
+            continue
+        parallel_candidates = []
+        for place_candidate in source_place_candidates:
+            parallel_candidate = _make_jimu_parallel_grasp_place_candidate(
+                grasp_candidate,
+                place_candidate,
+                args,
+                rule,
+            )
+            if parallel_candidate is not None:
+                parallel_candidates.append(parallel_candidate)
+        if not parallel_candidates:
+            missing_place_count += 1
+            continue
+        for place_candidate in parallel_candidates:
+            records.append(
+                {
+                    "grasp_candidate": grasp_candidate,
+                    "place_candidate": dict(place_candidate),
+                    "place_candidates": [dict(item) for item in parallel_candidates],
+                    "place_candidate_count": len(parallel_candidates),
+                    "relation_token_suffix": "parallel_grasp",
+                    "yaw_expansion": True,
+                    "place_expansion_kind": "jimu_parallel_grasp",
+                }
+            )
+
+    debug = {
+        "status": "NO_PLACE_CANDIDATES",
+        "relation_slots": int(relation_slots),
+        "missing_place_count": int(missing_place_count),
+        "missing_relation_count": int(missing_relation_count),
+        "skipped_grasp_chain_count": int(skipped_grasp_chain_count),
+        "paired_jimu_parallel_grasp_place": True,
+        "paired_jimu_parallel_candidate_count": int(len(records)),
+        "paired_place_expansion_kind": "jimu_parallel_grasp",
+    }
+    if not records:
+        return [], debug
+
+    print(
+        f"[winner_chain] {source} jimu parallel-grasp place IK: "
+        f"{len(records)} relation-place candidate(s); keeping grasp TCP rotation and translating to target center"
+    )
+    pair_records, paired_debug = direct._fast_chain_evaluate_paired_relation_records(
+        planner,
+        demo,
+        args,
+        records,
+        start_q,
+        source_name=source_name,
+        label=f"{label}_jimu_parallel_grasp_place",
+        disabled_world_collision_links=disabled_world_collision_links,
+    )
+    paired_debug = dict(paired_debug or {})
+    paired_debug["relation_slots"] = int(relation_slots)
+    paired_debug["missing_place_count"] = int(missing_place_count)
+    paired_debug["missing_relation_count"] = int(missing_relation_count)
+    paired_debug["skipped_grasp_chain_count"] = int(skipped_grasp_chain_count)
+    paired_debug["paired_jimu_parallel_grasp_place"] = True
+    paired_debug["paired_jimu_parallel_candidate_count"] = int(len(records))
+    paired_debug["paired_place_expansion_kind"] = "jimu_parallel_grasp"
+    return pair_records, paired_debug
+
+
+def _jimu_motiongen_success(result) -> bool:
+    return bool(getattr(result, "success", False)) and getattr(result, "joint_path", None) is not None
+
+
+def _record_jimu_motiongen_result(planner, kind: str, result) -> None:
+    if planner is None or result is None:
+        return
+    status = str(getattr(result, "status", "UNKNOWN") or "UNKNOWN")
+    success = _jimu_motiongen_success(result)
+    counts = getattr(planner, "_jimu_motiongen_status_counts", None)
+    failure_counts = getattr(planner, "_jimu_motiongen_failure_status_counts", None)
+    success_counts = getattr(planner, "_jimu_motiongen_success_status_counts", None)
+    events = getattr(planner, "_jimu_motiongen_status_events", None)
+    if not isinstance(counts, dict):
+        counts = {}
+        planner._jimu_motiongen_status_counts = counts
+    if not isinstance(failure_counts, dict):
+        failure_counts = {}
+        planner._jimu_motiongen_failure_status_counts = failure_counts
+    if not isinstance(success_counts, dict):
+        success_counts = {}
+        planner._jimu_motiongen_success_status_counts = success_counts
+    if not isinstance(events, list):
+        events = []
+        planner._jimu_motiongen_status_events = events
+    counts[status] = int(counts.get(status, 0)) + 1
+    if success:
+        success_counts[status] = int(success_counts.get(status, 0)) + 1
+    else:
+        failure_counts[status] = int(failure_counts.get(status, 0)) + 1
+    if len(events) < 32:
+        events.append(
+            {
+                "kind": str(kind),
+                "status": status,
+                "success": bool(success),
+                "has_path": bool(getattr(result, "joint_path", None) is not None),
+            }
+        )
+
+
+def _record_jimu_motiongen_results(planner, kind: str, results) -> None:
+    if isinstance(results, (list, tuple)):
+        for result in results:
+            _record_jimu_motiongen_result(planner, kind, result)
+    else:
+        _record_jimu_motiongen_result(planner, kind, results)
+
+
+def _jimu_start_collision_diagnosis(planner, args_ns, candidates, label: str, disabled_world_collision_links):
+    if planner is None:
+        return None
+    candidate_list = list(candidates or [])
+    if not candidate_list:
+        return None
+    first = candidate_list[0]
+    if not isinstance(first, dict) or first.get("start_q") is None:
+        return None
+    start_q = np.asarray(first["start_q"], dtype=np.float32).reshape(-1)[:7]
+    disabled = []
+    try:
+        disabled = direct._set_world_collision_for_links(
+            planner,
+            disabled_world_collision_links,
+            enabled=False,
+            label=f"{label}_jimu_start_collision_diag",
+        )
+        diag = planner.diagnose_start_state_world_collision(start_q)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        try:
+            direct._set_world_collision_for_links(
+                planner,
+                disabled,
+                enabled=True,
+                label=f"{label}_jimu_start_collision_diag",
+            )
+        except Exception:
+            pass
+    ablation = []
+    valid_after_removing = []
+    for item in list((diag or {}).get("ablation", []) or []):
+        entry = {
+            "removed": str(item.get("removed", "") or ""),
+            "valid": bool(item.get("valid", False)),
+            "status": str(item.get("status", "") or ""),
+        }
+        ablation.append(entry)
+        if entry["valid"]:
+            valid_after_removing.append(entry["removed"])
+    group_ablation = []
+    obstacle_names = [str(x) for x in list((diag or {}).get("world_obstacle_names", []) or [])]
+    group_specs = {
+        "virtual_walls": [name for name in obstacle_names if "virtual_side_wall" in name or "virtual_top_wall" in name],
+        "assembly_blocks": [
+            name
+            for name in obstacle_names
+            if name.startswith("scene_obstacle_") and "virtual_" not in name
+        ],
+        "virtual_table": [name for name in obstacle_names if name == "virtual_table_plane"],
+        "virtual_walls_and_table": [
+            name
+            for name in obstacle_names
+            if "virtual_side_wall" in name or "virtual_top_wall" in name or name == "virtual_table_plane"
+        ],
+        "all_scene_obstacles": list(obstacle_names),
+    }
+    original_world = getattr(planner, "_world", None)
+    if original_world is not None and hasattr(planner, "_world_without_obstacles"):
+        try:
+            for group_name, removed_names in group_specs.items():
+                removed_names = [name for name in removed_names if name]
+                if not removed_names:
+                    continue
+                ablated_world = planner._world_without_obstacles(original_world, excluded_names=set(removed_names))
+                planner.motion_gen.update_world(ablated_world)
+                planner.ik_solver.update_world(ablated_world)
+                group_valid, group_status = planner.check_start_state(start_q)
+                group_ablation.append(
+                    {
+                        "removed_group": group_name,
+                        "removed": removed_names[:32],
+                        "valid": bool(group_valid),
+                        "status": str(group_status),
+                    }
+                )
+        except Exception as exc:
+            group_ablation.append({"error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            try:
+                planner.motion_gen.update_world(original_world)
+                planner.ik_solver.update_world(original_world)
+                planner._world = original_world
+            except Exception:
+                pass
+    attached_disabled_diag = None
+    try:
+        disabled_attached = direct._set_world_collision_for_links(
+            planner,
+            ["attached_object"],
+            enabled=False,
+            label=f"{label}_jimu_start_collision_diag_attached_disabled",
+        )
+        attached_valid, attached_status = planner.check_start_state(start_q)
+        attached_disabled_diag = {
+            "valid": bool(attached_valid),
+            "status": str(attached_status),
+            "disabled_links": list(disabled_attached or []),
+        }
+    except Exception as exc:
+        attached_disabled_diag = {"error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        try:
+            direct._set_world_collision_for_links(
+                planner,
+                ["attached_object"],
+                enabled=True,
+                label=f"{label}_jimu_start_collision_diag_attached_disabled",
+            )
+        except Exception:
+            pass
+    bottom_z = None
+    try:
+        bottom_z = direct._attached_sphere_bottom_z(planner, start_q)
+    except Exception:
+        bottom_z = None
+    result = {
+        "valid": bool((diag or {}).get("valid", False)),
+        "status": str((diag or {}).get("status", "") or ""),
+        "world_obstacle_names": [str(x) for x in list((diag or {}).get("world_obstacle_names", []) or [])[:32]],
+        "ablation": ablation[:32],
+        "group_ablation": group_ablation[:16],
+        "attached_disabled_diag": attached_disabled_diag,
+        "valid_after_removing": valid_after_removing[:16],
+        "attached_sphere_bottom_z": None if bottom_z is None else float(bottom_z),
+        "virtual_table_top_z": float(getattr(args_ns, "curobo_table_z_offset", -0.01)),
+        "candidate_label": str(first.get("label", "") or ""),
+    }
+    return result
+
+
+def profile_plan_to_joint_state_jimu(planner, *args, **kwargs):
+    original = _ORIGINAL_PROFILE_PLAN_TO_JOINT_STATE
+    if original is None:
+        return planner.plan_to_joint_state(*args, **kwargs)
+    result = original(planner, *args, **kwargs)
+    _record_jimu_motiongen_result(planner, "plan_to_joint_state", result)
+    return result
+
+
+def profile_plan_goalset_to_poses_jimu(planner, *args, **kwargs):
+    original = _ORIGINAL_PROFILE_PLAN_GOALSET_TO_POSES
+    if original is None:
+        return planner.plan_goalset_to_poses(*args, **kwargs)
+    result = original(planner, *args, **kwargs)
+    _record_jimu_motiongen_result(planner, "plan_goalset_to_poses", result)
+    return result
+
+
+def profile_plan_batch_start_goal_pairs_jimu(planner, *args, **kwargs):
+    original = _ORIGINAL_PROFILE_PLAN_BATCH_START_GOAL_PAIRS
+    if original is None:
+        return planner.plan_batch_start_goal_pairs(*args, **kwargs)
+    results = original(planner, *args, **kwargs)
+    _record_jimu_motiongen_results(planner, "plan_batch_start_goal_pairs", results)
+    return results
+
+
+def evaluate_curobo_pose_candidates_multi_start_jimu(planner, *args, **kwargs):
+    original = _ORIGINAL_EVALUATE_CUROBO_POSE_CANDIDATES_MULTI_START
+    if original is None:
+        raise RuntimeError("original _evaluate_curobo_pose_candidates_multi_start is not installed")
+    label = str(kwargs.get("label", "") or "")
+    planner._jimu_motiongen_capture_active = True
+    planner._jimu_motiongen_capture_label = label
+    planner._jimu_motiongen_status_counts = {}
+    planner._jimu_motiongen_failure_status_counts = {}
+    planner._jimu_motiongen_success_status_counts = {}
+    planner._jimu_motiongen_status_events = []
+    planner._jimu_start_collision_diag = None
+    winners = original(planner, *args, **kwargs)
+    failure_counts = dict(getattr(planner, "_jimu_motiongen_failure_status_counts", {}) or {})
+    success_counts = dict(getattr(planner, "_jimu_motiongen_success_status_counts", {}) or {})
+    if "MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION" in failure_counts:
+        candidates = args[2] if len(args) >= 3 else kwargs.get("candidates", [])
+        args_ns = args[1] if len(args) >= 2 else None
+        start_diag = _jimu_start_collision_diagnosis(
+            planner,
+            args_ns,
+            candidates,
+            label,
+            kwargs.get("disabled_world_collision_links"),
+        )
+        planner._jimu_start_collision_diag = start_diag
+        if isinstance(start_diag, dict):
+            print(
+                f"[jimu-curobo-diag] {label or 'unknown'} start collision diag: "
+                f"status={start_diag.get('status')} "
+                f"attached_bottom_z={start_diag.get('attached_sphere_bottom_z')} "
+                f"valid_if_remove={start_diag.get('valid_after_removing')} "
+                f"obstacles={start_diag.get('world_obstacle_names')}"
+            )
+    if failure_counts or success_counts:
+        print(
+            f"[jimu-curobo-diag] {label or 'unknown'} MotionGen statuses: "
+            f"success={success_counts} failure={failure_counts}"
+        )
+    return winners
+
+
+def copy_last_candidate_counts_to_profile_jimu(prof: dict, planner) -> None:
+    original = _ORIGINAL_COPY_LAST_CANDIDATE_COUNTS_TO_PROFILE
+    if original is not None:
+        original(prof, planner)
+    if planner is None or not bool(getattr(planner, "_jimu_motiongen_capture_active", False)):
+        return
+    counts = dict(getattr(planner, "_jimu_motiongen_status_counts", {}) or {})
+    failure_counts = dict(getattr(planner, "_jimu_motiongen_failure_status_counts", {}) or {})
+    success_counts = dict(getattr(planner, "_jimu_motiongen_success_status_counts", {}) or {})
+    events = list(getattr(planner, "_jimu_motiongen_status_events", []) or [])
+    if counts:
+        prof["motiongen_status_counts"] = counts
+        prof["motiongen_failure_status_counts"] = failure_counts
+        prof["motiongen_success_status_counts"] = success_counts
+        prof["motiongen_status_events"] = events[:16]
+        prof["motiongen_diag_label"] = str(getattr(planner, "_jimu_motiongen_capture_label", "") or "")
+    start_diag = getattr(planner, "_jimu_start_collision_diag", None)
+    if isinstance(start_diag, dict):
+        prof["start_collision_diag"] = start_diag
+    planner._jimu_motiongen_capture_active = False
+
+
+def _jimu_grid_axis_positions(dim: float, count: int, radius: float, span_scale: float) -> np.ndarray:
+    count = max(1, int(count))
+    usable_half = max(0.0, 0.5 * float(dim) * float(span_scale) - 0.5 * float(radius))
+    if count <= 1 or usable_half <= 1e-6:
+        return np.zeros((1,), dtype=np.float32)
+    return np.linspace(-usable_half, usable_half, count, dtype=np.float32)
+
+
+def _attach_jimu_planar_spheres_to_robot(
+    planner,
+    q,
+    *,
+    object_pose_base: np.ndarray,
+    dims: np.ndarray,
+    radius: float,
+    long_count: int,
+    wide_count: int,
+    span_scale: float,
+    world_z_offset: float,
+    skip_center: bool = True,
+    link_name: str = "attached_object",
+) -> bool:
+    if not getattr(planner, "collision_enabled", False):
+        return False
+    planner._invalidate_cuda_graph_batch_ik_solvers()
+    torch = planner.mods["torch"]
+    q_np = planner._normalize_q(q)
+    dims = np.asarray(dims, dtype=np.float32).reshape(3)
+    object_pose_base = np.asarray(object_pose_base, dtype=np.float32).reshape(4, 4)
+    thin_axis = int(np.argmin(dims))
+    plane_axes = sorted([idx for idx in range(3) if idx != thin_axis], key=lambda idx: float(dims[idx]), reverse=True)
+    long_axis, wide_axis = int(plane_axes[0]), int(plane_axes[1])
+    long_positions = _jimu_grid_axis_positions(float(dims[long_axis]), int(long_count), radius, span_scale)
+    wide_positions = _jimu_grid_axis_positions(float(dims[wide_axis]), int(wide_count), radius, span_scale)
+    local_centers = []
+    for long_pos in long_positions:
+        for wide_pos in wide_positions:
+            if (
+                bool(skip_center)
+                and int(long_count) % 2 == 1
+                and int(wide_count) % 2 == 1
+                and abs(float(long_pos)) <= 1e-7
+                and abs(float(wide_pos)) <= 1e-7
+            ):
+                continue
+            center = np.zeros(3, dtype=np.float32)
+            center[long_axis] = float(long_pos)
+            center[wide_axis] = float(wide_pos)
+            local_centers.append(center)
+    local_centers = np.asarray(local_centers, dtype=np.float32).reshape(-1, 3)
+
+    joint_state = planner._make_start_state(q_np)
+    kin_state = planner.motion_gen.compute_kinematics(joint_state)
+    ee_p = planner._to_numpy(kin_state.ee_pose.position).reshape(-1, 3)[0].astype(np.float32)
+    ee_q = planner._to_numpy(kin_state.ee_pose.quaternion).reshape(-1, 4)[0].astype(np.float32)
+    ee_R = planner._quat_wxyz_to_rotmat(ee_q)
+    obj_R = object_pose_base[:3, :3].astype(np.float32)
+    obj_p = object_pose_base[:3, 3].astype(np.float32).copy()
+    obj_p[2] += float(world_z_offset)
+    base_centers = (obj_R @ local_centers.T).T + obj_p.reshape(1, 3)
+    ee_centers = ((ee_R.T) @ (base_centers - ee_p.reshape(1, 3)).T).T
+
+    max_spheres = int(planner.motion_gen.robot_cfg.kinematics.kinematics_config.get_number_of_spheres(str(link_name)))
+    sphere_tensor = np.zeros((max_spheres, 4), dtype=np.float32)
+    sphere_tensor[:, 3] = -10.0
+    fill_count = min(int(len(ee_centers)), max_spheres)
+    if int(len(ee_centers)) > max_spheres:
+        print(
+            f"[jimu-curobo] requested {int(len(ee_centers))} attached payload spheres but "
+            f"link {link_name} only supports {max_spheres}; increase the robot cfg or lower "
+            "jimu-attached-sphere counts to avoid an asymmetric truncated collision model"
+        )
+    sphere_tensor[:fill_count, :3] = ee_centers[:fill_count]
+    sphere_tensor[:fill_count, 3] = float(radius)
+    sphere_tensor_t = torch.as_tensor(sphere_tensor, device=planner.tensor_args.device, dtype=planner.tensor_args.dtype)
+    planner.motion_gen.attach_spheres_to_robot(
+        sphere_radius=0.0,
+        sphere_tensor=sphere_tensor_t,
+        link_name=str(link_name),
+    )
+    try:
+        planner.ik_solver.attach_object_to_robot(
+            sphere_radius=0.0,
+            sphere_tensor=sphere_tensor_t.clone(),
+            link_name=str(link_name),
+        )
+    except Exception as exc:
+        print(f"[jimu-curobo] failed to mirror Jimu attached sphere grid to ik_solver: {exc}")
+    planner._attached_object_active = True
+    enabled_spheres = planner.get_attached_sphere_count(link_name=str(link_name))
+    print(
+        f"[jimu-curobo] attached planar Jimu payload grid: "
+        f"dims={np.round(dims * 1000.0, 1).tolist()}mm, "
+        f"thin_axis={thin_axis}, plane_axes={[long_axis, wide_axis]}, "
+        f"spheres={fill_count}/{max_spheres}, enabled={enabled_spheres}, "
+        f"radius={float(radius) * 1000.0:.1f}mm, "
+        f"span_scale={float(span_scale):.2f}, z_offset={float(world_z_offset) * 1000.0:.1f}mm"
+    )
+    return bool(enabled_spheres > 0)
+
+
+def attach_transport_payload_to_curobo_jimu(planner, demo, args, *, label: str) -> bool:
+    original = _ORIGINAL_ATTACH_TRANSPORT_PAYLOAD_TO_CUROBO
+    source = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if source not in set(_jimu_all_pick_roles()):
+        if original is None:
+            return False
+        return original(planner, demo, args, label=label)
+
+    start_t = time.perf_counter()
+    counter_start = direct._snapshot_profile_counters()
+    profile_success = False
+    profile_status = "disabled"
+    if not bool(getattr(args, "curobo_attach_object", True)):
+        direct._record_profile(
+            args,
+            "transport_attach",
+            success=False,
+            status=profile_status,
+            elapsed_ms=round((time.perf_counter() - start_t) * 1000.0, 3),
+            **direct._profile_counter_delta(counter_start),
+        )
+        return False
+    try:
+        if getattr(planner, "attached_object_active", False):
+            planner.detach_object_from_robot()
+        raw_dims = np.asarray(
+            direct.targeted.base.get_asset_box_size(args.sim_asset_file, args.sim_asset_scale),
+            dtype=np.float32,
+        ).reshape(3)
+        dim_scale = float(np.clip(getattr(args, "jimu_attached_sphere_dim_scale", 0.94), 0.6, 1.05))
+        dims = np.maximum(raw_dims * dim_scale, 1e-4).astype(np.float32)
+        radius = float(np.clip(getattr(args, "jimu_attached_sphere_radius_m", 0.004), 0.003, 0.030))
+        long_count = int(max(getattr(args, "jimu_attached_sphere_long_count", 3), 1))
+        wide_count = int(max(getattr(args, "jimu_attached_sphere_wide_count", 3), 1))
+        span_scale = float(np.clip(getattr(args, "jimu_attached_sphere_span_scale", 0.88), 0.4, 1.0))
+        current_q = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7]
+        obj_p_attach, obj_q_attach = demo.get_obj_pose()
+        T_world_obj_attach = direct.targeted.base.pose_to_matrix(
+            np.asarray(obj_p_attach, dtype=np.float32).reshape(3),
+            np.asarray(obj_q_attach, dtype=np.float32).reshape(4),
+        )
+        T_base_obj_attach = np.linalg.inv(direct._get_robot_base_world_transform(demo)) @ T_world_obj_attach
+        base_z_offset = float(getattr(args, "curobo_attach_world_z_offset_m", 0.002))
+        direct._bump_profile_counter("attach_object_count")
+        ok = _attach_jimu_planar_spheres_to_robot(
+            planner,
+            current_q,
+            object_pose_base=T_base_obj_attach,
+            dims=dims,
+            radius=radius,
+            long_count=long_count,
+            wide_count=wide_count,
+            span_scale=span_scale,
+            world_z_offset=base_z_offset,
+            skip_center=bool(getattr(args, "jimu_attached_sphere_skip_center", True)),
+        )
+        if ok and getattr(planner, "attached_object_active", False):
+            bottom_z = direct._attached_sphere_bottom_z(planner, current_q)
+            min_clearance = float(max(getattr(args, "curobo_attach_min_start_clearance_m", 0.003), 0.0))
+            max_auto_offset = float(max(getattr(args, "curobo_attach_max_auto_z_offset_m", 0.030), base_z_offset))
+            if bottom_z is not None:
+                print(
+                    f"[jimu-curobo] {label} attached grid bottom after attach: "
+                    f"z={bottom_z:.4f}m, min_clearance={min_clearance:.4f}m"
+                )
+            if bottom_z is not None and bottom_z < min_clearance - 1e-5 and base_z_offset < max_auto_offset:
+                adjusted_offset = min(max_auto_offset, base_z_offset + (min_clearance - bottom_z))
+                planner.detach_object_from_robot()
+                direct._bump_profile_counter("attach_object_count")
+                ok = _attach_jimu_planar_spheres_to_robot(
+                    planner,
+                    current_q,
+                    object_pose_base=T_base_obj_attach,
+                    dims=dims,
+                    radius=radius,
+                    long_count=long_count,
+                    wide_count=wide_count,
+                    span_scale=span_scale,
+                    world_z_offset=adjusted_offset,
+                    skip_center=bool(getattr(args, "jimu_attached_sphere_skip_center", True)),
+                )
+                adjusted_bottom_z = direct._attached_sphere_bottom_z(planner, current_q)
+                print(
+                    f"[jimu-curobo] {label} reattached grid with z_offset={adjusted_offset:.4f}m, "
+                    f"bottom_z={adjusted_bottom_z}"
+                )
+        if ok and getattr(planner, "attached_object_active", False):
+            profile_success = True
+            profile_status = "Success"
+            return True
+        profile_status = str(ok)
+        return False
+    except Exception as exc:
+        print(f"[jimu-curobo] failed to attach planar Jimu payload for {label}: {exc}")
+        profile_status = type(exc).__name__
+        return False
+    finally:
+        direct._record_profile(
+            args,
+            "transport_attach",
+            success=profile_success,
+            status=profile_status,
+            elapsed_ms=round((time.perf_counter() - start_t) * 1000.0, 3),
+            **direct._profile_counter_delta(counter_start),
+        )
+
+
+def _jimu_partial_release_gripper_value(args: argparse.Namespace) -> float:
+    open_value = float(getattr(args, "real_gripper_open", 0.0))
+    close_value = float(getattr(args, "real_gripper_close", 0.91))
+    fraction_closed = float(np.clip(getattr(args, "jimu_release_partial_open_fraction", 0.70), 0.0, 1.0))
+    return float(open_value + (close_value - open_value) * fraction_closed)
+
+
+def _jimu_partial_release_sim_gripper_value(args: argparse.Namespace | None) -> float:
+    open_value = float(getattr(args, "gripper_open", -1.0) if args is not None else -1.0)
+    close_value = float(getattr(args, "gripper_close", 1.0) if args is not None else 1.0)
+    fraction_closed = float(np.clip(getattr(args, "jimu_release_partial_open_fraction", 0.70), 0.0, 1.0))
+    return float(open_value + (close_value - open_value) * fraction_closed)
+
+
+def _jimu_partial_release_enabled(args: argparse.Namespace | None) -> bool:
+    return bool(args is not None and getattr(args, "jimu_partial_open_during_post_place_clearance", True))
+
+
+@contextmanager
+def profile_stage_jimu(args, stage_name: str, **fields):
+    if _ORIGINAL_PROFILE_STAGE is None:
+        raise RuntimeError("Jimu profile stage wrapper was installed before original _profile_stage was captured")
+    prev_stage = getattr(_JIMU_RUNTIME_CONTEXT, "profile_stage", None)
+    prev_args = getattr(_JIMU_RUNTIME_CONTEXT, "profile_args", None)
+    _JIMU_RUNTIME_CONTEXT.profile_stage = str(stage_name)
+    _JIMU_RUNTIME_CONTEXT.profile_args = args
+    try:
+        with _ORIGINAL_PROFILE_STAGE(args, stage_name, **fields) as prof:
+            yield prof
+    finally:
+        if prev_stage is None:
+            try:
+                delattr(_JIMU_RUNTIME_CONTEXT, "profile_stage")
+            except AttributeError:
+                pass
+        else:
+            _JIMU_RUNTIME_CONTEXT.profile_stage = prev_stage
+        if prev_args is None:
+            try:
+                delattr(_JIMU_RUNTIME_CONTEXT, "profile_args")
+            except AttributeError:
+                pass
+        else:
+            _JIMU_RUNTIME_CONTEXT.profile_args = prev_args
+
+
+def realman_set_gripper_jimu(self, gripper_pos: float, repeats: int | None = None, hz: float | None = None):
+    if _ORIGINAL_REALMAN_SET_GRIPPER is None:
+        raise RuntimeError("Jimu Realman set_gripper wrapper was installed before original method was captured")
+    stage = str(getattr(_JIMU_RUNTIME_CONTEXT, "profile_stage", "") or "")
+    args = getattr(_JIMU_RUNTIME_CONTEXT, "profile_args", None)
+    if stage == "place_open_gripper" and _jimu_partial_release_enabled(args):
+        full_open = float(getattr(args, "real_gripper_open", 0.0))
+        if abs(float(gripper_pos) - full_open) <= 1e-6:
+            partial = _jimu_partial_release_gripper_value(args)
+            print(
+                "[jimu gripper] place release uses partial open before clearance: "
+                f"{full_open:.3f} -> {partial:.3f}"
+            )
+            setattr(args, "_jimu_release_partial_open_used", True)
+            return _ORIGINAL_REALMAN_SET_GRIPPER(self, partial, repeats=repeats, hz=hz)
+    return _ORIGINAL_REALMAN_SET_GRIPPER(self, gripper_pos, repeats=repeats, hz=hz)
+
+
+def sync_demo_gripper_state_jimu(demo, closed: bool, steps: int = 3):
+    if _ORIGINAL_SYNC_DEMO_GRIPPER_STATE is None:
+        raise RuntimeError("Jimu sync_demo_gripper_state wrapper was installed before original function was captured")
+    stage = str(getattr(_JIMU_RUNTIME_CONTEXT, "profile_stage", "") or "")
+    args = getattr(_JIMU_RUNTIME_CONTEXT, "profile_args", None) or getattr(demo, "args", None)
+    if stage != "place_open_gripper" or bool(closed) or not _jimu_partial_release_enabled(args):
+        return _ORIGINAL_SYNC_DEMO_GRIPPER_STATE(demo, closed, steps=steps)
+
+    sim_value = _jimu_partial_release_sim_gripper_value(args)
+    min_steps = int(max(getattr(args, "sim_gripper_sync_min_steps", 20), 0))
+    total_steps = max(int(steps), min_steps)
+    try:
+        demo.hold_current_and_set_gripper(sim_value, steps=total_steps)
+        direct.targeted.base.refresh_frozen_active_object_pose(demo)
+        demo.refresh_runtime_handles(rebuild_visual=False)
+        direct.targeted.base.sync_planner_qpos_from_demo(demo)
+        direct.targeted.base.update_attached_box_visual(demo)
+        gap = direct.targeted.base.get_sim_gripper_pad_gap(demo)
+        gap_text = "unknown" if gap is None else f"{gap:.4f} m"
+        print(
+            "[jimu gripper] simulated partial release open before clearance: "
+            f"value={sim_value:.3f}, steps={total_steps}, pad_gap={gap_text}"
+        )
+    except Exception as exc:
+        print(f"[warn] failed to sync simulated partial release gripper state: {exc}")
+
+
+def execute_pose_path_stage_jimu(
+    demo,
+    bridge_mod,
+    real_exec,
+    label: str,
+    pose,
+    q_path,
+    gripper_pos: float,
+    args,
+    *,
+    use_attach: bool = False,
+    allow_start_in_collision: bool = False,
+    skip_confirmation: bool = False,
+):
+    if _ORIGINAL_EXECUTE_POSE_PATH_STAGE is None:
+        raise RuntimeError("Jimu execute_pose_path_stage wrapper was installed before original function was captured")
+    label_text = str(label or "")
+    if label_text != "post_place_clearance" or not _jimu_partial_release_enabled(args):
+        return _ORIGINAL_EXECUTE_POSE_PATH_STAGE(
+            demo,
+            bridge_mod,
+            real_exec,
+            label,
+            pose,
+            q_path,
+            gripper_pos,
+            args,
+            use_attach=use_attach,
+            allow_start_in_collision=allow_start_in_collision,
+            skip_confirmation=skip_confirmation,
+        )
+
+    partial = _jimu_partial_release_gripper_value(args)
+    full_open = float(getattr(args, "real_gripper_open", gripper_pos))
+    print(
+        "[jimu gripper] post-place clearance keeps partial open during lift: "
+        f"{partial:.3f}; full open after clearance: {full_open:.3f}"
+    )
+    ok, q_sent = _ORIGINAL_EXECUTE_POSE_PATH_STAGE(
+        demo,
+        bridge_mod,
+        real_exec,
+        label,
+        pose,
+        q_path,
+        partial,
+        args,
+        use_attach=use_attach,
+        allow_start_in_collision=allow_start_in_collision,
+        skip_confirmation=skip_confirmation,
+    )
+    if ok and bool(getattr(args, "jimu_full_open_after_post_place_clearance", True)):
+        try:
+            if real_exec is not None:
+                if _ORIGINAL_REALMAN_SET_GRIPPER is None:
+                    real_exec.set_gripper(full_open)
+                else:
+                    _ORIGINAL_REALMAN_SET_GRIPPER(
+                        real_exec,
+                        full_open,
+                        repeats=int(getattr(args, "real_gripper_command_repeats", 2)),
+                        hz=float(getattr(args, "real_gripper_command_hz", 10.0)),
+                    )
+            else:
+                sync_fn = getattr(direct.targeted.base, "sync_demo_gripper_state", None)
+                if callable(sync_fn):
+                    sync_fn(demo, closed=False, steps=max(int(getattr(args, "sim_gripper_sync_min_steps", 8)), 1))
+            direct._record_profile(
+                args,
+                "jimu_full_open_after_post_place_clearance",
+                success=True,
+                status="Success",
+                partial_gripper_pos=partial,
+                full_open_gripper_pos=full_open,
+            )
+            print("[jimu gripper] post-place clearance finished; gripper opened to maximum")
+        except Exception as exc:
+            direct._record_profile(
+                args,
+                "jimu_full_open_after_post_place_clearance",
+                success=False,
+                status=type(exc).__name__,
+                partial_gripper_pos=partial,
+                full_open_gripper_pos=full_open,
+                error=str(exc),
+            )
+            raise
+    return ok, q_sent
+
+
+def build_arg_parser():
+    install_jimu_object_specs()
+    parser = direct_sam6d.build_arg_parser()
+    parser.description = (
+        "Jimu multi-block SAM6D/SAM3 scene capture -> direct CuRobo grasp/place. "
+        "This entrypoint registers floor and wall roles at runtime."
+    )
+    parser.set_defaults(
+        object_name="right_wall",
+        cycle_object_names=list(_jimu_all_pick_roles()),
+        tracked_scene_object_names=[JIMU_FLOOR_ROLE],
+        bridge_script_path=str(RUNTIME_SOURCE_DIR / "foundationpose_bridge.py"),
+        pick_script_path=str(RUNTIME_SOURCE_DIR / "grasp_planner.py"),
+        target_selection_order="cycle",
+        repeat_count=len(_jimu_all_pick_roles()),
+        next_cycle_plan_prefetch=False,
+        lerobot_sim2real_root=str(PORTABLE_LEROBOT_SIM2REAL_ROOT),
+        urdf_path=str(PORTABLE_MANISKILL_RM75_URDF),
+        srdf_path=str(PORTABLE_MANISKILL_RM75_SRDF),
+        camera_extrinsic_opencv_path=str(PORTABLE_CAMERA_EXTRINSIC),
+        curobo_rm75_robot_cfg=RUNTIME_SOURCE_DIR / "rm75.yml",
+        curobo_rm75_urdf=PORTABLE_MANISKILL_RM75_PLANNING_URDF,
+        sam6d_provider_script=direct_sam6d.DEFAULT_SAM6D_PROVIDER_SCRIPT,
+        sam6d_output_root=str(SCRIPT_DIR / "sam6d_jimu_direct_runs"),
+        sam6d_fixed_scene_result_file=str(PORTABLE_DEFAULT_SCENE_JSON) if PORTABLE_DEFAULT_SCENE_JSON.exists() else "",
+        sam6d_reuse_scene_across_cycles=True,
+        sam6d_no_pem_warmup_during_sam3=True,
+        sam3_full_scene_keep_multi_instances=True,
+        sam3_max_masks_per_item=len(_jimu_all_scene_roles()),
+        sam3_confidence_threshold=0.20,
+        sam6d_confirm_segmentation=True,
+        sam6d_require_full_scene_masks=True,
+        empty_grasp_check_after_lift=False,
+        empty_grasp_relocalize_target=False,
+        empty_grasp_max_relocalize_retries=0,
+        snap_low_profile_objects_flat_on_table=False,
+        fast_chain_screening=True,
+        fast_chain_relation_ik_slots=16,
+        fast_chain_ik_seeds=32,
+        fast_chain_cuda_graph_ik=True,
+        fast_chain_cuda_graph_ik_fixed_batch_size=16,
+        fast_chain_cuda_graph_ik_max_batch_size=128,
+        fast_chain_top_pairs=16,
+        fast_chain_place_rank_grasp_limit=16,
+        fixed_tabletop_fast_chain_place_rank_grasp_limit=16,
+        joint_search_max_grasp_candidates=16,
+        joint_search_start_collision_lift_m=0.13,
+        fast_chain_allow_legacy_fallback=False,
+        transport_use_prefilter_q_goal=True,
+        transport_prefilter_q_goal_max_trials=1,
+        transport_prefilter_q_goal_timeout=2.0,
+        transport_prefilter_q_goal_num_trajopt_seeds=1,
+        vertical_place_hover_height_m=0.08,
+        final_contact_clearance_m=0.0,
+        final_contact_segmented_ik_fallback=True,
+        strict_final_contact_linear=False,
+        planner_virtual_top_wall_z=1.5,
+    )
+    parser.add_argument(
+        "--jimu-structure-preset",
+        default="four_wall",
+        choices=JIMU_STRUCTURE_PRESET_CHOICES,
+        help="High-level Jimu structure preset. four_wall preserves the original behavior.",
+    )
+    parser.add_argument(
+        "--jimu-custom-structure-name",
+        default=jimu_structures.CUSTOM_ROOM_GRID_PRESET,
+        help="Structure name for --jimu-structure-preset custom_room_grid.",
+    )
+    parser.add_argument(
+        "--jimu-custom-room-layers",
+        type=int,
+        default=1,
+        help="Layer count for --jimu-structure-preset custom_room_grid. Supported range: 1 to 4.",
+    )
+    parser.add_argument(
+        "--jimu-custom-room-cells",
+        default="0,0",
+        help="Room grid cells for --jimu-structure-preset custom_room_grid, for example: 0,0;1,0;0,-1.",
+    )
+    parser.add_argument(
+        "--jimu-source-stack-mode",
+        dest="jimu_source_stack_mode",
+        action="store_true",
+        default=True,
+        help="For complex structures, treat unplaced same-shape blocks as coming from one external source stack instead of as obstacles.",
+    )
+    parser.add_argument("--no-jimu-source-stack-mode", dest="jimu_source_stack_mode", action="store_false")
+    parser.add_argument("--jimu-refill-source-enabled", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--jimu-refill-slot-xy", type=float, nargs=2, default=[0.0, -0.15])
+    parser.add_argument("--jimu-refill-inventory-xy", type=float, nargs=2, default=[-0.60, 0.0])
+    parser.add_argument("--jimu-refill-inventory-count", type=int, default=20)
+    parser.add_argument("--jimu-refill-inventory-cols", type=int, default=5)
+    parser.add_argument("--jimu-refill-inventory-spacing", type=float, default=0.018)
+    parser.add_argument(
+        "--jimu-build-order",
+        choices=["far_to_near", "near_to_far", "shared_first_far_to_near", "as_is"],
+        default="far_to_near",
+        help="Order Jimu pieces inside each dependency phase by distance from the approach/reference side.",
+    )
+    parser.add_argument(
+        "--jimu-build-order-reference-xy",
+        type=float,
+        nargs=2,
+        default=None,
+        help="World/table XY reference for build ordering. Defaults to --jimu-refill-slot-xy.",
+    )
+    parser.add_argument(
+        "--jimu-access-preserving-order",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Add local ordering dependencies that keep placement access open, such as placing end-cap walls before adjacent front/back walls.",
+    )
+    parser.add_argument(
+        "--jimu-wall-bottom-clearance-m",
+        type=float,
+        default=0.003,
+        help="First-layer wall bottom height above the floor lower plane.",
+    )
+    parser.add_argument(
+        "--jimu-wall-side-clearance-m",
+        type=float,
+        default=0.0,
+        help="Horizontal gap between the wall inner side face and the floor edge.",
+    )
+    parser.add_argument("--goal-preview-only", action="store_true", default=False)
+    parser.add_argument("--show-goal-preview", action="store_true", default=False)
+    parser.add_argument("--goal-preview-alpha", type=float, default=0.25)
+    parser.add_argument("--goal-preview-color", type=float, nargs=3, default=[1.0, 1.0, 1.0])
+    parser.add_argument("--jimu-hide-goal-on-success", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-goal-hide-pos-tol-m", type=float, default=0.010)
+    parser.add_argument("--jimu-goal-hide-rot-tol-deg", type=float, default=10.0)
+    parser.add_argument(
+        "--goal-preview-seconds",
+        type=float,
+        default=30.0,
+        help="How long to keep a human goal preview window open. Use a negative value to wait for Enter.",
+    )
+    parser.add_argument(
+        "--jimu-disable-gravity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Disable simulation gravity for Jimu tile assembly so released vertical plates do not fall over.",
+    )
+    parser.add_argument(
+        "--jimu-pin-released-piece-to-goal",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Debug fallback only: after gripper release, force the active Jimu piece to the planned goal pose before caching it.",
+    )
+    parser.add_argument(
+        "--jimu-snap-released-piece-to-goal-if-valid",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="After physical release, snap the piece to the target only if the released pose is within tolerance and the snapped pose is collision-free.",
+    )
+    parser.add_argument("--jimu-release-pos-tol-m", type=float, default=0.010)
+    parser.add_argument("--jimu-release-rot-tol-deg", type=float, default=10.0)
+    parser.add_argument(
+        "--jimu-wall-final-contact-check-limit",
+        type=int,
+        default=6,
+        help="Limit expensive final-contact validation attempts for Jimu wall placements.",
+    )
+    parser.add_argument(
+        "--jimu-skip-primary-fallback-when-fast-chain-empty",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="For Jimu walls, skip primary transport fallback when fast-chain screening found no ranked pair.",
+    )
+    parser.add_argument(
+        "--jimu-fail-on-release-pose-error",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Fail a Jimu pick-place cycle if the released simulation pose is not close to the planned target pose.",
+    )
+    parser.add_argument(
+        "--jimu-attached-pose-use-robot-base-frame",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Compute held Jimu piece poses in the robot-base task frame before writing the simulated actor pose.",
+    )
+    parser.add_argument(
+        "--jimu-placed-piece-body-type",
+        choices=["dynamic", "kinematic", "static"],
+        default="kinematic",
+        help="SAPIEN body type for completed Jimu pieces. Kinematic is the stable default for gravity-disabled assembly; dynamic enables drift watchdog debugging.",
+    )
+    parser.add_argument("--jimu-placed-piece-linear-damping", type=float, default=8.0)
+    parser.add_argument("--jimu-placed-piece-angular-damping", type=float, default=6.0)
+    parser.add_argument("--jimu-placed-piece-collision-box-scale", type=float, default=0.95)
+    parser.add_argument("--jimu-placed-piece-warn-drift-m", type=float, default=0.0010)
+    parser.add_argument("--jimu-placed-piece-max-drift-m", type=float, default=0.0030)
+    parser.add_argument("--jimu-placed-piece-max-rot-drift-deg", type=float, default=3.0)
+    parser.add_argument("--jimu-fail-on-placed-piece-drift", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-stabilize-placed-piece-velocity", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-fail-on-placed-piece-robot-contact", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-fail-on-held-piece-placed-piece-overlap", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--jimu-check-held-piece-overlap-during-release", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-held-piece-overlap-penetration-tol-m", type=float, default=0.00025)
+    parser.add_argument("--jimu-final-state-collision-check", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-final-state-collision-box-scale", type=float, default=None)
+    parser.add_argument("--jimu-final-state-penetration-tol-m", type=float, default=0.0005)
+    parser.add_argument(
+        "--jimu-live-sam6d",
+        action="store_true",
+        default=False,
+        help="Disable the bundled fixed scene and run live SAM3/SAM6D camera capture.",
+    )
+    parser.add_argument(
+        "--no-jimu-portable-maniskill-env",
+        dest="jimu_portable_maniskill_env",
+        action="store_false",
+        default=True,
+        help="Do not force-register the bundled ManiSkill PickJiaobang/RM75 environment.",
+    )
+    parser.add_argument(
+        "--jimu-mesh-file",
+        type=str,
+        default="",
+        help="Override the Jimu GLB mesh used for all roles. Defaults to bundled red_jimu_cube.glb when present.",
+    )
+    parser.add_argument(
+        "--jimu-build-layers",
+        choices=["first", "two"],
+        default="two",
+        help="Default build set: first builds four walls; two also builds four second-layer walls.",
+    )
+    parser.add_argument(
+        "--jimu-enforce-layer-order",
+        dest="jimu_enforce_layer_order",
+        action="store_true",
+        default=True,
+        help="Only allow second-layer Jimu roles after every selectable first-layer role has been placed.",
+    )
+    parser.add_argument(
+        "--no-jimu-enforce-layer-order",
+        dest="jimu_enforce_layer_order",
+        action="store_false",
+        help="Allow first-layer and second-layer Jimu roles to be selected from the same target pool.",
+    )
+    parser.add_argument(
+        "--jimu-scene-roles",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Role names represented by the same-object SAM6D detections.",
+    )
+    parser.add_argument(
+        "--jimu-provider-object-name",
+        type=str,
+        default=JIMU_PROVIDER_OBJECT_NAME,
+        help="Object spec sent to SAM6D for every Jimu instance.",
+    )
+    parser.add_argument(
+        "--jimu-sam6d-provider-script",
+        "--jimu-assembly-sam6d-provider-script",
+        dest="jimu_sam6d_provider_script",
+        type=str,
+        default="",
+        help="SAM6D provider script used by the portable same-object subprocess call.",
+    )
+    parser.add_argument(
+        "--jimu-sam6d-max-pem-batch-size",
+        type=int,
+        default=5,
+        help="Maximum same-object Jimu instances sent to one SAM6D PEM batch; larger scenes are split.",
+    )
+    parser.add_argument(
+        "--jimu-role-instance-map",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Optional role:index mapping after checking the SAM3/SAM6D overlay, e.g. floor:3 right_wall:0.",
+    )
+    parser.add_argument(
+        "--jimu-floor-normal-threshold",
+        type=float,
+        default=0.65,
+        help="Minimum abs(dot(block local Y, base Z)) used to auto-select the flat floor plate.",
+    )
+    parser.add_argument("--jimu-wall-hover-height", type=float, default=0.08)
+    parser.add_argument("--jimu-wall-release-retreat-height", type=float, default=0.08)
+    parser.add_argument("--jimu-second-layer-hover-height", type=float, default=0.08)
+    parser.add_argument("--jimu-second-layer-release-retreat-height", type=float, default=0.08)
+    parser.add_argument(
+        "--jimu-exterior-wall-approach-mode",
+        choices=["topdown", "outside", "topdown_then_outside", "outside_then_topdown"],
+        default="topdown",
+        help="Deprecated alias for --jimu-wall-approach-mode.",
+    )
+    parser.add_argument(
+        "--jimu-wall-approach-mode",
+        choices=["topdown", "outside", "topdown_then_outside", "outside_then_topdown"],
+        default="topdown",
+        help="Wall final-contact approach candidate order. topdown forces vertical lowering for every wall.",
+    )
+    parser.add_argument(
+        "--jimu-allow-horizontal-wall-approach",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow Jimu wall final-contact to move horizontally for outside modes while keeping the gripper top-down.",
+    )
+    parser.add_argument(
+        "--jimu-force-topdown-wall-approach",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Force Jimu wall final-contact to lower vertically even if --jimu-wall-approach-mode is outside.",
+    )
+    parser.add_argument(
+        "--jimu-wall-outside-approach-distance-m",
+        type=float,
+        default=0.08,
+        help="Horizontal offset from the final wall pose for exterior-wall outside-in final contact.",
+    )
+    parser.add_argument(
+        "--jimu-strict-final-contact-gripper-collision",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep gripper support-link world collision enabled during Jimu final contact so the hand cannot brush completed walls.",
+    )
+    parser.add_argument(
+        "--jimu-strict-gripper-world-collision",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep gripper support-link world collision enabled during Jimu grasp, lift, transport, and place planning.",
+    )
+    parser.add_argument(
+        "--jimu-strict-attached-object-world-collision",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep the grasped Jimu tile collision enabled against completed pieces during lift, transport, and final contact.",
+    )
+    parser.add_argument(
+        "--jimu-final-contact-attached-validation",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Reject Jimu final-contact paths where the held tile collides with already placed pieces.",
+    )
+    parser.add_argument(
+        "--jimu-second-layer-z-extra",
+        type=float,
+        default=0.0,
+        help="Extra offset along the parent wall local Z when stacking a second-layer wall.",
+    )
+    parser.add_argument(
+        "--jimu-place-symmetry-deg",
+        type=float,
+        nargs="*",
+        default=[0.0, 90.0, 180.0, 270.0],
+        help="Equivalent local-Y in-plane rotations for Jimu wall release poses.",
+    )
+    parser.add_argument(
+        "--jimu-fast-chain-symmetry-expand-max-per-grasp",
+        type=int,
+        default=12,
+        help="Maximum Jimu symmetry place candidates evaluated per grasp relation in the fast-chain expansion pass.",
+    )
+    parser.add_argument("--jimu-place-symmetry-enabled", dest="jimu_place_symmetry_enabled", action="store_true", default=False)
+    parser.add_argument("--no-jimu-place-symmetry", dest="jimu_place_symmetry_enabled", action="store_false")
+    parser.add_argument(
+        "--jimu-parallel-grasp-place",
+        dest="jimu_parallel_grasp_place",
+        action="store_true",
+        default=True,
+        help="For Jimu walls, keep the solved grasp TCP relation and apply only the required world-Z yaw plus translation to the target center.",
+    )
+    parser.add_argument("--no-jimu-parallel-grasp-place", dest="jimu_parallel_grasp_place", action="store_false")
+    parser.add_argument(
+        "--jimu-scripted-sim-fallback",
+        dest="jimu_scripted_sim_fallback",
+        action="store_true",
+        default=False,
+        help="In dry-run complex-structure demos, complete a failed CuRobo cycle by moving the active Jimu tile directly to the computed target pose.",
+    )
+    parser.add_argument("--no-jimu-scripted-sim-fallback", dest="jimu_scripted_sim_fallback", action="store_false")
+    parser.add_argument("--jimu-scripted-sim-fallback-steps", type=int, default=24)
+    parser.add_argument("--jimu-scripted-sim-fallback-lift-m", type=float, default=0.12)
+    parser.add_argument(
+        "--jimu-scripted-sim-preempt-min-layer",
+        type=int,
+        default=3,
+        help="When scripted sim fallback is enabled, skip CuRobo entirely for Jimu layers at or above this layer.",
+    )
+    parser.add_argument(
+        "--jimu-scripted-sim-preempt-after-cycle",
+        type=int,
+        default=0,
+        help="When scripted sim fallback is enabled, only preempt CuRobo after this 1-based cycle index.",
+    )
+    parser.add_argument(
+        "--jimu-parallel-grasp-place-max-sources-per-grasp",
+        type=int,
+        default=1,
+        help="Number of target-center source place candidates converted to parallel-grasp place per grasp relation.",
+    )
+    parser.add_argument(
+        "--jimu-parallel-grasp-place-snap-yaw-90",
+        dest="jimu_parallel_grasp_place_snap_yaw_90",
+        action="store_true",
+        default=True,
+        help="Snap the world-Z release yaw correction to 90-degree increments for Jimu walls.",
+    )
+    parser.add_argument(
+        "--no-jimu-parallel-grasp-place-snap-yaw-90",
+        dest="jimu_parallel_grasp_place_snap_yaw_90",
+        action="store_false",
+    )
+    parser.add_argument(
+        "--jimu-canonicalize-local-frames",
+        dest="jimu_canonicalize_local_frames",
+        action="store_true",
+        default=True,
+        help="Rebuild Jimu local frames before loading SAM6D poses: floor local Y is world Z; wall local Z is world Z.",
+    )
+    parser.add_argument("--no-jimu-canonicalize-local-frames", dest="jimu_canonicalize_local_frames", action="store_false")
+    parser.add_argument(
+        "--jimu-canonical-snap-cardinal",
+        dest="jimu_canonical_snap_cardinal",
+        action="store_true",
+        default=True,
+        help="Snap canonical Jimu horizontal axes to the nearest base-frame cardinal direction.",
+    )
+    parser.add_argument("--no-jimu-canonical-snap-cardinal", dest="jimu_canonical_snap_cardinal", action="store_false")
+    parser.add_argument(
+        "--jimu-cad-to-sim-correction",
+        choices=["auto", "none", "red_jimu_cube", "red_bricks_cube"],
+        default="none",
+        help=(
+            "Local-frame correction before loading SAM6D poses into the direct GLB scene. "
+            "Default none because this entrypoint uses the same red_jimu_cube.glb mesh for SAM6D and simulation."
+        ),
+    )
+    parser.add_argument(
+        "--jimu-cad-to-sim-local-rpy-deg",
+        type=str,
+        default="",
+        help="Override the Jimu CAD-to-sim local rotation as 'roll,pitch,yaw' degrees.",
+    )
+    parser.add_argument(
+        "--jimu-attached-sphere-radius-m",
+        type=float,
+        default=0.004,
+        help="Radius for the Jimu planar attached-payload collision sphere grid used by cuRobo transport.",
+    )
+    parser.add_argument("--jimu-attached-sphere-long-count", type=int, default=3)
+    parser.add_argument("--jimu-attached-sphere-wide-count", type=int, default=3)
+    parser.add_argument("--jimu-attached-sphere-skip-center", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-attached-sphere-span-scale", type=float, default=0.89)
+    parser.add_argument("--jimu-attached-sphere-dim-scale", type=float, default=1.00)
+    parser.add_argument(
+        "--jimu-partial-open-during-post-place-clearance",
+        dest="jimu_partial_open_during_post_place_clearance",
+        action="store_true",
+        default=False,
+        help="Release with a partial gripper opening, lift away with that opening, then fully open after clearance.",
+    )
+    parser.add_argument(
+        "--no-jimu-partial-open-during-post-place-clearance",
+        dest="jimu_partial_open_during_post_place_clearance",
+        action="store_false",
+    )
+    parser.add_argument(
+        "--jimu-release-partial-open-fraction",
+        type=float,
+        default=0.70,
+        help="Partial release opening as a fraction from full-open to closed; 0=open, 1=closed.",
+    )
+    parser.add_argument(
+        "--jimu-full-open-after-post-place-clearance",
+        dest="jimu_full_open_after_post_place_clearance",
+        action="store_true",
+        default=True,
+    )
+    parser.add_argument(
+        "--no-jimu-full-open-after-post-place-clearance",
+        dest="jimu_full_open_after_post_place_clearance",
+        action="store_false",
+    )
+    parser.add_argument(
+        "--jimu-print-role-assignment",
+        dest="jimu_print_role_assignment",
+        action="store_true",
+        default=True,
+    )
+    parser.add_argument("--no-jimu-print-role-assignment", dest="jimu_print_role_assignment", action="store_false")
+    parser.add_argument(
+        "--save-final-render-path",
+        type=str,
+        default="",
+        help="Save one final simulator render after the full structure run finishes.",
+    )
+    return parser
+
+
+def parse_args():
+    args = build_arg_parser().parse_args()
+    install_jimu_object_specs(args)
+    default_pick_roles = _default_pick_roles_for_layers(getattr(args, "jimu_build_layers", "two"))
+    default_scene_roles = _default_scene_roles_for_layers(getattr(args, "jimu_build_layers", "two"))
+    if _argv_has_option("--cycle-object-names"):
+        args.cycle_object_names = _split_names(getattr(args, "cycle_object_names", None)) or default_pick_roles
+    else:
+        args.cycle_object_names = default_pick_roles
+    args.cycle_object_names = _jimu_order_cycle_names_from_active_structure(args.cycle_object_names, args)
+    if _argv_has_option("--jimu-scene-roles"):
+        args.jimu_scene_roles = _split_names(getattr(args, "jimu_scene_roles", None)) or default_scene_roles
+    else:
+        args.jimu_scene_roles = default_scene_roles
+    args.tracked_scene_object_names = _split_names(getattr(args, "tracked_scene_object_names", None))
+    if JIMU_FLOOR_ROLE not in args.tracked_scene_object_names:
+        args.tracked_scene_object_names.insert(0, JIMU_FLOOR_ROLE)
+    if _argv_has_option("--repeat-count"):
+        args.repeat_count = max(int(getattr(args, "repeat_count", len(default_pick_roles))), len(args.cycle_object_names))
+    else:
+        args.repeat_count = len(args.cycle_object_names)
+    args.sam3_full_scene_keep_multi_instances = True
+    args.sam3_max_masks_per_item = max(int(getattr(args, "sam3_max_masks_per_item", 1) or 1), len(args.jimu_scene_roles))
+    if bool(getattr(args, "jimu_live_sam6d", False)):
+        args.sam6d_fixed_scene_result_file = ""
+    elif not str(getattr(args, "sam6d_fixed_scene_result_file", "") or "").strip() and PORTABLE_DEFAULT_SCENE_JSON.exists():
+        args.sam6d_fixed_scene_result_file = str(PORTABLE_DEFAULT_SCENE_JSON)
+    if bool(getattr(args, "skip_foundationpose", False)):
+        print("[jimu-sam6d] ignoring --skip-foundationpose; this entrypoint uses SAM6D camera poses")
+        args.skip_foundationpose = False
+    if (
+        bool(getattr(args, "jimu_portable_maniskill_env", True))
+        and PORTABLE_MANISKILL_ROOT.exists()
+        and not _argv_has_option("--extra-maniskill-package-root")
+    ):
+        args.extra_maniskill_package_root = str(PORTABLE_MANISKILL_ROOT)
+    if PORTABLE_MANISKILL_RM75_URDF.exists() and not _argv_has_option("--urdf-path"):
+        args.urdf_path = str(PORTABLE_MANISKILL_RM75_URDF)
+    if PORTABLE_MANISKILL_RM75_SRDF.exists() and not _argv_has_option("--srdf-path"):
+        args.srdf_path = str(PORTABLE_MANISKILL_RM75_SRDF)
+    if PORTABLE_MANISKILL_RM75_PLANNING_URDF.exists() and not _argv_has_option("--curobo-rm75-urdf"):
+        args.curobo_rm75_urdf = PORTABLE_MANISKILL_RM75_PLANNING_URDF
+    if not _argv_has_option("--curobo-rm75-robot-cfg"):
+        args.curobo_rm75_robot_cfg = RUNTIME_SOURCE_DIR / "rm75.yml"
+    if PORTABLE_CAMERA_EXTRINSIC.exists() and not _argv_has_option("--camera-extrinsic-opencv-path"):
+        args.camera_extrinsic_opencv_path = str(PORTABLE_CAMERA_EXTRINSIC)
+    portable_env_loaded = install_portable_maniskill_env(bool(getattr(args, "jimu_portable_maniskill_env", True)))
+    install_jimu_runtime_config(args)
+    mesh_file = _jimu_mesh_file_override(args)
+    fixed_scene = str(getattr(args, "sam6d_fixed_scene_result_file", "") or "")
+    print(f"[jimu config] mesh_file={mesh_file or 'object_specs default'}")
+    print(f"[jimu config] scene_source={'live_sam6d' if not fixed_scene else fixed_scene}")
+    print(
+        "[jimu config] maniskill_env="
+        f"{'portable' if portable_env_loaded else 'external'}, "
+        f"extra_root={str(getattr(args, 'extra_maniskill_package_root', '') or '')}"
+    )
+    print(
+        "[jimu config] rm75_assets="
+        f"urdf={str(getattr(args, 'urdf_path', '') or '')}, "
+        f"srdf={str(getattr(args, 'srdf_path', '') or '')}, "
+        f"curobo_urdf={str(getattr(args, 'curobo_rm75_urdf', '') or '')}"
+    )
+    print(f"[jimu config] cad_to_sim_local_rpy_deg={list(_jimu_cad_to_sim_rpy_deg(args))}")
+    print(f"[jimu config] snap_low_profile_objects_flat_on_table={bool(args.snap_low_profile_objects_flat_on_table)}")
+    print(
+        "[jimu config] build_layers="
+        f"{str(args.jimu_build_layers)}, scene_roles={list(args.jimu_scene_roles)}, "
+        f"cycle_roles={list(args.cycle_object_names)}, repeat_count={int(args.repeat_count)}, "
+        f"enforce_layer_order={bool(args.jimu_enforce_layer_order)}"
+    )
+    print(
+        "[jimu config] fast_chain_flow=ik_batch_intersection, "
+        f"slots={int(args.fast_chain_relation_ik_slots)}, "
+        f"seeds={int(args.fast_chain_ik_seeds)}, "
+        f"cuda_graph={bool(args.fast_chain_cuda_graph_ik)}, "
+        f"fixed_batch={int(args.fast_chain_cuda_graph_ik_fixed_batch_size)}, "
+        f"top_pairs={int(args.fast_chain_top_pairs)}, "
+        f"legacy_fallback={bool(args.fast_chain_allow_legacy_fallback)}"
+    )
+    print(
+        "[jimu config] transport_q_goal_prefilter="
+        f"{bool(args.transport_use_prefilter_q_goal)}, "
+        f"trials={int(args.transport_prefilter_q_goal_max_trials)}, "
+        f"timeout={float(args.transport_prefilter_q_goal_timeout):.2f}, "
+        f"trajopt_seeds={int(args.transport_prefilter_q_goal_num_trajopt_seeds)}"
+    )
+    print(f"[jimu config] empty_grasp_check_after_lift={bool(args.empty_grasp_check_after_lift)}")
+    print(
+        "[jimu config] release_pose_control="
+        f"pin_to_goal={bool(args.jimu_pin_released_piece_to_goal)}, "
+        f"snap_if_valid={bool(args.jimu_snap_released_piece_to_goal_if_valid)}, "
+        f"pos_tol={float(args.jimu_release_pos_tol_m) * 1000.0:.1f}mm, "
+        f"rot_tol={float(args.jimu_release_rot_tol_deg):.1f}deg"
+    )
+    print(
+        "[jimu config] jimu place rules use vertical_place auto-classification, "
+        f"vertical_place_hover_height_m={float(args.vertical_place_hover_height_m):.3f}, "
+        f"final_contact_clearance_m={float(args.final_contact_clearance_m):.3f}, "
+        f"start_collision_lift_m={float(args.joint_search_start_collision_lift_m):.3f}, "
+        f"virtual_top_wall_z={float(args.planner_virtual_top_wall_z):.3f}"
+    )
+    print(
+        "[jimu config] canonical_frames="
+        f"{bool(args.jimu_canonicalize_local_frames)}, "
+        f"snap_cardinal={bool(args.jimu_canonical_snap_cardinal)}, "
+        f"place_symmetry_enabled={bool(args.jimu_place_symmetry_enabled)}, "
+        f"place_symmetry_deg={np.round(np.asarray(_jimu_symmetry_degrees(args), dtype=np.float32), 1).tolist()}, "
+        f"parallel_grasp_place={bool(args.jimu_parallel_grasp_place)}, "
+        f"parallel_sources_per_grasp={int(args.jimu_parallel_grasp_place_max_sources_per_grasp)}, "
+        f"parallel_snap_yaw_90={bool(args.jimu_parallel_grasp_place_snap_yaw_90)}"
+    )
+    print(
+        "[jimu config] attached_payload_grid="
+        f"{int(args.jimu_attached_sphere_long_count)}x{int(args.jimu_attached_sphere_wide_count)}, "
+        f"radius={float(args.jimu_attached_sphere_radius_m) * 1000.0:.1f}mm, "
+        f"span_scale={float(args.jimu_attached_sphere_span_scale):.2f}, "
+        f"dim_scale={float(args.jimu_attached_sphere_dim_scale):.2f}"
+    )
+    print(
+        "[jimu config] post_place_gripper="
+        f"partial_enabled={bool(args.jimu_partial_open_during_post_place_clearance)}, "
+        f"partial_fraction={float(args.jimu_release_partial_open_fraction):.2f}, "
+        f"partial_value={_jimu_partial_release_gripper_value(args):.3f}, "
+        f"full_open_after_clearance={bool(args.jimu_full_open_after_post_place_clearance)}"
+    )
+    direct._configure_curobo_torch_extensions(args)
+    return args
+
+
+def _preparse_option_value(option_name: str) -> str | None:
+    prefix = f"{option_name}="
+    argv = list(sys.argv[1:])
+    for idx, item in enumerate(argv):
+        if item == option_name and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if item.startswith(prefix):
+            return item.split("=", 1)[1]
+    return None
+
+
+def _preparse_has_option(option_name: str) -> bool:
+    prefix = f"{option_name}="
+    return any(arg == option_name or str(arg).startswith(prefix) for arg in sys.argv[1:])
+
+
+def _remove_replay_args_from_argv() -> None:
+    remove_with_value = {
+        "--replay-motion-trace",
+        "--replay-motion-video-path",
+        "--replay-motion-frames-dir",
+        "--replay-motion-fps",
+        "--replay-motion-every-n",
+    }
+    remove_flags = {"--replay-motion-only"}
+    new_argv = [sys.argv[0]]
+    idx = 1
+    while idx < len(sys.argv):
+        item = sys.argv[idx]
+        if item in remove_flags:
+            idx += 1
+            continue
+        if item in remove_with_value:
+            idx += 2
+            continue
+        if any(item.startswith(f"{name}=") for name in remove_with_value):
+            idx += 1
+            continue
+        new_argv.append(item)
+        idx += 1
+    sys.argv[:] = new_argv
+
+
+def _rgb_from_render_value(value):
+    image = direct.targeted.base._rgb_array_from_render_value(value)
+    if image is not None:
+        return image
+    return None
+
+
+def _capture_replay_frame(demo, args):
+    image = None
+    if getattr(args, "render_mode", None) == "human":
+        try:
+            image = direct.targeted.base.capture_failure_render_image(demo, args)
+        except Exception:
+            image = None
+    if image is None:
+        try:
+            image = _rgb_from_render_value(demo.env.render())
+        except Exception:
+            image = None
+    return image
+
+
+def _normalize_replay_frame(image) -> np.ndarray | None:
+    if image is None:
+        return None
+    arr = np.asarray(image)
+    if arr.ndim == 4:
+        arr = arr[0]
+    if arr.ndim != 3 or arr.shape[-1] < 3:
+        return None
+    arr = arr[..., :3]
+    if arr.dtype != np.uint8:
+        arr = arr.astype(np.float32)
+        if np.nanmax(arr) <= 1.5:
+            arr = arr * 255.0
+        arr = np.clip(arr, 0.0, 255.0).astype(np.uint8)
+    height, width = arr.shape[:2]
+    pad_h = height % 2
+    pad_w = width % 2
+    if pad_h or pad_w:
+        arr = np.pad(arr, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+    return np.ascontiguousarray(arr)
+
+
+def _load_motion_trace(trace_path: Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    with trace_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if item.get("type") == "step":
+                steps.append(item)
+    return steps
+
+
+def _make_replay_action(env, q: np.ndarray, gripper: float) -> Any:
+    action = np.zeros(env.action_space.shape, dtype=np.float32)
+    flat = action.reshape(-1)
+    flat[: min(7, flat.size)] = np.asarray(q, dtype=np.float32).reshape(-1)[: min(7, flat.size)]
+    if flat.size > 7:
+        flat[7] = np.float32(gripper)
+    try:
+        import torch
+
+        device = getattr(getattr(env.unwrapped, "device", None), "type", None) or getattr(env.unwrapped, "device", "cpu")
+        return torch.as_tensor(action, dtype=torch.float32, device=device)
+    except Exception:
+        return action
+
+
+def _set_replay_robot_qpos(env, q: np.ndarray) -> None:
+    try:
+        robot = env.unwrapped.agent.robot
+        joints = [joint.get_name() for joint in robot.get_active_joints()]
+        arm_indices = [joints.index(f"joint_{idx}") for idx in range(1, 8)]
+        full_q = np.asarray(robot.get_qpos(), dtype=np.float32).reshape(-1).copy()
+        arm_q = np.asarray(q, dtype=np.float32).reshape(-1)[:7]
+        full_q[arm_indices] = arm_q[: len(arm_indices)]
+        robot.set_qpos(full_q)
+        set_qvel = getattr(robot, "set_qvel", None)
+        if callable(set_qvel):
+            set_qvel(np.zeros_like(full_q, dtype=np.float32))
+    except Exception:
+        return
+
+
+def _create_replay_env(args, bridge_mod):
+    import gymnasium as gym
+
+    args.env_id = bridge_mod.ensure_pick_jiaobang_env_registered(args.env_id, args.extra_maniskill_package_root)
+    env_kwargs = dict(
+        robot_uids="RM75",
+        obs_mode="none",
+        control_mode="pd_joint_pos",
+        render_mode=args.render_mode,
+        max_episode_steps=args.max_episode_steps,
+        object_asset_path=args.sim_asset_file,
+        object_scale=args.sim_asset_scale,
+    )
+    if bool(getattr(args, "jimu_disable_gravity", False)):
+        env_kwargs["sim_config"] = {
+            "scene_config": {"gravity": np.asarray([0.0, 0.0, 0.0], dtype=np.float64)}
+        }
+    render_backend = str(getattr(args, "render_backend", "") or "").strip()
+    if render_backend:
+        env_kwargs["render_backend"] = render_backend
+    env = gym.make(args.env_id, **env_kwargs)
+    env.reset(seed=args.seed)
+    try:
+        bridge_mod.apply_pick_object_physics_profile(env, args)
+    except Exception:
+        pass
+    return env
+
+
+def replay_motion_trace_main() -> int:
+    trace_path_raw = _preparse_option_value("--replay-motion-trace")
+    if not trace_path_raw:
+        raise SystemExit("--replay-motion-trace is required")
+    video_path_raw = _preparse_option_value("--replay-motion-video-path")
+    if not video_path_raw:
+        raise SystemExit("--replay-motion-video-path is required")
+    fps = float(_preparse_option_value("--replay-motion-fps") or "20")
+    every_n = max(int(_preparse_option_value("--replay-motion-every-n") or "1"), 1)
+    frames_dir_raw = _preparse_option_value("--replay-motion-frames-dir")
+    trace_path = Path(trace_path_raw).expanduser()
+    video_path = Path(video_path_raw).expanduser()
+    frames_dir = Path(frames_dir_raw).expanduser() if frames_dir_raw else video_path.with_suffix("").parent / f"{video_path.with_suffix('').name}_frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+
+    _remove_replay_args_from_argv()
+    args = parse_args()
+    args.auto_execute = True
+    args.sim_motion_mode = "teleport"
+    args.record_sim_motion_video = False
+    args.sim_motion_save_step_frames = False
+
+    bridge_mod = direct.targeted.base.load_module_from_path("jiaobang_fp_bridge_replay", args.bridge_script_path)
+    env = None
+    try:
+        steps = _load_motion_trace(trace_path)
+        if not steps:
+            print(f"[replay] no motion steps found in {trace_path}")
+            return 1
+        if getattr(args, "object_name", None) is None:
+            cycle_names = _split_names(getattr(args, "cycle_object_names", None))
+            if cycle_names:
+                args.object_name = cycle_names[0]
+        if getattr(args, "object_name", None) is not None:
+            direct.targeted.base.apply_object_spec_defaults(args)
+        env = _create_replay_env(args, bridge_mod)
+        demo_view = types.SimpleNamespace(env=env)
+        saved_paths: list[Path] = []
+        for idx, item in enumerate(steps, start=1):
+            q = np.asarray(item["q"], dtype=np.float32).reshape(-1)[:7]
+            gripper = float(item.get("gripper", -1.0))
+            _set_replay_robot_qpos(env, q)
+            action = _make_replay_action(env, q, gripper)
+            with direct.targeted.base._TorchLinalgNormNumpyCompatibleContext():
+                env.step(action)
+            if getattr(args, "render_mode", None) == "human":
+                try:
+                    env.render()
+                except Exception:
+                    pass
+            if (idx - 1) % every_n != 0:
+                continue
+            image = _capture_replay_frame(demo_view, args)
+            frame = _normalize_replay_frame(image)
+            if frame is None:
+                continue
+            frame_path = frames_dir / f"step_{len(saved_paths) + 1:06d}.png"
+            Image.fromarray(frame).save(frame_path)
+            saved_paths.append(frame_path)
+        if not saved_paths:
+            print(f"[replay] no frames captured from {trace_path}")
+            return 1
+        with imageio.get_writer(str(video_path), fps=max(fps, 1.0), codec="libx264", quality=8, macro_block_size=8) as writer:
+            for frame_path in saved_paths:
+                writer.append_data(imageio.imread(frame_path))
+        print(f"[replay] saved {len(saved_paths)} frame(s): {video_path}")
+        print(f"[replay] frame images: {frames_dir}")
+        return 0
+    finally:
+        if env is not None:
+            direct.targeted.base.close_env_quietly(env)
+
+
+def _hide_goal_preview_active_object(env) -> None:
+    candidates = [
+        getattr(env.unwrapped, "obj", None),
+        getattr(env.unwrapped, "object", None),
+        getattr(env.unwrapped, "target_object", None),
+    ]
+    T = np.eye(4, dtype=np.float32)
+    T[:3, 3] = np.asarray([2.5, 2.5, -1.0], dtype=np.float32)
+    for actor in candidates:
+        if actor is None:
+            continue
+        try:
+            _jimu_set_actor_pose(actor, T)
+            direct._single_scene_zero_actor_velocity(actor)
+        except Exception:
+            continue
+
+
+def _save_goal_preview_render(env, args: argparse.Namespace) -> None:
+    path = getattr(args, "save_final_render_path", None)
+    if path is None:
+        return
+    try:
+        image = _rgb_from_render_value(env.render())
+        if image is None:
+            return
+        frame = _normalize_replay_frame(image)
+        if frame is None:
+            return
+        out_path = Path(path).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(frame).save(out_path)
+        print(f"[goal-preview] saved final render: {out_path}")
+    except Exception as exc:
+        print(f"[goal-preview] warning: failed to save final render: {type(exc).__name__}: {exc}")
+
+
+def goal_preview_only_main(args: argparse.Namespace) -> int:
+    bridge_mod = direct.targeted.base.load_module_from_path("jiaobang_fp_bridge_goal_preview", args.bridge_script_path)
+    args.object_name = JIMU_FLOOR_ROLE
+    floor_spec = object_specs.get_object_spec(JIMU_FLOOR_ROLE)
+    if floor_spec is not None:
+        args.mesh_file = str(Path(floor_spec.mesh_file).expanduser())
+        args.mesh_scale = float(floor_spec.mesh_scale)
+        args.sim_asset_file = str(Path(floor_spec.sim_asset_file or floor_spec.mesh_file).expanduser())
+        args.sim_asset_scale = float(floor_spec.sim_asset_scale or floor_spec.mesh_scale)
+    direct.targeted.base.apply_object_spec_defaults(args)
+    env = None
+    try:
+        env = _create_replay_env(args, bridge_mod)
+        try:
+            direct.targeted.base.hide_env_goal_visual(env)
+        except Exception:
+            pass
+        _hide_goal_preview_active_object(env)
+        T_world_floor = _jimu_floor_pose_from_fixed_scene_file(args)
+        env.unwrapped._jimu_goal_preview_actors = _jimu_spawn_goal_preview_visuals_for_floor_pose(env, args, T_world_floor)
+        seconds = float(getattr(args, "goal_preview_seconds", 30.0))
+        if str(getattr(args, "render_mode", "")).lower() == "human":
+            try:
+                env.render()
+            except Exception:
+                pass
+            if seconds < 0.0:
+                input("[goal-preview] Press Enter to close the human preview window...")
+            else:
+                deadline = time.time() + max(seconds, 0.0)
+                while time.time() < deadline:
+                    try:
+                        env.render()
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+        _save_goal_preview_render(env, args)
+        return 0
+    finally:
+        if env is not None:
+            direct.targeted.base.close_env_quietly(env)
+
+
+def main():
+    global _ORIGINAL_TARGETED_BUILD_PLACE_PLAN_VARIANTS
+    global _ORIGINAL_FAST_CHAIN_RANK_PAIRED_RELATION_CANDIDATES
+    global _ORIGINAL_FAST_CHAIN_RELATION_MATCH_KEY
+    global _ORIGINAL_EVALUATE_CUROBO_POSE_CANDIDATES_MULTI_START
+    global _ORIGINAL_COPY_LAST_CANDIDATE_COUNTS_TO_PROFILE
+    global _ORIGINAL_PROFILE_PLAN_TO_JOINT_STATE
+    global _ORIGINAL_PROFILE_PLAN_GOALSET_TO_POSES
+    global _ORIGINAL_PROFILE_PLAN_BATCH_START_GOAL_PAIRS
+    global _ORIGINAL_ATTACH_TRANSPORT_PAYLOAD_TO_CUROBO
+    global _ORIGINAL_PROFILE_STAGE
+    global _ORIGINAL_EXECUTE_POSE_PATH_STAGE
+    global _ORIGINAL_REALMAN_SET_GRIPPER
+    global _ORIGINAL_SYNC_DEMO_GRIPPER_STATE
+    global _ORIGINAL_SELECT_RANDOM_CYCLE_TARGET
+    global _ORIGINAL_DERIVE_CYCLE_OBSTACLE_NAMES
+    global _ORIGINAL_SINGLE_SCENE_ACTIVATE_OBJECT
+    global _ORIGINAL_CACHE_SUCCESSFULLY_PLACED_OBJECT_WORLD_POSE
+    global _ORIGINAL_RECORD_PLACED_POSE_PREDICTION_ERROR
+    global _ORIGINAL_SETTLE_RELEASED_ACTIVE_OBJECT_FOR_SCENE_CACHE
+    global _JIMU_LAST_SCENE_CAPTURE_CACHE
+    install_jimu_runtime_config()
+    original_capture = direct.targeted.base.capture_or_reuse_foundationpose_scene
+    original_relocalize = direct._relocalize_active_target_after_empty_grasp
+    original_run_episode = direct.run_targeted_place_episode_curobo_direct
+    original_parse_args = direct.parse_args
+    original_build_place_variants = direct.targeted.build_targeted_place_plan_variants
+    original_rank_paired = direct._fast_chain_rank_paired_relation_candidates
+    original_relation_match_key = direct._fast_chain_relation_match_key
+    original_evaluate_multi_start = direct._evaluate_curobo_pose_candidates_multi_start
+    original_copy_candidate_counts = direct._copy_last_candidate_counts_to_profile
+    original_profile_plan_joint = direct._profile_plan_to_joint_state
+    original_profile_plan_goalset = direct._profile_plan_goalset_to_poses
+    original_profile_plan_batch_pairs = direct._profile_plan_batch_start_goal_pairs
+    original_attach_transport_payload = direct._attach_transport_payload_to_curobo
+    original_profile_stage = direct._profile_stage
+    original_execute_pose_path_stage = direct.targeted.base.execute_pose_path_stage
+    original_realman_set_gripper = direct.targeted.base.RealmanJointExecutor.set_gripper
+    original_sync_demo_gripper_state = direct.targeted.base.sync_demo_gripper_state
+    original_select_random_cycle_target = direct.targeted._select_random_cycle_target
+    original_derive_cycle_obstacle_names = direct.targeted._derive_cycle_obstacle_names
+    original_single_scene_activate_object = direct._single_scene_activate_object
+    original_cache_successfully_placed_object_world_pose = direct.targeted.base.cache_successfully_placed_object_world_pose
+    original_record_placed_pose_prediction_error = direct._record_placed_pose_prediction_error
+    original_settle_released_active_object_for_scene_cache = direct.targeted.base.settle_released_active_object_for_scene_cache
+    original_scripted_sim_pre_cycle = getattr(direct, "scripted_sim_pre_cycle", None)
+    original_scripted_sim_failure_fallback = getattr(direct, "scripted_sim_failure_fallback", None)
+    _ORIGINAL_TARGETED_BUILD_PLACE_PLAN_VARIANTS = original_build_place_variants
+    _ORIGINAL_FAST_CHAIN_RANK_PAIRED_RELATION_CANDIDATES = original_rank_paired
+    _ORIGINAL_FAST_CHAIN_RELATION_MATCH_KEY = original_relation_match_key
+    _ORIGINAL_EVALUATE_CUROBO_POSE_CANDIDATES_MULTI_START = original_evaluate_multi_start
+    _ORIGINAL_COPY_LAST_CANDIDATE_COUNTS_TO_PROFILE = original_copy_candidate_counts
+    _ORIGINAL_PROFILE_PLAN_TO_JOINT_STATE = original_profile_plan_joint
+    _ORIGINAL_PROFILE_PLAN_GOALSET_TO_POSES = original_profile_plan_goalset
+    _ORIGINAL_PROFILE_PLAN_BATCH_START_GOAL_PAIRS = original_profile_plan_batch_pairs
+    _ORIGINAL_ATTACH_TRANSPORT_PAYLOAD_TO_CUROBO = original_attach_transport_payload
+    _ORIGINAL_PROFILE_STAGE = original_profile_stage
+    _ORIGINAL_EXECUTE_POSE_PATH_STAGE = original_execute_pose_path_stage
+    _ORIGINAL_REALMAN_SET_GRIPPER = original_realman_set_gripper
+    _ORIGINAL_SYNC_DEMO_GRIPPER_STATE = original_sync_demo_gripper_state
+    _ORIGINAL_SELECT_RANDOM_CYCLE_TARGET = original_select_random_cycle_target
+    _ORIGINAL_DERIVE_CYCLE_OBSTACLE_NAMES = original_derive_cycle_obstacle_names
+    _ORIGINAL_SINGLE_SCENE_ACTIVATE_OBJECT = original_single_scene_activate_object
+    _ORIGINAL_CACHE_SUCCESSFULLY_PLACED_OBJECT_WORLD_POSE = original_cache_successfully_placed_object_world_pose
+    _ORIGINAL_RECORD_PLACED_POSE_PREDICTION_ERROR = original_record_placed_pose_prediction_error
+    _ORIGINAL_SETTLE_RELEASED_ACTIVE_OBJECT_FOR_SCENE_CACHE = original_settle_released_active_object_for_scene_cache
+    try:
+        direct.targeted.base.capture_or_reuse_foundationpose_scene = capture_or_reuse_jimu_sam6d_scene
+        direct._relocalize_active_target_after_empty_grasp = relocalize_active_target_after_empty_grasp_jimu
+        direct.run_targeted_place_episode_curobo_direct = direct_sam6d._wrap_run_targeted_place_episode_for_sam6d_prefetch_fail_fast(
+            original_run_episode
+        )
+        direct.parse_args = parse_args
+        direct.targeted.build_targeted_place_plan_variants = build_targeted_place_plan_variants_jimu
+        direct._fast_chain_rank_paired_relation_candidates = fast_chain_rank_paired_relation_candidates_jimu
+        direct._fast_chain_relation_match_key = fast_chain_relation_match_key_jimu
+        direct._evaluate_curobo_pose_candidates_multi_start = evaluate_curobo_pose_candidates_multi_start_jimu
+        direct._copy_last_candidate_counts_to_profile = copy_last_candidate_counts_to_profile_jimu
+        direct._profile_plan_to_joint_state = profile_plan_to_joint_state_jimu
+        direct._profile_plan_goalset_to_poses = profile_plan_goalset_to_poses_jimu
+        direct._profile_plan_batch_start_goal_pairs = profile_plan_batch_start_goal_pairs_jimu
+        direct._attach_transport_payload_to_curobo = attach_transport_payload_to_curobo_jimu
+        direct._profile_stage = profile_stage_jimu
+        direct.targeted.base.execute_pose_path_stage = execute_pose_path_stage_jimu
+        direct.targeted.base.RealmanJointExecutor.set_gripper = realman_set_gripper_jimu
+        direct.targeted.base.sync_demo_gripper_state = sync_demo_gripper_state_jimu
+        direct.targeted._select_random_cycle_target = select_random_cycle_target_jimu_layered
+        direct.targeted._derive_cycle_obstacle_names = derive_cycle_obstacle_names_jimu_source_stack
+        direct._single_scene_activate_object = single_scene_activate_object_jimu_source_stack
+        direct.targeted.base.cache_successfully_placed_object_world_pose = cache_successfully_placed_object_world_pose_jimu_source_stack
+        direct._record_placed_pose_prediction_error = record_placed_pose_prediction_error_jimu_source_stack
+        direct.targeted.base.settle_released_active_object_for_scene_cache = settle_released_active_object_for_scene_cache_jimu
+        direct.scripted_sim_pre_cycle = run_jimu_scripted_sim_pre_cycle
+        direct.scripted_sim_failure_fallback = run_jimu_scripted_sim_fallback
+        if _preparse_has_option("--goal-preview-only"):
+            preview_args = parse_args()
+            raise SystemExit(goal_preview_only_main(preview_args))
+        direct.main()
+    finally:
+        direct.targeted.base.capture_or_reuse_foundationpose_scene = original_capture
+        direct._relocalize_active_target_after_empty_grasp = original_relocalize
+        direct.run_targeted_place_episode_curobo_direct = original_run_episode
+        direct.parse_args = original_parse_args
+        direct.targeted.build_targeted_place_plan_variants = original_build_place_variants
+        direct._fast_chain_rank_paired_relation_candidates = original_rank_paired
+        direct._fast_chain_relation_match_key = original_relation_match_key
+        direct._evaluate_curobo_pose_candidates_multi_start = original_evaluate_multi_start
+        direct._copy_last_candidate_counts_to_profile = original_copy_candidate_counts
+        direct._profile_plan_to_joint_state = original_profile_plan_joint
+        direct._profile_plan_goalset_to_poses = original_profile_plan_goalset
+        direct._profile_plan_batch_start_goal_pairs = original_profile_plan_batch_pairs
+        direct._attach_transport_payload_to_curobo = original_attach_transport_payload
+        direct._profile_stage = original_profile_stage
+        direct.targeted.base.execute_pose_path_stage = original_execute_pose_path_stage
+        direct.targeted.base.RealmanJointExecutor.set_gripper = original_realman_set_gripper
+        direct.targeted.base.sync_demo_gripper_state = original_sync_demo_gripper_state
+        direct.targeted._select_random_cycle_target = original_select_random_cycle_target
+        direct.targeted._derive_cycle_obstacle_names = original_derive_cycle_obstacle_names
+        direct._single_scene_activate_object = original_single_scene_activate_object
+        direct.targeted.base.cache_successfully_placed_object_world_pose = original_cache_successfully_placed_object_world_pose
+        direct._record_placed_pose_prediction_error = original_record_placed_pose_prediction_error
+        direct.targeted.base.settle_released_active_object_for_scene_cache = original_settle_released_active_object_for_scene_cache
+        if original_scripted_sim_pre_cycle is None:
+            try:
+                delattr(direct, "scripted_sim_pre_cycle")
+            except AttributeError:
+                pass
+        else:
+            direct.scripted_sim_pre_cycle = original_scripted_sim_pre_cycle
+        if original_scripted_sim_failure_fallback is None:
+            try:
+                delattr(direct, "scripted_sim_failure_fallback")
+            except AttributeError:
+                pass
+        else:
+            direct.scripted_sim_failure_fallback = original_scripted_sim_failure_fallback
+        _ORIGINAL_TARGETED_BUILD_PLACE_PLAN_VARIANTS = None
+        _ORIGINAL_FAST_CHAIN_RANK_PAIRED_RELATION_CANDIDATES = None
+        _ORIGINAL_FAST_CHAIN_RELATION_MATCH_KEY = None
+        _ORIGINAL_EVALUATE_CUROBO_POSE_CANDIDATES_MULTI_START = None
+        _ORIGINAL_COPY_LAST_CANDIDATE_COUNTS_TO_PROFILE = None
+        _ORIGINAL_PROFILE_PLAN_TO_JOINT_STATE = None
+        _ORIGINAL_PROFILE_PLAN_GOALSET_TO_POSES = None
+        _ORIGINAL_PROFILE_PLAN_BATCH_START_GOAL_PAIRS = None
+        _ORIGINAL_ATTACH_TRANSPORT_PAYLOAD_TO_CUROBO = None
+        _ORIGINAL_PROFILE_STAGE = None
+        _ORIGINAL_EXECUTE_POSE_PATH_STAGE = None
+        _ORIGINAL_REALMAN_SET_GRIPPER = None
+        _ORIGINAL_SYNC_DEMO_GRIPPER_STATE = None
+        _ORIGINAL_SELECT_RANDOM_CYCLE_TARGET = None
+        _ORIGINAL_DERIVE_CYCLE_OBSTACLE_NAMES = None
+        _ORIGINAL_SINGLE_SCENE_ACTIVATE_OBJECT = None
+        _ORIGINAL_CACHE_SUCCESSFULLY_PLACED_OBJECT_WORLD_POSE = None
+        _ORIGINAL_RECORD_PLACED_POSE_PREDICTION_ERROR = None
+        _ORIGINAL_SETTLE_RELEASED_ACTIVE_OBJECT_FOR_SCENE_CACHE = None
+        _JIMU_LAST_SCENE_CAPTURE_CACHE = None
+
+
+if __name__ == "__main__":
+    if _preparse_has_option("--replay-motion-trace"):
+        raise SystemExit(replay_motion_trace_main())
+    main()
