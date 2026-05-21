@@ -11553,7 +11553,7 @@ def _jimu_wall_horizontal_approach_directions_world(source_name: str | None, pla
         direction = _normalize(direction)
         if direction is None:
             return []
-        return [direction.astype(np.float32), (-direction).astype(np.float32)]
+        return [direction.astype(np.float32)]
     except Exception:
         return []
 
@@ -11626,10 +11626,21 @@ def _jimu_exterior_wall_hover_variants(release_pose, place_plan_candidate, args,
 
     def add_outside() -> None:
         directions = _jimu_wall_horizontal_approach_directions_world(source_name, place_plan_candidate, args)
+        side_match = re.search(r"_wall_ext_.*_(left|right|front|back)_l\d+$", str(normalized or ""))
+        side = side_match.group(1) if side_match else "unknown"
         for direction_index, direction in enumerate(directions):
+            pre_place_p = (release_p + np.asarray(direction, dtype=np.float32).reshape(3) * distance).astype(np.float32)
+            if direction_index == 0 and bool(getattr(args, "jimu_log_sidepush_direction", False)):
+                print(
+                    "[jimu-sidepush] "
+                    f"{normalized}: side={side}, release={np.round(release_p, 4).tolist()}, "
+                    f"pre_place={np.round(pre_place_p, 4).tolist()}, "
+                    f"approach_dir={np.round(np.asarray(direction, dtype=np.float32).reshape(3), 4).tolist()}, "
+                    "motion=outside_to_goal"
+                )
             pose = targeted.base.make_pose_with_position(
                 release_pose,
-                (release_p + np.asarray(direction, dtype=np.float32).reshape(3) * distance).astype(np.float32),
+                pre_place_p,
             )
             direction_label = "" if direction_index == 0 else "_flip"
             approach_mode = "shared_horizontal" if is_shared else "exterior_outside"
@@ -12204,6 +12215,27 @@ def _fast_chain_allow_legacy_fallback(args) -> bool:
 
 def _jimu_fast_standard_profile(args) -> bool:
     return bool(getattr(args, "jimu_fast_standard_profile", False))
+
+
+def _jimu_curobo_batch_fast_profile(args) -> bool:
+    return bool(getattr(args, "jimu_curobo_batch_fast_profile", False))
+
+
+def _jimu_batch_fast_complete_chain_limit(args, source_name: str | None) -> int:
+    base_limit = max(int(getattr(args, "jimu_batch_fast_max_complete_chains", 2) or 0), 1)
+    if not bool(getattr(args, "jimu_batch_fast_adaptive_complete_chains", True)):
+        return base_limit
+    name = str(source_name or "").lower()
+    grid_count = int(getattr(args, "jimu_grid_relation_count", 16) or 16)
+    if grid_count >= 64 and "_wall_ext_" in name and ("_left_l" in name or "_right_l" in name):
+        return max(base_limit, 3)
+    if (
+        "_wall_ext_" in name
+        and "_xp1_" in name
+        and ("_back_l" in name or "_front_l" in name)
+    ):
+        return 2
+    return 1
 
 
 def _jimu_fast_standard_cap_fallback_allowed(source_name: str | None) -> bool:
@@ -14301,6 +14333,16 @@ def _evaluate_joint_grasp_place_chains(
         f"(tilted={tilt_count}): {all_labels}"
     )
     max_feasible_chains = int(getattr(args, "joint_search_max_feasible_chains", 1))
+    jimu_batch_fast = _jimu_curobo_batch_fast_profile(args) and _is_jimu_wall_source_name(source_name)
+    if jimu_batch_fast:
+        max_feasible_chains = _jimu_batch_fast_complete_chain_limit(args, source_name)
+        print(
+            f"[jimu-batch-fast] joint-search enabled for {source_name}: "
+            "Grid16 IK screens 16 relation(s), "
+            f"collecting up to {max_feasible_chains} complete CuRobo chain(s) in one planning pass; "
+            f"adaptive_complete_chains={bool(getattr(args, 'jimu_batch_fast_adaptive_complete_chains', True))}; "
+            "fallback disabled"
+        )
     screen_timeout = float(getattr(args, "joint_search_screen_timeout", 0.0))
     screen_max_attempts = int(getattr(args, "joint_search_screen_max_attempts", 0))
     screen_num_ik_seeds = int(getattr(args, "joint_search_screen_num_ik_seeds", 0))
@@ -14458,7 +14500,11 @@ def _evaluate_joint_grasp_place_chains(
                     and bool(getattr(args, "fast_chain_screening", False))
                 )
                 fast_chain_legacy_fallback_allowed = _fast_chain_allow_legacy_fallback(args)
-                jimu_fast_standard = _jimu_fast_standard_profile(args) and _is_jimu_wall_source_name(source_name)
+                jimu_fast_standard = (
+                    _jimu_fast_standard_profile(args)
+                    and _is_jimu_wall_source_name(source_name)
+                    and not jimu_batch_fast
+                )
                 fast_standard_cap_fallback = (
                     jimu_fast_standard and _jimu_fast_standard_cap_fallback_allowed(source_name)
                 )
@@ -14566,12 +14612,19 @@ def _evaluate_joint_grasp_place_chains(
                     or (preselected_pair_fast_gate and not primary_after_fast_fail and not fast_standard_cap_fallback)
                 )
                 if primary_candidates:
+                    if jimu_batch_fast:
+                        print(
+                            f"[jimu-batch-fast] {grasp_label}: skipping primary/cap fallback candidates "
+                            f"({len(primary_candidates)} candidate(s)); only IK-ranked batch candidates are allowed"
+                        )
                     if jimu_fast_standard and fast_standard_cap_fallback:
                         print(
                             f"[joint_search] {grasp_label}: fast-standard allows bounded cap-wall primary fallback "
                             f"({len(primary_candidates)} candidate(s))"
                         )
                         candidate_passes.append(("fast_standard_cap", primary_candidates))
+                    elif jimu_batch_fast:
+                        pass
                     elif jimu_fast_standard:
                         print(
                             f"[joint_search] {grasp_label}: fast-standard blocks broad primary fallback for {source_name}"
@@ -14729,6 +14782,11 @@ def _evaluate_joint_grasp_place_chains(
                             source_name,
                             place_modes_in_pass,
                         )
+                        if jimu_batch_fast:
+                            final_contact_check_limit = min(
+                                int(final_contact_check_limit or max_feasible_chains),
+                                max_feasible_chains,
+                            )
                         winner_floor = int(final_contact_check_limit or 6)
                         transport_max_winners = max(int(transport_max_winners or 1), winner_floor)
                     if pass_label in {"fast_ik", "fast_cache"}:
@@ -14743,6 +14801,11 @@ def _evaluate_joint_grasp_place_chains(
                                 source_name,
                                 place_modes_in_pass,
                             )
+                            if jimu_batch_fast:
+                                final_contact_check_limit = min(
+                                    int(final_contact_check_limit or max_feasible_chains),
+                                    max_feasible_chains,
+                                )
                             transport_max_winners = max(int(final_contact_check_limit or 1), 1)
                         else:
                             transport_max_winners = 1
@@ -14800,11 +14863,18 @@ def _evaluate_joint_grasp_place_chains(
                                     key=final_contact_sort_key,
                                 )
                             if final_contact_check_limit is not None and len(ordered_successes) > final_contact_check_limit:
-                                print(
-                                    "[joint_search] final-contact precheck limited to "
-                                    f"{final_contact_check_limit}/{len(ordered_successes)} ordered transport winner(s); "
-                                    "remaining winners deferred to fallback search"
-                                )
+                                if jimu_batch_fast:
+                                    print(
+                                        "[jimu-batch-fast] final-contact precheck limited to "
+                                        f"{final_contact_check_limit}/{len(ordered_successes)} ordered transport winner(s); "
+                                        "remaining winners are not expanded in this no-fallback pass"
+                                    )
+                                else:
+                                    print(
+                                        "[joint_search] final-contact precheck limited to "
+                                        f"{final_contact_check_limit}/{len(ordered_successes)} ordered transport winner(s); "
+                                        "remaining winners deferred to fallback search"
+                                    )
                                 ordered_successes = ordered_successes[:final_contact_check_limit]
                         for candidate in ordered_successes:
                             q_direct_place_path = [np.asarray(q, dtype=np.float32).reshape(-1)[:7] for q in candidate["q_path"]]
@@ -15073,10 +15143,16 @@ def _evaluate_joint_grasp_place_chains(
                         )
                         if relief_name:
                             lift_exclude_names.add(relief_name)
-                            print(
-                                f"[joint_search] {grasp_label} {pass_label}: "
-                                f"straight-lift fallback will temporarily exclude start-collision obstacle {relief_name!r}"
-                            )
+                            if jimu_batch_fast:
+                                print(
+                                    f"[jimu-batch-fast] {grasp_label} {pass_label}: "
+                                    f"post-grasp clearance will temporarily exclude start-collision obstacle {relief_name!r}"
+                                )
+                            else:
+                                print(
+                                    f"[joint_search] {grasp_label} {pass_label}: "
+                                    f"straight-lift fallback will temporarily exclude start-collision obstacle {relief_name!r}"
+                                )
                         lift_path_kind = "TCP-up straight lift"
                         with _profile_stage(args, "joint_search_start_lift", candidate_count=1) as prof:
                             lift_path = _plan_short_tcp_up_axis_lift_ik(
@@ -15242,8 +15318,13 @@ def _evaluate_joint_grasp_place_chains(
                                 pair_item["pre_transport_lift_kind"] = str(lift_path_kind)
                                 lifted_pair_candidates.append(pair_item)
                             print(
-                                f"[joint_search] retrying transport-hover after {lift_path_kind} "
-                                f"for {grasp_label} ({pass_label})"
+                                (
+                                    f"[jimu-batch-fast] planning transport-hover from post-grasp clearance "
+                                    f"after {lift_path_kind} for {grasp_label} ({pass_label})"
+                                    if jimu_batch_fast
+                                    else f"[joint_search] retrying transport-hover after {lift_path_kind} "
+                                    f"for {grasp_label} ({pass_label})"
+                                )
                             )
                             lifted_candidate_passes = [("after_lift", lifted_pair_candidates)]
                             if source_name == "bi" and pass_label == "primary":
@@ -15365,6 +15446,22 @@ def _evaluate_joint_grasp_place_chains(
     demo._last_joint_chain_failed_start_q = None
     chains.sort(key=_joint_chain_sort_key)
     best = chains[0]
+    if _jimu_curobo_batch_fast_profile(args) and _is_jimu_wall_source_name(source_name):
+        ranked_summary = [
+            (
+                str((item.get("grasp_choice") or {}).get("label", "")),
+                str((item.get("pre_place_choice") or {}).get("label", "")),
+                round(float(item.get("total_score", 0.0) or 0.0), 3),
+            )
+            for item in chains[: min(len(chains), 8)]
+        ]
+        print(
+            f"[jimu-batch-fast] complete_chain_count={len(chains)}, "
+            f"selected_grasp={best['grasp_choice']['label']}, "
+            f"selected_pre_place={best['pre_place_choice']['label']}, "
+            f"selected_score={float(best['total_score']):.3f}, "
+            f"top_chains={ranked_summary}"
+        )
     print(
         f"[joint_search] selected chain: grasp={best['grasp_choice']['label']}, "
         f"pre_place={best['pre_place_choice']['label']}, total_score={best['total_score']:.3f}"
@@ -16815,6 +16912,12 @@ def run_targeted_place_episode_curobo_direct(
         print("[direct_pre_place] synchronized active object to attached release pose before opening gripper")
     else:
         print("[direct_pre_place] release-pose active object sync skipped; no attached TCP transform available")
+    pre_release_snap = getattr(targeted.base, "jimu_pre_release_visual_snap_if_valid", None)
+    if callable(pre_release_snap):
+        try:
+            pre_release_snap(demo, args, place_choice)
+        except Exception as exc:
+            print(f"[jimu-pre-release-snap] warning: pre-release visual snap failed: {type(exc).__name__}: {exc}")
 
     print("\n[open gripper at place]")
     if not targeted.base.confirm_simple_action("open the real gripper at the targeted place", args, bridge_mod=bridge_mod, env=demo.env, repeats=6):

@@ -142,6 +142,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sim-motion-playback-waypoint-stride", type=int, default=1)
     parser.add_argument("--sim-motion-playback-max-path-frames", type=int, default=0)
     parser.add_argument(
+        "--sim-motion-playback-kinematic-render-sync",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Sync robot qpos and the attached payload to each planned playback frame before video rendering to reduce visual jitter.",
+    )
+    parser.add_argument(
         "--sim-motion-render-sync-every-n",
         type=int,
         default=0,
@@ -163,6 +169,42 @@ def parse_args() -> argparse.Namespace:
         help="Use the fast standard Jimu profile: fail fast for ordinary walls and allow only small targeted fallback for hard row cap walls.",
     )
     parser.add_argument("--jimu-fast-standard-cap-fallback-candidates", type=int, default=2)
+    parser.add_argument(
+        "--jimu-grid16-relation-profile",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use a Jimu wall-only 5x3+1 bound relation grid for fast-chain candidate screening.",
+    )
+    parser.add_argument(
+        "--jimu-grid16-motiongen-top-k",
+        type=int,
+        default=0,
+        help="When Grid16 is enabled, cap downstream CuRobo MotionGen fallback to the best K IK-ranked relation(s). 0 keeps the default top-pair count.",
+    )
+    parser.add_argument(
+        "--jimu-grid-relation-count",
+        type=int,
+        default=16,
+        help="Number of Jimu bound Grid relation candidates to generate in batch-fast mode. 16 keeps the v0.1 Grid16 behavior; 32/64 enable expanded experimental samplers.",
+    )
+    parser.add_argument(
+        "--jimu-curobo-batch-fast-profile",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Experimental Jimu fast path: Grid16 CUDA-graph IK followed by one-pass batched CuRobo chain selection with no fallback retries.",
+    )
+    parser.add_argument(
+        "--jimu-batch-fast-max-complete-chains",
+        type=int,
+        default=2,
+        help="Maximum complete CuRobo chains collected per wall in --jimu-curobo-batch-fast-profile after Grid16 IK screening.",
+    )
+    parser.add_argument(
+        "--jimu-batch-fast-adaptive-complete-chains",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="In batch-fast mode, collect one complete chain for ordinary Jimu walls and reserve extra chains only for known hard wall classes.",
+    )
     parser.add_argument(
         "--skip-return-to-cycle-start",
         action=argparse.BooleanOptionalAction,
@@ -917,6 +959,11 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
     else:
         cmd.extend(["--extra-maniskill-package-root", str(assets.portable_repro / "maniskill_env" / "mani_skill")])
 
+    playback_hold_steps = int(args.sim_motion_playback_hold_steps)
+    playback_goal_hold_steps = int(args.sim_motion_playback_goal_hold_max_steps)
+    if bool(getattr(args, "jimu_curobo_batch_fast_profile", False)):
+        playback_hold_steps = 0
+        playback_goal_hold_steps = 0
     cmd.extend(
         [
             "--sim-motion-mode",
@@ -926,13 +973,16 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
             "--sim-motion-playback-sleep",
             str(args.sim_motion_playback_sleep),
             "--sim-motion-playback-hold-steps",
-            str(args.sim_motion_playback_hold_steps),
+            str(playback_hold_steps),
             "--sim-motion-playback-goal-hold-max-steps",
-            str(args.sim_motion_playback_goal_hold_max_steps),
+            str(playback_goal_hold_steps),
             "--sim-motion-playback-waypoint-stride",
             str(args.sim_motion_playback_waypoint_stride),
             "--sim-motion-playback-max-path-frames",
             str(args.sim_motion_playback_max_path_frames),
+            "--sim-motion-playback-kinematic-render-sync"
+            if args.sim_motion_playback_kinematic_render_sync
+            else "--no-sim-motion-playback-kinematic-render-sync",
             "--sim-motion-render-sync-every-n",
             str(args.sim_motion_render_sync_every_n),
             "--jimu-wall-bottom-clearance-m",
@@ -1055,6 +1105,40 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
             ]
         )
         cmd.extend(["--jimu-wall-final-contact-check-limit", "1"])
+    if bool(getattr(args, "jimu_curobo_batch_fast_profile", False)):
+        max_complete_chains = max(int(getattr(args, "jimu_batch_fast_max_complete_chains", 2) or 0), 1)
+        grid_relation_count = max(int(getattr(args, "jimu_grid_relation_count", 16) or 16), 16)
+        cmd.append("--jimu-curobo-batch-fast-profile")
+        cmd.append("--jimu-grid16-relation-profile")
+        cmd.extend(["--jimu-grid-relation-count", str(grid_relation_count)])
+        cmd.extend(["--jimu-batch-fast-max-complete-chains", str(max_complete_chains)])
+        if bool(getattr(args, "jimu_batch_fast_adaptive_complete_chains", True)):
+            cmd.append("--jimu-batch-fast-adaptive-complete-chains")
+        else:
+            cmd.append("--no-jimu-batch-fast-adaptive-complete-chains")
+        cmd.extend(
+            [
+                "--fast-chain-top-pairs",
+                str(grid_relation_count),
+                "--joint-search-max-feasible-chains",
+                str(max_complete_chains),
+                "--jimu-wall-final-contact-check-limit",
+                str(max_complete_chains),
+                "--no-fast-chain-allow-legacy-fallback",
+                "--no-joint-search-primary-fallback-after-fast-ik-fail",
+                "--release-pose-error-safe-retries",
+                "0",
+                "--empty-grasp-max-relocalize-retries",
+                "0",
+            ]
+        )
+    if bool(getattr(args, "jimu_grid16_relation_profile", False)) and not bool(
+        getattr(args, "jimu_curobo_batch_fast_profile", False)
+    ):
+        cmd.append("--jimu-grid16-relation-profile")
+        top_k = int(getattr(args, "jimu_grid16_motiongen_top_k", 0) or 0)
+        if top_k > 0:
+            cmd.extend(["--jimu-grid16-motiongen-top-k", str(top_k)])
     cmd.extend(["--jimu-release-pos-tol-m", str(getattr(args, "jimu_release_pos_tol_m", 0.010))])
     cmd.extend(["--jimu-release-rot-tol-deg", str(getattr(args, "jimu_release_rot_tol_deg", 10.0))])
     if bool(getattr(args, "jimu_fail_on_release_pose_error", True)):
@@ -1093,7 +1177,12 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         cmd.append("--skip-return-to-cycle-start")
     else:
         cmd.append("--no-strict-return-to-cycle-start")
-    if preset.name != "four_wall":
+    if preset.name != "four_wall" and (
+        bool(getattr(args, "jimu_grid16_relation_profile", False))
+        or bool(getattr(args, "jimu_curobo_batch_fast_profile", False))
+    ):
+        cmd.append("--jimu-parallel-grasp-place")
+    elif preset.name != "four_wall":
         cmd.extend(["--no-jimu-parallel-grasp-place", "--jimu-place-symmetry-enabled", "--fast-chain-allow-legacy-fallback"])
         if args.scripted_sim_fallback:
             cmd.append("--jimu-scripted-sim-fallback")

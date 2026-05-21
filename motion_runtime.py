@@ -1539,6 +1539,12 @@ def build_arg_parser():
         help="Extra env.step frames to hold after each dry-run simulation playback stage.",
     )
     parser.add_argument(
+        "--sim-motion-playback-kinematic-render-sync",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="For dry-run playback videos, sync the robot and attached payload to each planned joint frame before rendering to avoid controller-tracking jitter.",
+    )
+    parser.add_argument(
         "--sim-motion-playback-waypoint-stride",
         type=int,
         default=1,
@@ -3150,6 +3156,10 @@ def _sim_motion_goal_hold_tol(args) -> float:
     return float(max(value, 1e-5))
 
 
+def _sim_motion_kinematic_render_sync(args) -> bool:
+    return bool(getattr(args, "sim_motion_playback_kinematic_render_sync", False))
+
+
 def _sim_gripper_action_value(args, gripper_pos: float) -> float:
     sim_open = float(getattr(args, "gripper_open", -1.0))
     sim_close = float(getattr(args, "gripper_close", 1.0))
@@ -3553,16 +3563,24 @@ def execute_sim_joint_path_playback(
     gripper_value = _sim_gripper_action_value(args, gripper_pos)
     hold_steps = int(max(getattr(args, "sim_motion_playback_hold_steps", 3), 0))
     frame_count = 0
+    kinematic_render_sync = _sim_motion_kinematic_render_sync(args)
     print(
         f"[sim playback] executing {label} through env.step "
         f"(max_delta={max_delta:.4f} rad, stride={_sim_motion_waypoint_stride(args)}, "
-        f"max_path_frames={_sim_motion_max_path_frames(args)}, gripper={gripper_value:.3f})"
+        f"max_path_frames={_sim_motion_max_path_frames(args)}, gripper={gripper_value:.3f}, "
+        f"kinematic_render_sync={kinematic_render_sync})"
     )
     printed_step_traceback = bool(getattr(args, "_printed_sim_step_traceback", False))
     for q in _iter_dense_joint_targets(q_start, q_path, max_delta):
         try:
+            if kinematic_render_sync:
+                sync_demo_arm_qpos(demo, q)
+                if use_attach:
+                    update_attached_payload_pose(demo, active=True)
             action = demo.compose_action(q, gripper_value)
             demo.step_and_render(action, tag=f"sim_motion_{label}")
+            if kinematic_render_sync:
+                sync_demo_arm_qpos(demo, q)
             if use_attach:
                 update_attached_payload_pose(demo, active=True)
             hook = getattr(demo, "_sim_motion_after_step_hook", None)
@@ -3589,8 +3607,14 @@ def execute_sim_joint_path_playback(
     goal_hold_tol = _sim_motion_goal_hold_tol(args)
     for hold_idx in range(goal_hold_steps):
         try:
+            if kinematic_render_sync:
+                sync_demo_arm_qpos(demo, q_goal)
+                if use_attach:
+                    update_attached_payload_pose(demo, active=True)
             action = demo.compose_action(q_goal, gripper_value)
             demo.step_and_render(action, tag=f"sim_motion_{label}_hold")
+            if kinematic_render_sync:
+                sync_demo_arm_qpos(demo, q_goal)
             if use_attach:
                 update_attached_payload_pose(demo, active=True)
             hook = getattr(demo, "_sim_motion_after_step_hook", None)

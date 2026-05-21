@@ -1,0 +1,153 @@
+# Jimu Lite
+
+`jimu_lite` is the minimal maintenance entrypoint for the validated Jimu fast-standard workflow. It keeps the large stable runtime files unchanged and wraps them with a small CLI for the two currently validated first-layer structures.
+
+Current tag: `v0.2_lite`.
+
+Supported presets:
+
+- `layer1_two_room_row`: 2 floor cells, 1 shared wall, 6 exterior walls, 7 picked wall pieces.
+- `layer1_three_room_row`: 3 floor cells, 2 shared walls, 8 exterior walls, 10 picked wall pieces.
+
+The lite entrypoint preserves the validated behavior:
+
+- Pick each real wall piece from the rear refill/source slot.
+- Pre-place room floors and build walls only.
+- Place shared walls top-down.
+- Place exterior walls with horizontal side-push final contact.
+- Keep the transparent white goal preview visible and hide each completed goal after success.
+- Snap a released piece only after it is already within `5mm / 5deg`.
+- Keep CuRobo collision planning and final penetration checks enabled.
+- Disable scripted simulation fallback and direct set-pose success.
+- Do not add settle or hold steps.
+
+## Environment
+
+Default Python:
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe
+```
+
+You can override it with either:
+
+```powershell
+$env:JIMU_PYTHON="D:\MiniConda\envs\sim2real-curobo\python.exe"
+```
+
+or:
+
+```powershell
+--python D:\MiniConda\envs\sim2real-curobo\python.exe
+```
+
+## Run 2-Floor
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_two_room_row `
+  --render-mode none
+```
+
+The default profile is `stable`. For the current fast path, use `grid32_batch` for normal offsets and `grid64_batch` for wider `+/-5cm` robustness:
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_two_room_row `
+  --profile grid32_batch `
+  --render-mode none
+```
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_two_room_row `
+  --profile grid64_batch `
+  --y-offset 0.05 `
+  --render-mode none
+```
+
+## Run 3-Floor
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_three_room_row `
+  --render-mode none
+```
+
+Fast Grid32/CuRobo batch profile:
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_three_room_row `
+  --profile grid32_batch `
+  --render-mode none
+```
+
+Robust Grid64/CuRobo batch profile for wider offsets:
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_three_room_row `
+  --profile grid64_batch `
+  --y-offset 0.05 `
+  --render-mode none
+```
+
+## Y Offset Tests
+
+Only the target floor Y coordinate is changed. The rear refill/source slot remains fixed.
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_three_room_row `
+  --y-offset 0.03 `
+  --render-mode none
+```
+
+## Video
+
+This records video from simulation step frames via `env.render()` / RGB frames, not desktop screen recording.
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_two_room_row `
+  --record-video `
+  --video-path C:\codex_media\jimu\lite_two_floor.mp4
+```
+
+If `--video-path` is omitted, the video is written to `C:\codex_media\jimu\<run_name>.mp4`.
+
+## Current Validation Baseline
+
+The stable v0.1 baseline remains available:
+
+| Structure | y offset | Success | Release checks | Final penetration | No-video elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `layer1_two_room_row` | `-0.030` | `7/7` | `7 OK / 0 FAIL` | `0` | `129.95s` |
+| `layer1_two_room_row` | `0.000` | `7/7` | `7 OK / 0 FAIL` | `0` | `117.85s` |
+| `layer1_two_room_row` | `0.030` | `7/7` | `7 OK / 0 FAIL` | `0` | `124.18s` |
+| `layer1_three_room_row` | `-0.030` | `10/10` | `10 OK / 0 FAIL` | `0` | `190.7s` |
+| `layer1_three_room_row` | `0.000` | `10/10` | `10 OK / 0 FAIL` | `0` | `183.31s` |
+| `layer1_three_room_row` | `0.030` | `10/10` | `10 OK / 0 FAIL` | `0` | `180.96s` |
+
+`jimu_lite` is intentionally a stable wrapper first. It does not claim support for 4-floor, 5-floor, multi-layer, or a fully standalone portable package yet.
+
+## Profiles
+
+| Profile | Purpose | Core flags |
+| --- | --- | --- |
+| `stable` | Conservative v0.1 default path | `--jimu-fast-standard-profile` |
+| `grid16_batch` | Faster experimental path using Grid16 relation screening and CuRobo batch-fast planning | `--jimu-curobo-batch-fast-profile` |
+| `grid32_batch` | Current fast profile for normal `+/-3cm` offsets | `--jimu-curobo-batch-fast-profile --jimu-grid-relation-count 32` |
+| `grid64_batch` | Robust profile for wider `+/-5cm` offsets with adaptive complete-chain caps | `--jimu-curobo-batch-fast-profile --jimu-grid-relation-count 64` |
+
+Latest `v0.2_lite` no-video smoke on May 21, 2026:
+
+| Profile | Structure | y offset | Result | No-video elapsed |
+| --- | --- | ---: | ---: | ---: |
+| `grid64_batch` | `layer1_two_room_row` | `-0.050` | `7/7`, penetration `0` | `131.14s` |
+| `grid64_batch` | `layer1_two_room_row` | `+0.050` | `7/7`, penetration `0` | `109.85s` |
+| `grid64_batch` | `layer1_three_room_row` | `-0.050` | `10/10`, penetration `0` | `151.88s` |
+| `grid64_batch` | `layer1_three_room_row` | `+0.050` | `10/10`, penetration `0` | `130.07s` |
+
+All four `v0.2_lite` Grid64 smoke cases had maximum release error `0.000mm / 0.000deg` with `5mm / 5deg` release checks enabled.
