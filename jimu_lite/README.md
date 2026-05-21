@@ -2,7 +2,7 @@
 
 `jimu_lite` is the minimal maintenance entrypoint for the validated Jimu fast-standard workflow. It keeps the large stable runtime files unchanged and wraps them with a small CLI for the two currently validated first-layer structures.
 
-Current tag: `v0.2_lite`.
+Current tag: `v0.3_lite`.
 
 Supported presets:
 
@@ -139,15 +139,13 @@ The stable v0.1 baseline remains available:
 | `stable` | Conservative v0.1 default path | `--jimu-fast-standard-profile` |
 | `grid16_batch` | Faster experimental path using Grid16 relation screening and CuRobo batch-fast planning | `--jimu-curobo-batch-fast-profile` |
 | `grid32_batch` | Current fast profile for normal `+/-3cm` offsets | `--jimu-curobo-batch-fast-profile --jimu-grid-relation-count 32` |
-| `grid64_batch` | Robust profile for wider `+/-5cm` offsets with adaptive complete-chain caps | `--jimu-curobo-batch-fast-profile --jimu-grid-relation-count 64` |
+| `grid64_batch` | Robust profile for wider Y offsets with Grid64 candidate screening, short side-push pre-place distances, and sequential first complete-chain validation | `--jimu-curobo-batch-fast-profile --jimu-grid-relation-count 64` |
 
-Latest `v0.2_lite` no-video smoke on May 21, 2026:
+Latest `v0.3_lite` no-video Y-offset validation on May 22, 2026:
 
-| Profile | Structure | y offset | Result | No-video elapsed |
-| --- | --- | ---: | ---: | ---: |
-| `grid64_batch` | `layer1_two_room_row` | `-0.050` | `7/7`, penetration `0` | `131.14s` |
-| `grid64_batch` | `layer1_two_room_row` | `+0.050` | `7/7`, penetration `0` | `109.85s` |
-| `grid64_batch` | `layer1_three_room_row` | `-0.050` | `10/10`, penetration `0` | `151.88s` |
-| `grid64_batch` | `layer1_three_room_row` | `+0.050` | `10/10`, penetration `0` | `130.07s` |
+| Profile | Structure | Tested y offsets | Success | Final penetration | No-video elapsed range |
+| --- | --- | --- | ---: | ---: | ---: |
+| `grid64_batch` | `layer1_two_room_row` | `-5,-4,-3,-2,-1,+1,+2,+3,+4,+5cm` | `10/10` | `0` | `85.29-168.48s` |
+| `grid64_batch` | `layer1_three_room_row` | `-5,-4,-3,-2,-1,+1,+2,+3,+4,+5cm` | `10/10` | `0` | `111.62-224.03s` |
 
-All four `v0.2_lite` Grid64 smoke cases had maximum release error `0.000mm / 0.000deg` with `5mm / 5deg` release checks enabled.
+The `3-floor y=+4cm` hard case was rechecked with the published Grid64 multi-distance side-push path and completed `10/10` with penetration `0` in `128.26s`. The same Grid64 route keeps release checks at `5mm / 5deg`, disables scripted fallback and direct set-pose success, samples exterior side-push pre-place offsets at `15/20/25/30/40/50mm`, and validates IK-ranked transport/final-contact candidates in order until the first complete chain succeeds.

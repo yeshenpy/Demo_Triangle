@@ -4373,7 +4373,6 @@ def _select_jimu_grid16_parallel_place_source_candidates(place_candidates, args,
                         continue
                     seen.add(key)
                     selected.append(item)
-                    break
         if selected:
             side = "right" if "_right_l" in source else "left"
             print(
@@ -6075,6 +6074,13 @@ def build_arg_parser():
         type=float,
         default=0.06,
         help="Horizontal offset from the final wall pose for exterior-wall outside-in final contact.",
+    )
+    parser.add_argument(
+        "--jimu-wall-outside-approach-distances-m",
+        type=float,
+        nargs="*",
+        default=[],
+        help="Optional list of horizontal side-push pre-place offsets for exterior-wall final contact.",
     )
     parser.add_argument(
         "--jimu-strict-final-contact-gripper-collision",

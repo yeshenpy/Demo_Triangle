@@ -245,6 +245,7 @@ def parse_args() -> argparse.Namespace:
         help="Force Jimu wall final-contact to lower vertically even if --jimu-wall-approach-mode is outside.",
     )
     parser.add_argument("--jimu-wall-outside-approach-distance-m", type=float, default=0.06)
+    parser.add_argument("--jimu-wall-outside-approach-distances-m", type=float, nargs="*", default=[])
     parser.add_argument(
         "--jimu-transport-hover-extra-heights-m",
         type=float,
@@ -1000,6 +1001,8 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
             "--jimu-force-topdown-wall-approach" if args.jimu_force_topdown_wall_approach else "--no-jimu-force-topdown-wall-approach",
             "--jimu-wall-outside-approach-distance-m",
             str(args.jimu_wall_outside_approach_distance_m),
+            "--jimu-wall-outside-approach-distances-m",
+            *[str(value) for value in list(args.jimu_wall_outside_approach_distances_m or [])],
             "--transport-hover-extra-heights-m",
             *[str(value) for value in args.jimu_transport_hover_extra_heights_m],
             "--goal-preview-alpha",

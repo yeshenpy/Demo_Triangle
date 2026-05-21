@@ -1,4 +1,26 @@
-# Beta Demo Fast v0.1
+# Beta Demo Fast
+
+## v0.3 Lite Entry
+
+Use `jimu_lite` for the validated `v0.3_lite` Grid64 workflow:
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_two_room_row `
+  --profile grid64_batch `
+  --render-mode none
+```
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset layer1_three_room_row `
+  --profile grid64_batch `
+  --render-mode none
+```
+
+Use `--y-offset <meters>` for Y perturbations, for example `--y-offset 0.04`. The `v0.3_lite` Grid64 path validated both structures at `y=-5,-4,-3,-2,-1,+1,+2,+3,+4,+5cm`: `2-floor 10/10`, `3-floor 10/10`, and all final penetration checks were `0`. Details and video flags are in `jimu_lite/README.md`.
+
+## v0.1 Snapshot
 
 This repository contains the Jimu/RM75 fast-standard first-layer wall-building snapshot validated locally on May 20, 2026.
 

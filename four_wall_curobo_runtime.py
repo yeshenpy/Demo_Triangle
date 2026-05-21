@@ -11563,20 +11563,45 @@ def _jimu_exterior_wall_approach_direction_world(source_name: str | None, place_
     return directions[0] if directions else None
 
 
-def _jimu_exterior_wall_hover_pose(release_pose, place_plan_candidate, args, source_name: str | None):
-    direction = _jimu_exterior_wall_approach_direction_world(source_name, place_plan_candidate, args)
-    if direction is None:
-        return None
-    distance = float(
-        max(
+def _jimu_wall_outside_approach_distances_m(args) -> list[float]:
+    values: list[float] = []
+    for raw in list(getattr(args, "jimu_wall_outside_approach_distances_m", []) or []):
+        try:
+            value = float(raw)
+        except Exception:
+            continue
+        if np.isfinite(value):
+            values.append(max(value, 0.005))
+    try:
+        base = float(
             getattr(
                 args,
                 "jimu_wall_outside_approach_distance_m",
                 getattr(args, "vertical_place_hover_height_m", 0.08),
-            ),
-            0.005,
+            )
         )
-    )
+        if np.isfinite(base):
+            values.append(max(base, 0.005))
+    except Exception:
+        pass
+    if not values:
+        values.append(0.08)
+    unique: list[float] = []
+    seen: set[int] = set()
+    for value in sorted(values):
+        key = int(round(float(value) * 1000.0))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(float(value))
+    return unique
+
+
+def _jimu_exterior_wall_hover_pose(release_pose, place_plan_candidate, args, source_name: str | None):
+    direction = _jimu_exterior_wall_approach_direction_world(source_name, place_plan_candidate, args)
+    if direction is None:
+        return None
+    distance = _jimu_wall_outside_approach_distances_m(args)[0]
     release_p = _get_pose_position(release_pose)
     hover_pose = targeted.base.make_pose_with_position(
         release_pose,
@@ -11604,16 +11629,8 @@ def _jimu_exterior_wall_hover_variants(release_pose, place_plan_candidate, args,
     mode = mode.strip().lower()
     if force_topdown:
         mode = "topdown"
-    distance = float(
-        max(
-            getattr(
-                args,
-                "jimu_wall_outside_approach_distance_m",
-                getattr(args, "vertical_place_hover_height_m", 0.08),
-            ),
-            0.005,
-        )
-    )
+    distance = _jimu_wall_outside_approach_distances_m(args)[0]
+    outside_distances = _jimu_wall_outside_approach_distances_m(args)
 
     release_p = _get_pose_position(release_pose)
     variants = []
@@ -11629,30 +11646,34 @@ def _jimu_exterior_wall_hover_variants(release_pose, place_plan_candidate, args,
         side_match = re.search(r"_wall_ext_.*_(left|right|front|back)_l\d+$", str(normalized or ""))
         side = side_match.group(1) if side_match else "unknown"
         for direction_index, direction in enumerate(directions):
-            pre_place_p = (release_p + np.asarray(direction, dtype=np.float32).reshape(3) * distance).astype(np.float32)
-            if direction_index == 0 and bool(getattr(args, "jimu_log_sidepush_direction", False)):
-                print(
-                    "[jimu-sidepush] "
-                    f"{normalized}: side={side}, release={np.round(release_p, 4).tolist()}, "
-                    f"pre_place={np.round(pre_place_p, 4).tolist()}, "
-                    f"approach_dir={np.round(np.asarray(direction, dtype=np.float32).reshape(3), 4).tolist()}, "
-                    "motion=outside_to_goal"
+            for outside_distance in outside_distances:
+                pre_place_p = (
+                    release_p + np.asarray(direction, dtype=np.float32).reshape(3) * float(outside_distance)
+                ).astype(np.float32)
+                if direction_index == 0 and bool(getattr(args, "jimu_log_sidepush_direction", False)):
+                    print(
+                        "[jimu-sidepush] "
+                        f"{normalized}: side={side}, release={np.round(release_p, 4).tolist()}, "
+                        f"pre_place={np.round(pre_place_p, 4).tolist()}, "
+                        f"approach_dir={np.round(np.asarray(direction, dtype=np.float32).reshape(3), 4).tolist()}, "
+                        f"distance_m={float(outside_distance):.3f}, "
+                        "motion=outside_to_goal"
+                    )
+                pose = targeted.base.make_pose_with_position(
+                    release_pose,
+                    pre_place_p,
                 )
-            pose = targeted.base.make_pose_with_position(
-                release_pose,
-                pre_place_p,
-            )
-            direction_label = "" if direction_index == 0 else "_flip"
-            approach_mode = "shared_horizontal" if is_shared else "exterior_outside"
-            variants.append(
-                (
-                    f"outside_approach{direction_label}_{int(round(float(distance) * 1000.0))}mm",
-                    pose,
-                    np.asarray(direction, dtype=np.float32).reshape(3),
-                    float(distance),
-                    approach_mode,
+                direction_label = "" if direction_index == 0 else "_flip"
+                approach_mode = "shared_horizontal" if is_shared else "exterior_outside"
+                variants.append(
+                    (
+                        f"outside_approach{direction_label}_{int(round(float(outside_distance) * 1000.0))}mm",
+                        pose,
+                        np.asarray(direction, dtype=np.float32).reshape(3),
+                        float(outside_distance),
+                        approach_mode,
+                    )
                 )
-            )
 
     if mode in {"topdown", "vertical"}:
         add_topdown()
@@ -14335,12 +14356,11 @@ def _evaluate_joint_grasp_place_chains(
     max_feasible_chains = int(getattr(args, "joint_search_max_feasible_chains", 1))
     jimu_batch_fast = _jimu_curobo_batch_fast_profile(args) and _is_jimu_wall_source_name(source_name)
     if jimu_batch_fast:
-        max_feasible_chains = _jimu_batch_fast_complete_chain_limit(args, source_name)
+        max_feasible_chains = 1
         print(
             f"[jimu-batch-fast] joint-search enabled for {source_name}: "
-            "Grid16 IK screens 16 relation(s), "
-            f"collecting up to {max_feasible_chains} complete CuRobo chain(s) in one planning pass; "
-            f"adaptive_complete_chains={bool(getattr(args, 'jimu_batch_fast_adaptive_complete_chains', True))}; "
+            f"Grid{int(getattr(args, 'jimu_grid_relation_count', 16) or 16)} IK screens bound relation(s), "
+            "testing IK-ranked transport/final-contact candidates sequentially until the first complete chain succeeds; "
             "fallback disabled"
         )
     screen_timeout = float(getattr(args, "joint_search_screen_timeout", 0.0))
@@ -14516,6 +14536,19 @@ def _evaluate_joint_grasp_place_chains(
                 candidate_passes = []
                 fast_candidates = []
                 fast_records = []
+
+                def _append_fast_candidate_pass(pass_label: str, candidates: list[dict]) -> None:
+                    if jimu_batch_fast:
+                        for item in list(candidates or []):
+                            candidate_passes.append((pass_label, [item]))
+                        if candidates:
+                            print(
+                                f"[jimu-batch-fast] {grasp_label}: queued {len(candidates)} "
+                                f"{pass_label} candidate(s) as one-pair sequential pass(es)"
+                            )
+                    else:
+                        candidate_passes.append((pass_label, candidates))
+
                 preselected_fast_candidates = [
                     dict(item) for item in list(grasp_choice.get("_preselected_fast_place_candidates") or [])
                 ]
@@ -14551,9 +14584,9 @@ def _evaluate_joint_grasp_place_chains(
                         )
                         candidate_passes.append(("fast_cache", cache_first_candidates))
                         if remaining_fast_candidates:
-                            candidate_passes.append(("fast_ik", remaining_fast_candidates))
+                            _append_fast_candidate_pass("fast_ik", remaining_fast_candidates)
                     else:
-                        candidate_passes.append(("fast_ik", fast_candidates))
+                        _append_fast_candidate_pass("fast_ik", fast_candidates)
                 elif bool(getattr(args, "fast_chain_screening", False)):
                     with _profile_stage(
                         args,
@@ -14576,7 +14609,7 @@ def _evaluate_joint_grasp_place_chains(
                         prof["success"] = bool(fast_candidates)
                         prof["status"] = "Success" if fast_candidates else "NO_IK_RANKED_PAIRS"
                     if fast_candidates:
-                        candidate_passes.append(("fast_ik", fast_candidates))
+                        _append_fast_candidate_pass("fast_ik", fast_candidates)
 
                 primary_candidates = _select_diverse_place_candidates(
                     all_direct_place_candidates,
