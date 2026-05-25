@@ -19,6 +19,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--case-timeout-s", type=float, default=DEFAULT_CASE_TIMEOUT_S)
     parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
     parser.add_argument("--run-name", default=None)
+    parser.add_argument(
+        "--jimu-start-from-built-first-layer",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="For the triangle-roof preset, pre-place the first-layer square walls and run only the four second-layer triangle roles.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
@@ -36,6 +42,7 @@ def main() -> int:
         python=args.python,
         run_name=args.run_name,
         dry_run=bool(args.dry_run),
+        start_from_built_first_layer=bool(args.jimu_start_from_built_first_layer),
     )
     print_structure_summary(config.preset)
     result = run_stable_backend(config)

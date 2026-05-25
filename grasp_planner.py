@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import argparse
+import contextlib
 import os
 import time
 import xml.etree.ElementTree as ET
@@ -195,6 +196,13 @@ def write_permissive_srdf(urdf_path: str, srdf_path: str):
 
 def build_official_style_grasp_pose_visual(scene):
     builder = scene.create_actor_builder()
+    hidden_pose = sapien.Pose(
+        p=np.asarray([0.0, 0.0, -5.0], dtype=np.float32),
+        q=np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    set_initial_pose = getattr(builder, "set_initial_pose", None)
+    if callable(set_initial_pose):
+        set_initial_pose(hidden_pose)
     grasp_pose_visual_width = 0.01
     grasp_width = 0.05
     builder.add_sphere_visual(
@@ -228,7 +236,9 @@ def build_official_style_grasp_pose_visual(scene):
         half_size=[0.04, grasp_pose_visual_width, grasp_pose_visual_width],
         material=sapien.render.RenderMaterial(base_color=[1, 0, 0, 0.7]),
     )
-    return builder.build_kinematic(name="grasp_pose_visual")
+    actor = builder.build_kinematic(name="grasp_pose_visual")
+    actor.set_pose(hidden_pose)
+    return actor
 
 
 def quat_angle_deg(q1, q2):
@@ -342,12 +352,20 @@ class RM75JiaobangPickMove:
         if rebuild_visual or self.grasp_pose_visual is None:
             self.grasp_pose_visual = build_official_style_grasp_pose_visual(self.base_env.scene)
         try:
-            self.grasp_pose_visual.set_pose(self.tcp.pose)
+            self.hide_grasp_pose_visual()
         except Exception:
             self.grasp_pose_visual = build_official_style_grasp_pose_visual(self.base_env.scene)
-            self.grasp_pose_visual.set_pose(self.tcp.pose)
+            self.hide_grasp_pose_visual()
 
         self._init_contact_logging_targets()
+
+    def hide_grasp_pose_visual(self):
+        self.grasp_pose_visual.set_pose(
+            sapien.Pose(
+                np.asarray([0.0, 0.0, -5.0], dtype=np.float32),
+                np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            )
+        )
 
     def reset_episode(self, seed):
         obs, info = self.env.reset(seed=seed)
@@ -714,7 +732,24 @@ class RM75JiaobangPickMove:
         return torch.as_tensor(action, dtype=torch.float32, device=device)
 
     def step_and_render(self, action, tag=""):
-        obs, reward, terminated, truncated, info = self.env.step(action)
+        suppress_step_stdout = (
+            bool(getattr(self.args, "sim_motion_suppress_step_stdout", False))
+            or (
+                bool(getattr(self.args, "jimu_second_layer_triangle_profile", False))
+                and bool(getattr(self.args, "jimu_triangle_fast_onepass", False))
+                and str(getattr(self.args, "render_mode", "") or "").lower() != "human"
+                and not bool(getattr(self.args, "record_sim_motion_video", False))
+            )
+        )
+        if suppress_step_stdout:
+            sink = getattr(self, "_step_stdout_sink", None)
+            if sink is None or bool(getattr(sink, "closed", True)):
+                sink = open(os.devnull, "w", encoding="utf-8")
+                self._step_stdout_sink = sink
+            with contextlib.redirect_stdout(sink):
+                obs, reward, terminated, truncated, info = self.env.step(action)
+        else:
+            obs, reward, terminated, truncated, info = self.env.step(action)
         self.last_obs = obs
         self.last_reward = reward
         self.last_terminated = terminated

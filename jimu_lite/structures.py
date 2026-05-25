@@ -4,7 +4,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from defaults import REPO_ROOT, SUPPORTED_PRESETS
+from defaults import REPO_ROOT, SUPPORTED_PRESETS, TRIANGLE_ROOF_PRESET
 
 
 if str(REPO_ROOT) not in sys.path:
@@ -33,6 +33,16 @@ def normalize_supported_preset(preset: str) -> str:
 
 def structure_summary(preset: str) -> LiteStructureSummary:
     supported = normalize_supported_preset(preset)
+    if supported == TRIANGLE_ROOF_PRESET:
+        return LiteStructureSummary(
+            preset=supported,
+            canonical_name="four_wall_triangle_second_layer",
+            floors=1,
+            extra_floors=0,
+            shared_walls=0,
+            exterior_walls=4,
+            picked_wall_pieces=8,
+        )
     layout = jimu_structures.get_structure_layout(supported)
     graph = jimu_structures.assembly_graph_for_layout(layout)
     report = jimu_structures.validate_assembly_graph(graph)

@@ -20,6 +20,17 @@ D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
 
 Use `--y-offset <meters>` for Y perturbations, for example `--y-offset 0.04`. The `v0.3_lite` Grid64 path validated both structures at `y=-5,-4,-3,-2,-1,+1,+2,+3,+4,+5cm`: `2-floor 10/10`, `3-floor 10/10`, and all final penetration checks were `0`. Details and video flags are in `jimu_lite/README.md`.
 
+Triangle second-layer demo preset:
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset single_room_triangle_roof `
+  --profile grid64_batch `
+  --render-mode none
+```
+
+This expands to the root `four_wall` structure with one floor, four first-layer square wall panels, four second-layer red triangle panels, two build layers, and four triangle refill inventory pieces. The active graspable triangle stays at the normal rear source slot while the far inventory visuals are consumed and refilled through the existing source-stack workflow.
+
 ## v0.1 Snapshot
 
 This repository contains the Jimu/RM75 fast-standard first-layer wall-building snapshot validated locally on May 20, 2026.
@@ -67,6 +78,7 @@ Required local assets/configs committed in this repo:
 
 - `red_jimu_tile_74x74x6p5.glb`
 - `red_jimu_tile_74x74x6p5.glb.coacd.ply`
+- `red_triangle_74x135x6p5.glb`
 - `RM75-B.curobo_with_tcp.urdf`
 - `rm75.yml`
 - `rm75_rough.yml`

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import gc
 import os
 import subprocess
 import sys
@@ -129,8 +130,10 @@ class RM75CuRoboPlanner:
         self._world = self._empty_world
         self._mesh_world_initialized = False
         self._disabled_collision_links: set[str] = set()
-        self._cuda_graph_batch_ik_solvers: dict[tuple[int, int], Any] = {}
+        self._cuda_graph_batch_ik_solvers: dict[tuple[Any, ...], Any] = {}
+        self._cuda_graph_batch_ik_context: tuple[Any, ...] = ()
         self._cuda_graph_batch_ik_disabled_reason: Optional[str] = None
+        self._native_session_id = 0
         self.ik_solver = self._build_ik_solver()
         self.motion_gen = self._build_motion_gen()
 
@@ -183,8 +186,9 @@ class RM75CuRoboPlanner:
         disabled_changed = disabled_before != set(self._disabled_collision_links)
         self._set_solver_world_collision_for_links(self.ik_solver, link_names, enabled=enabled)
         if disabled_changed:
-            for solver in list(self._cuda_graph_batch_ik_solvers.values()):
-                self._set_solver_world_collision_for_links(solver, link_names, enabled=enabled)
+            # CUDA graph IK solvers capture internal collision state.  Rebuild
+            # them after link-mask changes instead of mutating captured solvers.
+            self._invalidate_cuda_graph_batch_ik_solvers()
         return link_names
 
     @staticmethod
@@ -648,7 +652,8 @@ class RM75CuRoboPlanner:
         return buckets[-1]
 
     def _get_cuda_graph_batch_ik_solver(self, batch_size: int, num_seeds: int):
-        key = (int(batch_size), int(num_seeds))
+        context = tuple(getattr(self, "_cuda_graph_batch_ik_context", ()) or ())
+        key = (int(batch_size), int(num_seeds), context)
         solver = self._cuda_graph_batch_ik_solvers.get(key)
         if solver is not None:
             return solver
@@ -659,11 +664,20 @@ class RM75CuRoboPlanner:
         )
         self._apply_disabled_collision_links_to_solver(solver)
         self._cuda_graph_batch_ik_solvers[key] = solver
-        print(f"[curobo] created CUDA graph batch IK solver: batch={int(batch_size)}, seeds={int(num_seeds)}")
+        print(
+            f"[curobo] created CUDA graph batch IK solver: "
+            f"batch={int(batch_size)}, seeds={int(num_seeds)}, context={context}"
+        )
         return solver
 
     def _invalidate_cuda_graph_batch_ik_solvers(self) -> None:
         self._cuda_graph_batch_ik_solvers.clear()
+
+    def set_cuda_graph_batch_ik_context(self, context: Sequence[Any]) -> None:
+        new_context = tuple(context or ())
+        if new_context != tuple(getattr(self, "_cuda_graph_batch_ik_context", ()) or ()):
+            self._cuda_graph_batch_ik_context = new_context
+            self._invalidate_cuda_graph_batch_ik_solvers()
 
     def _update_cuda_graph_batch_ik_world(self, world) -> None:
         if not self._cuda_graph_batch_ik_solvers:
@@ -1328,6 +1342,57 @@ class RM75CuRoboPlanner:
 
     def set_world_from_cuboids(self, cuboids: Sequence[Mapping[str, Any]]) -> None:
         self.set_world_from_obstacles(cuboids=cuboids, meshes=())
+
+    def rebuild_native_session(
+        self,
+        *,
+        preserve_disabled_links: bool = True,
+        reset_cuda_graph_context: bool = True,
+    ) -> dict[str, Any]:
+        disabled_links = sorted(str(x) for x in set(getattr(self, "_disabled_collision_links", set()) or set()) if str(x))
+        previous_session_id = int(getattr(self, "_native_session_id", 0) or 0)
+        try:
+            self.motion_gen = None
+            self.ik_solver = None
+            gc.collect()
+            torch = self.mods.get("torch")
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        self._world = self._empty_world
+        self._mesh_world_initialized = False
+        self._disabled_collision_links = set()
+        self._cuda_graph_batch_ik_solvers.clear()
+        if reset_cuda_graph_context:
+            self._cuda_graph_batch_ik_context = ()
+        self._cuda_graph_batch_ik_disabled_reason = None
+        self._attached_object_active = False
+        self._native_session_id = previous_session_id + 1
+        self.ik_solver = self._build_ik_solver()
+        self.motion_gen = self._build_motion_gen()
+        reapplied_links: list[str] = []
+        if preserve_disabled_links and disabled_links:
+            reapplied_links = self.set_world_collision_for_links(disabled_links, enabled=False)
+        for attr_name, attr_value in (
+            ("_persistent_world_signature", None),
+            ("_jimu_last_world_cuboids_in_base", []),
+            ("_jimu_last_world_meshes_in_base", []),
+            ("_jimu_last_attach_payload_artifact", None),
+            ("_jimu_world_revision", 0),
+        ):
+            try:
+                setattr(self, attr_name, attr_value)
+            except Exception:
+                pass
+        return {
+            "previous_session_id": previous_session_id,
+            "native_session_id": int(self._native_session_id),
+            "preserved_disabled_links": disabled_links,
+            "reapplied_disabled_links": list(reapplied_links),
+            "reset_cuda_graph_context": bool(reset_cuda_graph_context),
+        }
 
     def set_world_from_obstacles(
         self,

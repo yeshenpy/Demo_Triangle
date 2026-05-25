@@ -20,6 +20,8 @@ from defaults import (
     SIM_VIDEO_FPS,
     SIM_VIDEO_INITIAL_FRAMES,
     LiteRunConfig,
+    TRIANGLE_ROOF_PRESET,
+    TRIANGLE_ROOF_TRIANGLE_REFILL_XY,
     default_run_name,
     default_video_path,
 )
@@ -54,6 +56,7 @@ def build_stable_command(config: LiteRunConfig) -> tuple[list[str], str, Path | 
         video_path = default_video_path(run_name)
 
     x, y = config.target_floor_xy
+    root_preset = "four_wall" if preset == TRIANGLE_ROOF_PRESET else preset
     cmd = [
         str(config.python),
         str(RUN_FOUR_WALL),
@@ -62,7 +65,7 @@ def build_stable_command(config: LiteRunConfig) -> tuple[list[str], str, Path | 
         "--run-name",
         run_name,
         "--structure-preset",
-        preset,
+        root_preset,
         "--target-floor-xy",
         f"{x:.6f}",
         f"{y:.6f}",
@@ -110,6 +113,26 @@ def build_stable_command(config: LiteRunConfig) -> tuple[list[str], str, Path | 
         "--no-jimu-pin-released-piece-to-goal",
         "--no-scripted-sim-fallback",
     ]
+    if preset == TRIANGLE_ROOF_PRESET:
+        cmd.extend(
+            [
+                "--jimu-build-layers",
+                "two",
+                "--jimu-second-layer-triangle-profile",
+                "--jimu-triangle-refill-slot-xy",
+                str(TRIANGLE_ROOF_TRIANGLE_REFILL_XY[0]),
+                str(TRIANGLE_ROOF_TRIANGLE_REFILL_XY[1]),
+                "--jimu-refill-inventory-count",
+                "4",
+                "--jimu-refill-inventory-cols",
+                "4",
+                "--jimu-triangle-fast-onepass",
+                "--jimu-triangle-fast-max-motiongen-chains",
+                "4",
+            ]
+        )
+        if bool(config.start_from_built_first_layer):
+            cmd.append("--jimu-start-from-built-first-layer")
     if profile == "stable":
         cmd.append("--jimu-fast-standard-profile")
     elif profile in {"grid16_batch", "grid32_batch", "grid64_batch"}:

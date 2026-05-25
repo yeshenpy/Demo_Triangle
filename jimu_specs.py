@@ -37,6 +37,14 @@ _ROOT = Path(__file__).resolve().parent
 _BUNDLED_JIMU_MESH = _ROOT / "red_jimu_tile_74x74x6p5.glb"
 _BUNDLED_JIMU_MESH_STR = str(_BUNDLED_JIMU_MESH) if _BUNDLED_JIMU_MESH.exists() else "~/Desktop/lerobot/FoundationPose/assets/red_jimu_cube.glb"
 _BUNDLED_JIMU_MESH_SCALE = 1.0 if _BUNDLED_JIMU_MESH.exists() else 0.1
+_BUNDLED_JIMU_TRIANGLE_MESH = _ROOT / "red_triangle_74x135x6p5.glb"
+_BUNDLED_JIMU_TRIANGLE_MESH_STR = (
+    str(_BUNDLED_JIMU_TRIANGLE_MESH)
+    if _BUNDLED_JIMU_TRIANGLE_MESH.exists()
+    else "~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb"
+)
+_BUNDLED_JIMU_TRIANGLE_MESH_SCALE = 1.0 if _BUNDLED_JIMU_TRIANGLE_MESH.exists() else None
+_BUNDLED_JIMU_TRIANGLE_LONGEST_AXIS_M = None if _BUNDLED_JIMU_TRIANGLE_MESH.exists() else 0.135
 
 
 OBJECT_SPECS: Dict[str, ObjectSpec] = {
@@ -194,37 +202,45 @@ OBJECT_SPECS: Dict[str, ObjectSpec] = {
     ),
     "red_triangle_front": ObjectSpec(
         name="red_triangle_front",
-        grounding_prompt="red triangle panel.",
-        mesh_file="~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb",
-        sim_asset_file="~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb",
-        real_longest_axis_m=0.12,
+        grounding_prompt="red isosceles triangle building panel front.",
+        mesh_file=_BUNDLED_JIMU_TRIANGLE_MESH_STR,
+        mesh_scale=_BUNDLED_JIMU_TRIANGLE_MESH_SCALE,
+        sim_asset_file=_BUNDLED_JIMU_TRIANGLE_MESH_STR,
+        sim_asset_scale=_BUNDLED_JIMU_TRIANGLE_MESH_SCALE,
+        real_longest_axis_m=_BUNDLED_JIMU_TRIANGLE_LONGEST_AXIS_M,
         fixed_goal_joints_deg=DEFAULT_FIXED_GOAL_JOINTS_DEG,
         grasp_mode="topdown_long_axis",
     ),
     "red_triangle_back": ObjectSpec(
         name="red_triangle_back",
-        grounding_prompt="red triangle panel.",
-        mesh_file="~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb",
-        sim_asset_file="~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb",
-        real_longest_axis_m=0.12,
+        grounding_prompt="red isosceles triangle building panel back.",
+        mesh_file=_BUNDLED_JIMU_TRIANGLE_MESH_STR,
+        mesh_scale=_BUNDLED_JIMU_TRIANGLE_MESH_SCALE,
+        sim_asset_file=_BUNDLED_JIMU_TRIANGLE_MESH_STR,
+        sim_asset_scale=_BUNDLED_JIMU_TRIANGLE_MESH_SCALE,
+        real_longest_axis_m=_BUNDLED_JIMU_TRIANGLE_LONGEST_AXIS_M,
         fixed_goal_joints_deg=DEFAULT_FIXED_GOAL_JOINTS_DEG,
         grasp_mode="topdown_long_axis",
     ),
     "red_triangle_left": ObjectSpec(
         name="red_triangle_left",
-        grounding_prompt="red triangle panel.",
-        mesh_file="~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb",
-        sim_asset_file="~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb",
-        real_longest_axis_m=0.12,
+        grounding_prompt="red isosceles triangle building panel left.",
+        mesh_file=_BUNDLED_JIMU_TRIANGLE_MESH_STR,
+        mesh_scale=_BUNDLED_JIMU_TRIANGLE_MESH_SCALE,
+        sim_asset_file=_BUNDLED_JIMU_TRIANGLE_MESH_STR,
+        sim_asset_scale=_BUNDLED_JIMU_TRIANGLE_MESH_SCALE,
+        real_longest_axis_m=_BUNDLED_JIMU_TRIANGLE_LONGEST_AXIS_M,
         fixed_goal_joints_deg=DEFAULT_FIXED_GOAL_JOINTS_DEG,
         grasp_mode="topdown_long_axis",
     ),
     "red_triangle_right": ObjectSpec(
         name="red_triangle_right",
-        grounding_prompt="red triangle panel.",
-        mesh_file="~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb",
-        sim_asset_file="~/Desktop/lerobot/pick_jiaobang/meshs/red_triangle.glb",
-        real_longest_axis_m=0.12,
+        grounding_prompt="red isosceles triangle building panel right.",
+        mesh_file=_BUNDLED_JIMU_TRIANGLE_MESH_STR,
+        mesh_scale=_BUNDLED_JIMU_TRIANGLE_MESH_SCALE,
+        sim_asset_file=_BUNDLED_JIMU_TRIANGLE_MESH_STR,
+        sim_asset_scale=_BUNDLED_JIMU_TRIANGLE_MESH_SCALE,
+        real_longest_axis_m=_BUNDLED_JIMU_TRIANGLE_LONGEST_AXIS_M,
         fixed_goal_joints_deg=DEFAULT_FIXED_GOAL_JOINTS_DEG,
         grasp_mode="topdown_long_axis",
     ),

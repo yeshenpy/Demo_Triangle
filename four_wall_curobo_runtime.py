@@ -5,22 +5,26 @@ import argparse
 import atexit
 import copy
 import gc
+import hashlib
 import json
 import time
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import traceback
 import types
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
+from curobo_utils import CuRoboPlanResult
 import targeted_runtime as targeted
 import targeted_curobo_runtime as curobo_wrapper
 
@@ -33,6 +37,1094 @@ _PROFILE_IK_BATCH_SIZE_HIST: Counter = Counter()
 _PROFILE_THREAD_LOCAL = threading.local()
 _CUROBO_GPU_LOCK = threading.RLock()
 _PREFETCH_PLANNER_CACHE_NAMESPACE = "next_cycle_prefetch"
+
+
+def _jimu_full_roof_robust_reliable_v12_enabled(args) -> bool:
+    return bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False))
+
+
+def _jimu_full_roof_robust_reliable_v11_enabled(args) -> bool:
+    return bool(getattr(args, "jimu_full_roof_robust_reliable_v11", False)) or _jimu_full_roof_robust_reliable_v12_enabled(args)
+
+
+def _jimu_stable_native_v15_enabled(args) -> bool:
+    return bool(getattr(args, "jimu_stable_native_v15_session_reset_before_triangle_transport", False))
+
+
+def _jimu_full_roof_robust_fast_v10_enabled(args) -> bool:
+    return bool(getattr(args, "jimu_full_roof_robust_fast_v10", False)) or _jimu_full_roof_robust_reliable_v11_enabled(args)
+
+
+def _native_stage_checkpoint_path(args) -> Path | None:
+    if not _jimu_full_roof_robust_fast_v10_enabled(args):
+        return None
+    raw_debug_dir = str(getattr(args, "debug_dir", "") or "").strip()
+    if not raw_debug_dir:
+        return None
+    return Path(raw_debug_dir).expanduser() / "native_stage_checkpoint.json"
+
+
+def _native_stage_asset_family(args, source_name: str | None = None) -> str:
+    source = curobo_wrapper.normalize_object_name(
+        source_name
+        or getattr(args, "_single_scene_active_object_name", None)
+        or getattr(args, "object_name", None)
+    )
+    try:
+        if _is_jimu_triangle_source(args, source):
+            return "triangle"
+    except Exception:
+        pass
+    try:
+        if source is not None and _is_jimu_wall_source_name(source):
+            return "square"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _native_stage_target_floor_xy(args) -> list[float]:
+    explicit = list(getattr(args, "target_floor_xy", []) or [])
+    if explicit:
+        try:
+            return [float(explicit[0]), float(explicit[1])]
+        except Exception:
+            return []
+    cached = getattr(args, "_jimu_checkpoint_target_floor_xy", None)
+    if cached is not None:
+        return list(cached or [])
+    resolved: list[float] = []
+    scene_path = str(getattr(args, "sam6d_fixed_scene_result_file", "") or "").strip()
+    if scene_path:
+        try:
+            payload = json.loads(Path(scene_path).read_text(encoding="utf-8"))
+            metadata = payload.get("metadata", {}) if isinstance(payload, dict) else {}
+            values = list(metadata.get("target_floor_xy", []) or [])
+            if len(values) >= 2:
+                resolved = [float(values[0]), float(values[1])]
+        except Exception:
+            resolved = []
+    try:
+        setattr(args, "_jimu_checkpoint_target_floor_xy", resolved)
+    except Exception:
+        pass
+    return resolved
+
+
+def _write_native_stage_checkpoint(args, stage: str, *, phase: str, **extra) -> None:
+    path = _native_stage_checkpoint_path(args)
+    if path is None:
+        return
+    source = curobo_wrapper.normalize_object_name(
+        extra.pop(
+            "source_role",
+            getattr(args, "_single_scene_active_object_name", None) or getattr(args, "object_name", None),
+        )
+    )
+    selected_obstacles = list(getattr(args, "selected_obstacle_object_names", []) or [])
+    payload = {
+        "timestamp_s": time.time(),
+        "stage": str(stage),
+        "phase": str(phase),
+        "cycle_index": int(getattr(args, "_single_scene_cycle_idx", 0) or 0),
+        "source_role": source,
+        "asset_family": _native_stage_asset_family(args, source),
+        "target_floor_xy": _native_stage_target_floor_xy(args),
+        "placed_obstacle_count": int(len(selected_obstacles)),
+        "selected_obstacle_names": [str(x) for x in selected_obstacles],
+        "fixed_batch_size": int(getattr(args, "fast_chain_cuda_graph_ik_fixed_batch_size", 0) or 0),
+        "relation_slot_count": int(getattr(args, "fast_chain_relation_ik_slots", 0) or 0),
+        "active_source_mesh_identity": str(getattr(args, "sim_asset_file", "") or getattr(args, "mesh_file", "") or ""),
+        "run_name": str(getattr(args, "run_name", "") or ""),
+    }
+    try:
+        payload["native_session_id"] = int(extra.get("native_session_id", 0) or 0)
+    except Exception:
+        pass
+    payload.update(extra)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        tmp_path.replace(path)
+    except Exception:
+        pass
+
+
+@contextmanager
+def _native_stage_checkpoint(args, stage: str, **extra):
+    _write_native_stage_checkpoint(args, stage, phase="enter", **extra)
+    try:
+        yield
+    finally:
+        _write_native_stage_checkpoint(args, stage, phase="exit", **extra)
+
+
+def _set_v10_cuda_graph_context(args, planner, *, candidate_count: int = 0) -> None:
+    if not _jimu_full_roof_robust_fast_v10_enabled(args):
+        return
+    setter = getattr(planner, "set_cuda_graph_batch_ik_context", None)
+    if not callable(setter):
+        return
+    source = curobo_wrapper.normalize_object_name(
+        getattr(args, "_single_scene_active_object_name", None) or getattr(args, "object_name", None)
+    )
+    selected_obstacles = list(getattr(args, "selected_obstacle_object_names", []) or [])
+    context = (
+        _native_stage_asset_family(args, source),
+        int(getattr(args, "fast_chain_cuda_graph_ik_fixed_batch_size", 0) or 0),
+        int(getattr(args, "fast_chain_relation_ik_slots", 0) or 0),
+        int(len(selected_obstacles)),
+        str(getattr(args, "sim_asset_file", "") or getattr(args, "mesh_file", "") or ""),
+        int(getattr(planner, "_jimu_world_revision", 0) or 0),
+    )
+    setter(context)
+
+
+def _stable_short_hash(value, *, length: int = 12) -> str:
+    try:
+        payload = json.dumps(value, ensure_ascii=True, sort_keys=True, default=str)
+    except Exception:
+        payload = repr(value)
+    return hashlib.sha1(payload.encode("utf-8", errors="replace")).hexdigest()[: max(int(length), 4)]
+
+
+def _json_safe_for_replay(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_for_replay(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_safe_for_replay(item) for key, item in value.items()}
+    try:
+        import torch
+
+        if torch.is_tensor(value):
+            return value.detach().cpu().numpy().tolist()
+    except Exception:
+        pass
+    return str(value)
+
+
+def _planner_pose_to_replay_dict(planner, pose_like) -> dict:
+    position, quaternion = planner._extract_pose_components(pose_like)
+    return {
+        "position": np.asarray(position, dtype=np.float32).reshape(3).tolist(),
+        "quaternion": np.asarray(quaternion, dtype=np.float32).reshape(4).tolist(),
+    }
+
+
+def _planner_view_obstacle_names(args) -> list[str]:
+    names = []
+    seen = set()
+    for raw_name in list(getattr(args, "selected_obstacle_object_names", []) or []):
+        name = str(raw_name)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _planner_view_active_mesh_identity(args) -> str:
+    return str(getattr(args, "sim_asset_file", "") or getattr(args, "mesh_file", "") or "")
+
+
+def _build_motiongen_planner_view_key(args, planner, disabled_links) -> tuple:
+    obstacle_names = _planner_view_obstacle_names(args)
+    disabled_tuple = tuple(sorted(str(x) for x in list(disabled_links or []) if str(x)))
+    return (
+        "stable_native_v13",
+        _native_stage_asset_family(args),
+        int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        _stable_short_hash(obstacle_names),
+        int(len(obstacle_names)),
+        disabled_tuple,
+        _stable_short_hash(_planner_view_active_mesh_identity(args)),
+        int(getattr(args, "fast_chain_cuda_graph_ik_fixed_batch_size", 0) or 0),
+        int(getattr(args, "fast_chain_relation_ik_slots", 0) or 0),
+    )
+
+
+def _motiongen_planner_view_checkpoint_fields(planner=None) -> dict:
+    fields = {}
+    if planner is not None:
+        key = getattr(planner, "_jimu_motiongen_planner_view_key", None)
+        if key is not None:
+            fields["planner_view_key"] = key
+        fields["motiongen_instance_id"] = id(getattr(planner, "motion_gen", None))
+        fields["world_revision"] = int(getattr(planner, "_jimu_world_revision", 0) or 0)
+        disabled = getattr(planner, "_jimu_fixed_disabled_world_collision_links", None)
+        if disabled is not None:
+            fields["disabled_links_tuple"] = tuple(sorted(str(x) for x in list(disabled or []) if str(x)))
+    labels = getattr(_PROFILE_THREAD_LOCAL, "native_selected_candidate_labels", None)
+    if labels is not None:
+        fields["selected_candidate_labels"] = list(labels or [])
+    return fields
+
+
+@contextmanager
+def _native_selected_candidate_labels(labels):
+    previous = getattr(_PROFILE_THREAD_LOCAL, "native_selected_candidate_labels", None)
+    _PROFILE_THREAD_LOCAL.native_selected_candidate_labels = list(labels or [])
+    try:
+        yield
+    finally:
+        if previous is None:
+            try:
+                delattr(_PROFILE_THREAD_LOCAL, "native_selected_candidate_labels")
+            except AttributeError:
+                pass
+        else:
+            _PROFILE_THREAD_LOCAL.native_selected_candidate_labels = previous
+
+
+def _planner_namespace_for_view_key(view_key: tuple) -> str:
+    return "stable_native_v13_" + _stable_short_hash(view_key, length=16)
+
+
+def _planner_namespace_for_hard_refresh_key(view_key: tuple) -> str:
+    return "stable_native_v14_hard_refresh_" + _stable_short_hash(view_key, length=16)
+
+
+def _get_or_create_curobo_planner_with_namespace(args, namespace: str):
+    previous_namespace = getattr(args, "_curobo_planner_cache_namespace", None)
+    args._curobo_planner_cache_namespace = str(namespace)
+    try:
+        with _CUROBO_GPU_LOCK:
+            return curobo_wrapper._get_or_create_curobo_planner(args)
+    finally:
+        if previous_namespace is None:
+            try:
+                delattr(args, "_curobo_planner_cache_namespace")
+            except Exception:
+                args._curobo_planner_cache_namespace = previous_namespace
+        else:
+            args._curobo_planner_cache_namespace = previous_namespace
+
+
+def _prepare_fixed_collision_mask_for_planner_view(args, planner, disabled_links, *, label: str, view_key: tuple) -> None:
+    normalized = _normalize_disabled_world_collision_links(planner, disabled_links)
+    disabled_tuple = tuple(sorted(str(x) for x in normalized if str(x)))
+    current_tuple = tuple(sorted(str(x) for x in list(getattr(planner, "_jimu_fixed_disabled_world_collision_links", ()) or ()) if str(x)))
+    if current_tuple == disabled_tuple:
+        return
+    if current_tuple and current_tuple != disabled_tuple:
+        raise RuntimeError(
+            f"planner view collision mask changed unexpectedly for {label}: "
+            f"{current_tuple} -> {disabled_tuple}"
+        )
+    setattr(planner, "_jimu_fixed_disabled_world_collision_links", disabled_tuple)
+    if not disabled_tuple:
+        return
+    _write_native_stage_checkpoint(
+        args,
+        "planner_view_link_mask_init",
+        phase="enter",
+        label=label,
+        disabled_links_tuple=disabled_tuple,
+        planner_view_key=view_key,
+        world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+    )
+    with _CUROBO_GPU_LOCK:
+        planner.set_world_collision_for_links(list(disabled_tuple), enabled=False)
+    if _jimu_full_roof_robust_fast_v10_enabled(args):
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        except Exception:
+            pass
+    _write_native_stage_checkpoint(
+        args,
+        "planner_view_link_mask_init",
+        phase="exit",
+        label=label,
+        disabled_links_tuple=disabled_tuple,
+        planner_view_key=view_key,
+        world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+    )
+
+
+def _should_use_stable_native_transport_planner_view(args, label: str) -> bool:
+    if not bool(getattr(args, "jimu_stable_native_v13_planner_view", False)):
+        return False
+    if not _jimu_full_roof_robust_reliable_v11_enabled(args):
+        return False
+    if _native_stage_asset_family(args) != "triangle":
+        return False
+    label_text = str(label or "").lower()
+    return "joint_transport_hover" in label_text
+
+
+def _should_use_stable_native_transport_hard_refresh(args, label: str) -> bool:
+    if not bool(getattr(args, "jimu_stable_native_v14_hard_refresh", False)):
+        return False
+    if not _jimu_full_roof_robust_reliable_v11_enabled(args):
+        return False
+    if _native_stage_asset_family(args) != "triangle":
+        return False
+    label_text = str(label or "").lower()
+    return "joint_transport_hover" in label_text
+
+
+def _should_use_stable_native_subprocess_motiongen(
+    args,
+    native_stage: str,
+    motiongen_api: str,
+    *,
+    candidate_count: int,
+) -> bool:
+    if not bool(getattr(args, "jimu_stable_native_v14_subprocess_motiongen", False)):
+        return False
+    if not _jimu_full_roof_robust_reliable_v11_enabled(args):
+        return False
+    if _native_stage_asset_family(args) != "triangle":
+        return False
+    if str(native_stage) != "joint_search_transport_hover":
+        return False
+    if str(motiongen_api) != "plan_batch_start_goal_pairs":
+        return False
+    cap = int(getattr(args, "jimu_stable_native_v14_subprocess_motiongen_max_candidates", 1) or 1)
+    return int(candidate_count) <= max(cap, 1)
+
+
+def _should_skip_pose_batch_after_q_goal_fail(args, label: str, candidate_count: int, q_goal_trials: int) -> bool:
+    if not bool(getattr(args, "jimu_stable_native_v14_skip_pose_batch_after_q_goal_fail", False)):
+        return False
+    if not _jimu_full_roof_robust_reliable_v11_enabled(args):
+        return False
+    if _native_stage_asset_family(args) != "triangle":
+        return False
+    if "joint_transport_hover" not in str(label or "").lower():
+        return False
+    cap = int(getattr(args, "jimu_stable_native_v14_skip_pose_batch_max_candidates", 1) or 1)
+    return int(candidate_count) <= max(cap, 1) and int(q_goal_trials) >= int(candidate_count)
+
+
+def _should_skip_tiny_triangle_transport_motiongen(args, label: str, candidate_count: int) -> bool:
+    if not bool(getattr(args, "jimu_stable_native_v14_skip_tiny_triangle_transport_motiongen", False)):
+        return False
+    if not _jimu_full_roof_robust_reliable_v11_enabled(args):
+        return False
+    if _native_stage_asset_family(args) != "triangle":
+        return False
+    if "joint_transport_hover" not in str(label or "").lower():
+        return False
+    cap = int(getattr(args, "jimu_stable_native_v14_skip_tiny_triangle_transport_motiongen_max_candidates", 1) or 1)
+    return int(candidate_count) <= max(cap, 1)
+
+
+def _should_use_stable_native_v15_session_reset(args, label: str) -> bool:
+    if not _jimu_stable_native_v15_enabled(args):
+        return False
+    if not _jimu_full_roof_robust_reliable_v11_enabled(args):
+        return False
+    if _native_stage_asset_family(args) != "triangle":
+        return False
+    return "joint_transport_hover" in str(label or "").lower()
+
+
+def _stable_native_v15_session_reset(
+    planner,
+    demo,
+    args,
+    *,
+    label: str,
+    include_active_object: bool,
+    include_table: bool,
+    exclude_object_names: set[str] | None,
+    disabled_world_collision_links: list[str] | None,
+):
+    if not _should_use_stable_native_v15_session_reset(args, label):
+        return planner
+    disabled_links = _normalize_disabled_world_collision_links(planner, disabled_world_collision_links)
+    previous_session_id = int(getattr(planner, "_native_session_id", 0) or 0)
+    reason = {
+        "asset_family": _native_stage_asset_family(args),
+        "label": str(label),
+        "world_revision": int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        "world_signature_hash": _stable_short_hash(getattr(planner, "_persistent_world_signature", None)),
+        "placed_obstacle_hash": _stable_short_hash(_planner_view_obstacle_names(args)),
+        "active_source_mesh_hash": _stable_short_hash(_planner_view_active_mesh_identity(args)),
+        "attached_payload_hash": _stable_short_hash(getattr(planner, "_jimu_last_attach_payload_artifact", None)),
+        "disabled_links_tuple": tuple(sorted(disabled_links)),
+    }
+    was_attached = bool(getattr(planner, "attached_object_active", False))
+    _write_native_stage_checkpoint(
+        args,
+        "native_session_reset",
+        phase="enter",
+        label=label,
+        session_reset_reason=reason,
+        native_session_id=previous_session_id,
+        disabled_links_tuple=tuple(sorted(disabled_links)),
+        motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+        world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+    )
+    rebuild = getattr(planner, "rebuild_native_session", None)
+    if not callable(rebuild):
+        _write_native_stage_checkpoint(
+            args,
+            "native_session_reset",
+            phase="unavailable",
+            label=label,
+            session_reset_reason=reason,
+        )
+        return planner
+    with _CUROBO_GPU_LOCK:
+        reset_payload = rebuild(preserve_disabled_links=False, reset_cuda_graph_context=True)
+        setattr(planner, "_jimu_motiongen_planner_view_key", ("stable_native_v15_session_reset", _stable_short_hash(reason)))
+        setattr(planner, "_jimu_motiongen_planner_view_namespace", "main")
+        setattr(planner, "_jimu_v15_session_reset_active", True)
+    _refresh_curobo_world(
+        planner,
+        demo,
+        args,
+        label=f"{label}_v15_session_reset",
+        include_active_object=include_active_object,
+        include_table=include_table,
+        exclude_object_names=exclude_object_names,
+    )
+    if disabled_links:
+        _set_world_collision_for_links(
+            planner,
+            disabled_links,
+            enabled=False,
+            label=f"{label}_v15_session_reset_mask",
+        )
+    if was_attached:
+        attached_ok = _attach_transport_payload_to_curobo(
+            planner,
+            demo,
+            args,
+            label=f"{label}_v15_session_reset_attach",
+        )
+        if not attached_ok or not getattr(planner, "attached_object_active", False):
+            _write_native_stage_checkpoint(
+                args,
+                "native_session_reset_attach",
+                phase="failed",
+                label=label,
+                session_reset_reason=reason,
+                native_session_id=int(getattr(planner, "_native_session_id", 0) or 0),
+                motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+                world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+            )
+    try:
+        _bump_profile_counter("v15_native_session_reset_count")
+        reasons = list(getattr(args, "_jimu_v15_native_session_reset_reasons", []) or [])
+        reasons.append(reason)
+        setattr(args, "_jimu_v15_native_session_reset_reasons", reasons)
+    except Exception:
+        pass
+    _write_native_stage_checkpoint(
+        args,
+        "native_session_reset",
+        phase="exit",
+        label=label,
+        session_reset_reason=reason,
+        reset_payload=reset_payload,
+        native_session_id=int(getattr(planner, "_native_session_id", 0) or 0),
+        disabled_links_tuple=tuple(sorted(disabled_links)),
+        motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+        world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+    )
+    return planner
+
+
+def _stable_native_transport_planner_view(
+    planner,
+    demo,
+    args,
+    *,
+    label: str,
+    include_active_object: bool,
+    include_table: bool,
+    exclude_object_names: set[str] | None,
+    disabled_world_collision_links: list[str] | None,
+):
+    if not _should_use_stable_native_transport_planner_view(args, label):
+        return planner
+    disabled_links = _normalize_disabled_world_collision_links(planner, disabled_world_collision_links)
+    view_key = _build_motiongen_planner_view_key(args, planner, disabled_links)
+    namespace = _planner_namespace_for_view_key(view_key)
+    view_planner = _get_or_create_curobo_planner_with_namespace(args, namespace)
+    setattr(view_planner, "_jimu_motiongen_planner_view_key", view_key)
+    setattr(view_planner, "_jimu_motiongen_planner_view_namespace", namespace)
+    _write_native_stage_checkpoint(
+        args,
+        "motiongen_planner_view",
+        phase="enter",
+        label=label,
+        planner_view_key=view_key,
+        disabled_links_tuple=tuple(sorted(disabled_links)),
+        motiongen_instance_id=id(getattr(view_planner, "motion_gen", None)),
+        world_revision=int(getattr(view_planner, "_jimu_world_revision", 0) or 0),
+        candidate_count=0,
+    )
+    _refresh_curobo_world(
+        view_planner,
+        demo,
+        args,
+        label=f"{label}_planner_view",
+        include_active_object=include_active_object,
+        include_table=include_table,
+        exclude_object_names=exclude_object_names,
+    )
+    _prepare_fixed_collision_mask_for_planner_view(
+        args,
+        view_planner,
+        disabled_links,
+        label=label,
+        view_key=view_key,
+    )
+    if getattr(planner, "attached_object_active", False):
+        attached_ok = _attach_transport_payload_to_curobo(
+            view_planner,
+            demo,
+            args,
+            label=f"{label}_planner_view_attach",
+        )
+        if not attached_ok or not getattr(view_planner, "attached_object_active", False):
+            _write_native_stage_checkpoint(
+                args,
+                "motiongen_planner_view_attach",
+                phase="failed",
+                label=label,
+                planner_view_key=view_key,
+                disabled_links_tuple=tuple(sorted(disabled_links)),
+                motiongen_instance_id=id(getattr(view_planner, "motion_gen", None)),
+                world_revision=int(getattr(view_planner, "_jimu_world_revision", 0) or 0),
+            )
+            return planner
+    _write_native_stage_checkpoint(
+        args,
+        "motiongen_planner_view",
+        phase="exit",
+        label=label,
+        planner_view_key=view_key,
+        disabled_links_tuple=tuple(sorted(disabled_links)),
+        motiongen_instance_id=id(getattr(view_planner, "motion_gen", None)),
+        world_revision=int(getattr(view_planner, "_jimu_world_revision", 0) or 0),
+        candidate_count=0,
+    )
+    _bump_profile_counter("v13_motiongen_planner_view_count")
+    return view_planner
+
+
+def _stable_native_transport_hard_refresh_planner(
+    planner,
+    demo,
+    args,
+    *,
+    label: str,
+    include_active_object: bool,
+    include_table: bool,
+    exclude_object_names: set[str] | None,
+    disabled_world_collision_links: list[str] | None,
+):
+    if not _should_use_stable_native_transport_hard_refresh(args, label):
+        return planner
+    disabled_links = _normalize_disabled_world_collision_links(planner, disabled_world_collision_links)
+    counter = int(getattr(args, "_stable_native_v14_hard_refresh_counter", 0) or 0) + 1
+    setattr(args, "_stable_native_v14_hard_refresh_counter", counter)
+    base_key = _build_motiongen_planner_view_key(args, planner, disabled_links)
+    refresh_key = ("stable_native_v14_hard_refresh", counter, base_key)
+    namespace = _planner_namespace_for_hard_refresh_key(refresh_key)
+    refresh_planner = _get_or_create_curobo_planner_with_namespace(args, namespace)
+    setattr(refresh_planner, "_jimu_motiongen_planner_view_key", refresh_key)
+    setattr(refresh_planner, "_jimu_motiongen_planner_view_namespace", namespace)
+    _write_native_stage_checkpoint(
+        args,
+        "motiongen_hard_refresh",
+        phase="enter",
+        label=label,
+        planner_view_key=refresh_key,
+        disabled_links_tuple=tuple(sorted(disabled_links)),
+        motiongen_instance_id=id(getattr(refresh_planner, "motion_gen", None)),
+        world_revision=int(getattr(refresh_planner, "_jimu_world_revision", 0) or 0),
+        candidate_count=0,
+    )
+    if getattr(refresh_planner, "attached_object_active", False):
+        refresh_planner.detach_object_from_robot()
+    _refresh_curobo_world(
+        refresh_planner,
+        demo,
+        args,
+        label=f"{label}_hard_refresh",
+        include_active_object=include_active_object,
+        include_table=include_table,
+        exclude_object_names=exclude_object_names,
+    )
+    _prepare_fixed_collision_mask_for_planner_view(
+        args,
+        refresh_planner,
+        disabled_links,
+        label=f"{label}_hard_refresh",
+        view_key=refresh_key,
+    )
+    if getattr(planner, "attached_object_active", False):
+        attached_ok = _attach_transport_payload_to_curobo(
+            refresh_planner,
+            demo,
+            args,
+            label=f"{label}_hard_refresh_attach",
+        )
+        if not attached_ok or not getattr(refresh_planner, "attached_object_active", False):
+            _write_native_stage_checkpoint(
+                args,
+                "motiongen_hard_refresh_attach",
+                phase="failed",
+                label=label,
+                planner_view_key=refresh_key,
+                disabled_links_tuple=tuple(sorted(disabled_links)),
+                motiongen_instance_id=id(getattr(refresh_planner, "motion_gen", None)),
+                world_revision=int(getattr(refresh_planner, "_jimu_world_revision", 0) or 0),
+            )
+            return planner
+    _write_native_stage_checkpoint(
+        args,
+        "motiongen_hard_refresh",
+        phase="exit",
+        label=label,
+        planner_view_key=refresh_key,
+        disabled_links_tuple=tuple(sorted(disabled_links)),
+        motiongen_instance_id=id(getattr(refresh_planner, "motion_gen", None)),
+        world_revision=int(getattr(refresh_planner, "_jimu_world_revision", 0) or 0),
+        candidate_count=0,
+    )
+    _bump_profile_counter("v14_motiongen_hard_refresh_count")
+    return refresh_planner
+
+
+def _motiongen_replay_dir(args) -> Path | None:
+    raw_debug_dir = str(getattr(args, "debug_dir", "") or "").strip()
+    if not raw_debug_dir:
+        return None
+    return Path(raw_debug_dir).expanduser() / "native_motiongen_replays"
+
+
+def _collision_world_replay_dir(args) -> Path | None:
+    raw_debug_dir = str(getattr(args, "debug_dir", "") or "").strip()
+    if not raw_debug_dir:
+        return None
+    return Path(raw_debug_dir).expanduser() / "native_collision_world_replays"
+
+
+def _should_capture_native_motiongen_replay(args, native_stage: str) -> bool:
+    if not _jimu_full_roof_robust_reliable_v11_enabled(args):
+        return False
+    if _native_stage_asset_family(args) != "triangle":
+        return False
+    return str(native_stage) == "joint_search_transport_hover"
+
+
+def _should_capture_collision_world_replay(args, label: str) -> bool:
+    if not _jimu_full_roof_robust_reliable_v11_enabled(args):
+        return False
+    if _native_stage_asset_family(args) != "triangle":
+        return False
+    label_text = str(label or "").lower()
+    return "joint_transport_hover" in label_text or "transport" in label_text
+
+
+def _planner_config_replay_payload(planner) -> dict:
+    cfg = getattr(planner, "config", None)
+    return {
+        "curobo_root": str(getattr(cfg, "curobo_root", "")),
+        "urdf": str(getattr(cfg, "urdf", "")),
+        "robot_cfg_path": None if getattr(cfg, "robot_cfg_path", None) is None else str(getattr(cfg, "robot_cfg_path")),
+        "ee_link": str(getattr(cfg, "ee_link", "gripper_tcp")),
+        "device": str(getattr(cfg, "device", "cuda:0")),
+        "torch_extensions_dir": str(getattr(cfg, "torch_extensions_dir", "")),
+        "cuda_arch_list": None if getattr(cfg, "cuda_arch_list", None) is None else str(getattr(cfg, "cuda_arch_list")),
+        "num_ik_seeds": int(getattr(cfg, "num_ik_seeds", 64)),
+        "num_trajopt_seeds": int(getattr(cfg, "num_trajopt_seeds", 1)),
+        "num_graph_seeds": int(getattr(cfg, "num_graph_seeds", 1)),
+        "interpolation_dt": float(getattr(cfg, "interpolation_dt", 0.02)),
+        "position_threshold": float(getattr(cfg, "position_threshold", 0.005)),
+        "rotation_threshold": float(getattr(cfg, "rotation_threshold", 0.05)),
+        "use_cuda_graph": bool(getattr(cfg, "use_cuda_graph", False)),
+        "self_collision_check": bool(getattr(cfg, "self_collision_check", True)),
+        "self_collision_opt": bool(getattr(cfg, "self_collision_opt", True)),
+        "collision_activation_distance": float(getattr(cfg, "collision_activation_distance", 0.02)),
+        "profile_motiongen_internal_ik": bool(getattr(cfg, "profile_motiongen_internal_ik", False)),
+    }
+
+
+def _copy_replay_config_file(path_text: str | None, out_dir: Path, label: str) -> str | None:
+    if path_text is None:
+        return None
+    try:
+        src = Path(str(path_text)).expanduser()
+        if not src.is_file():
+            return str(src)
+        asset_dir = out_dir / "assets"
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        digest = _stable_short_hash(str(src.resolve()) + str(src.stat().st_mtime_ns), length=8)
+        dst = asset_dir / f"{label}_{digest}{src.suffix}"
+        if not dst.exists():
+            shutil.copy2(src, dst)
+        return str(dst)
+    except Exception:
+        return str(path_text)
+
+
+def _materialize_planner_config_for_replay(config_payload: dict, out_dir: Path) -> dict:
+    payload = dict(config_payload)
+    original_urdf = payload.get("urdf")
+    original_robot_cfg = payload.get("robot_cfg_path")
+    payload["urdf"] = _copy_replay_config_file(original_urdf, out_dir, "robot")
+    payload["robot_cfg_path"] = _copy_replay_config_file(original_robot_cfg, out_dir, "robot_cfg")
+    try:
+        cfg_path = Path(str(payload.get("robot_cfg_path"))).expanduser()
+        urdf_path = Path(str(payload.get("urdf"))).expanduser()
+        if cfg_path.is_file() and urdf_path.is_file() and original_urdf:
+            text = cfg_path.read_text(encoding="utf-8")
+            replacements = {
+                str(original_urdf): str(urdf_path),
+                str(original_urdf).replace("\\", "/"): str(urdf_path).replace("\\", "/"),
+            }
+            for old, new in replacements.items():
+                text = text.replace(old, new)
+            cfg_path.write_text(text, encoding="utf-8")
+    except Exception:
+        pass
+    return payload
+
+
+def _replay_sequence(value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, tuple):
+        return list(value)
+    return [value]
+
+
+def _write_native_motiongen_replay_artifact(
+    planner,
+    args,
+    native_stage: str,
+    motiongen_api: str,
+    *,
+    start_qs=None,
+    goal_poses=None,
+    goal_qs=None,
+    call_kwargs: dict | None = None,
+) -> Path | None:
+    if args is None or not _should_capture_native_motiongen_replay(args, native_stage):
+        return None
+
+
+def _write_collision_world_replay_artifact(
+    planner,
+    args,
+    *,
+    label: str,
+    cuboids,
+    meshes,
+    cuboids_in_base,
+    meshes_in_base,
+    include_active_object: bool,
+    include_table: bool,
+    exclude_object_names,
+    world_signature,
+    world_changed: bool,
+) -> Path | None:
+    if args is None or not _should_capture_collision_world_replay(args, label):
+        return None
+    out_dir = _collision_world_replay_dir(args)
+    if out_dir is None:
+        return None
+    try:
+        counter = int(getattr(args, "_native_collision_world_replay_counter", 0) or 0) + 1
+        setattr(args, "_native_collision_world_replay_counter", counter)
+    except Exception:
+        counter = int(time.time() * 1000) % 1000000
+    source = curobo_wrapper.normalize_object_name(
+        getattr(args, "_single_scene_active_object_name", None) or getattr(args, "object_name", None)
+    )
+    cycle_index = int(getattr(args, "_single_scene_cycle_idx", 0) or 0)
+    obstacle_names = [str(x) for x in list(getattr(args, "selected_obstacle_object_names", []) or [])]
+    disabled_links = tuple(sorted(str(x) for x in list(getattr(planner, "_disabled_collision_links", set()) or set()) if str(x)))
+    payload = {
+        "schema_version": 1,
+        "created_at_s": time.time(),
+        "native_stage": "collision_world_update",
+        "label": str(label),
+        "cycle_index": cycle_index,
+        "source_role": source,
+        "asset_family": _native_stage_asset_family(args, source),
+        "target_floor_xy": _native_stage_target_floor_xy(args),
+        "selected_obstacle_names": obstacle_names,
+        "placed_obstacle_count": int(len(obstacle_names)),
+        "placed_obstacle_hash": _stable_short_hash(obstacle_names),
+        "active_source_mesh_identity": _planner_view_active_mesh_identity(args),
+        "include_active_object": bool(include_active_object),
+        "include_table": bool(include_table),
+        "exclude_object_names": sorted(str(x) for x in list(exclude_object_names or []) if str(x)),
+        "world_revision_before": int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        "world_changed": bool(world_changed),
+        "world_signature": _json_safe_for_replay(world_signature),
+        "planner_config": _materialize_planner_config_for_replay(
+            _planner_config_replay_payload(planner),
+            out_dir,
+        ),
+        "world": {
+            "cuboids": _json_safe_for_replay(cuboids),
+            "meshes": _json_safe_for_replay(meshes),
+            "cuboids_in_base": _json_safe_for_replay(cuboids_in_base),
+            "meshes_in_base": _json_safe_for_replay(meshes_in_base),
+            "signature": _json_safe_for_replay(world_signature),
+        },
+        "attached_payload": _json_safe_for_replay(getattr(planner, "_jimu_last_attach_payload_artifact", None)),
+        "attached_payload_hash": _stable_short_hash(getattr(planner, "_jimu_last_attach_payload_artifact", None)),
+        "disabled_links_tuple": disabled_links,
+        "fixed_batch_size": int(getattr(args, "fast_chain_cuda_graph_ik_fixed_batch_size", 0) or 0),
+        "relation_slot_count": int(getattr(args, "fast_chain_relation_ik_slots", 0) or 0),
+        "native_session_id": int(getattr(planner, "_native_session_id", 0) or 0),
+        "motiongen_instance_id": id(getattr(planner, "motion_gen", None)),
+    }
+    name_hash = _stable_short_hash(
+        {
+            "cycle": cycle_index,
+            "source": source,
+            "label": label,
+            "world_revision": payload["world_revision_before"],
+            "world_signature": world_signature,
+        },
+        length=8,
+    )
+    out_path = out_dir / f"world_{counter:04d}_{name_hash}.json"
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        tmp_path.replace(out_path)
+        setattr(args, "_native_collision_world_last_replay_artifact", str(out_path))
+        _write_native_stage_checkpoint(
+            args,
+            "native_collision_world_replay_capture",
+            phase="written",
+            label=label,
+            replay_artifact=str(out_path),
+            world_revision=int(payload["world_revision_before"]),
+            world_signature_hash=_stable_short_hash(world_signature),
+            native_session_id=int(payload["native_session_id"]),
+            motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+        )
+        return out_path
+    except Exception as exc:
+        try:
+            fail_path = out_dir / f"world_{counter:04d}_write_failed.json"
+            fail_path.write_text(
+                json.dumps(
+                    {
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "label": str(label),
+                        "out_path": str(out_path),
+                        "traceback_tail": traceback.format_exc()[-2000:],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    default=str,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        _write_native_stage_checkpoint(
+            args,
+            "native_collision_world_replay_capture",
+            phase="write_failed",
+            label=label,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return None
+    out_dir = _motiongen_replay_dir(args)
+    if out_dir is None:
+        return None
+    labels = list(getattr(_PROFILE_THREAD_LOCAL, "native_selected_candidate_labels", []) or [])
+    try:
+        counter = int(getattr(args, "_native_motiongen_replay_counter", 0) or 0) + 1
+        setattr(args, "_native_motiongen_replay_counter", counter)
+    except Exception:
+        counter = int(time.time() * 1000) % 1000000
+    source = curobo_wrapper.normalize_object_name(
+        getattr(args, "_single_scene_active_object_name", None) or getattr(args, "object_name", None)
+    )
+    cycle_index = int(getattr(args, "_single_scene_cycle_idx", 0) or 0)
+    api = str(motiongen_api)
+    name_hash = _stable_short_hash(
+        {
+            "cycle": cycle_index,
+            "source": source,
+            "api": api,
+            "labels": labels,
+            "world_revision": int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        },
+        length=8,
+    )
+    out_path = out_dir / f"replay_{counter:04d}_cycle{cycle_index:02d}_{source or 'unknown'}_{api}_{name_hash}.json"
+    planner_config_payload = _materialize_planner_config_for_replay(
+        _planner_config_replay_payload(planner),
+        out_dir,
+    )
+    start_q_items = _replay_sequence(start_qs)
+    goal_pose_items = _replay_sequence(goal_poses)
+    goal_q_items = _replay_sequence(goal_qs)
+    goal_pose_payload = []
+    for pose in goal_pose_items:
+        try:
+            goal_pose_payload.append(_planner_pose_to_replay_dict(planner, pose))
+        except Exception as exc:
+            goal_pose_payload.append({"error": f"{type(exc).__name__}: {exc}", "raw": _json_safe_for_replay(pose)})
+    payload = {
+        "schema_version": 1,
+        "created_at_s": time.time(),
+        "motiongen_api": api,
+        "native_stage": str(native_stage),
+        "cycle_index": cycle_index,
+        "source_role": source,
+        "asset_family": _native_stage_asset_family(args, source),
+        "target_floor_xy": _native_stage_target_floor_xy(args),
+        "candidate_labels": labels,
+        "candidate_count": int(max(len(start_q_items), len(goal_pose_payload), len(goal_q_items), len(labels))),
+        "selected_obstacle_names": [str(x) for x in list(getattr(args, "selected_obstacle_object_names", []) or [])],
+        "world_revision": int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        "planner_config": planner_config_payload,
+        "world": {
+            "cuboids_in_base": _json_safe_for_replay(getattr(planner, "_jimu_last_world_cuboids_in_base", []) or []),
+            "meshes_in_base": _json_safe_for_replay(getattr(planner, "_jimu_last_world_meshes_in_base", []) or []),
+            "signature": _json_safe_for_replay(getattr(planner, "_persistent_world_signature", None)),
+        },
+        "attached_payload": _json_safe_for_replay(getattr(planner, "_jimu_last_attach_payload_artifact", None)),
+        "disabled_links_tuple": tuple(sorted(str(x) for x in list(getattr(planner, "_disabled_collision_links", set()) or set()) if str(x))),
+        "motiongen_instance_id": id(getattr(planner, "motion_gen", None)),
+        "start_qs": _json_safe_for_replay(start_q_items),
+        "goal_poses": goal_pose_payload,
+        "goal_qs": _json_safe_for_replay(goal_q_items),
+        "call_kwargs": _json_safe_for_replay(call_kwargs or {}),
+    }
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        tmp_path.replace(out_path)
+        setattr(args, "_native_motiongen_last_replay_artifact", str(out_path))
+        _write_native_stage_checkpoint(
+            args,
+            "native_motiongen_replay_capture",
+            phase="written",
+            replay_artifact=str(out_path),
+            motiongen_api=api,
+            candidate_count=int(payload["candidate_count"]),
+            selected_candidate_labels=labels,
+            world_revision=int(payload["world_revision"]),
+            motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+        )
+        return out_path
+    except Exception as exc:
+        _write_native_stage_checkpoint(
+            args,
+            "native_motiongen_replay_capture",
+            phase="write_failed",
+            motiongen_api=api,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return None
+
+
+@contextmanager
+def _maybe_suppress_triangle_fast_solver_stdout(args, source_name: str | None):
+    if (
+        (
+            bool(getattr(args, "jimu_full_roof_robust_fast_v9", False))
+            or bool(getattr(args, "jimu_full_roof_robust_fast_v10", False))
+        )
+        and bool(getattr(args, "jimu_full_roof_disable_native_fd_stdout_suppression", True))
+    ):
+        yield
+        return
+    fast_full_roof = bool(getattr(args, "jimu_full_roof_fast_v7", False))
+    suppress = (
+        bool(getattr(args, "sim_motion_suppress_solver_stdout", False))
+        and
+        (fast_full_roof or _jimu_triangle_fast_onepass_enabled(args, source_name))
+        and str(getattr(args, "render_mode", "") or "").lower() != "human"
+        and not bool(getattr(args, "record_sim_motion_video", False))
+        and not bool(getattr(args, "jimu_triangle_diagnostic_broad_scan", False))
+    )
+    if not suppress:
+        yield
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_stdout = os.dup(1)
+    saved_stderr = os.dup(2)
+    try:
+        with open(os.devnull, "w", encoding="utf-8") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+            yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(saved_stdout, 1)
+        os.dup2(saved_stderr, 2)
+        os.close(saved_stdout)
+        os.close(saved_stderr)
+
+
+@contextmanager
+def _maybe_full_roof_fast_quiet_cycle_stdout(args, selected_name: str | None, cycle_idx: int):
+    quiet = (
+        bool(getattr(args, "jimu_full_roof_fast_v7", False))
+        and bool(getattr(args, "jimu_full_roof_fast_quiet_child_stdout", True))
+        and str(getattr(args, "render_mode", "") or "").lower() != "human"
+        and not bool(getattr(args, "record_sim_motion_video", False))
+    )
+    if not quiet:
+        yield
+        return
+    write_detail_log = bool(getattr(args, "jimu_full_roof_fast_write_detail_log", False))
+    if write_detail_log:
+        raw_debug_dir = str(getattr(args, "debug_dir", "") or "").strip()
+        detail_dir = Path(raw_debug_dir).expanduser() if raw_debug_dir else Path("D:/codex_media/jimu")
+        try:
+            detail_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            detail_dir = Path("D:/codex_media/jimu")
+            detail_dir.mkdir(parents=True, exist_ok=True)
+        detail_path = detail_dir / "full_roof_fast_v7_detail.log"
+        try:
+            setattr(args, "_jimu_full_roof_fast_detail_log", str(detail_path))
+        except Exception:
+            pass
+        print(f"[full-roof-fast-v7] cycle {cycle_idx} target={selected_name} detail log: {detail_path}")
+        with detail_path.open("a", encoding="utf-8", buffering=1) as detail_file:
+            detail_file.write(f"\n================ quiet cycle {cycle_idx}: {selected_name} ================\n")
+            with redirect_stdout(detail_file), redirect_stderr(detail_file):
+                yield
+        return
+    try:
+        setattr(args, "_jimu_full_roof_fast_detail_log", "")
+    except Exception:
+        pass
+    print(f"[full-roof-fast-v7] cycle {cycle_idx} target={selected_name} verbose stdout suppressed")
+    with open(os.devnull, "w", encoding="utf-8") as sink:
+        with redirect_stdout(sink):
+            yield
 _PROFILE_COUNTER_FIELDS = (
     "ik_batch_call_count",
     "ik_goal_count",
@@ -76,6 +1168,10 @@ def _jsonable(value):
 
 def _profile_enabled(args) -> bool:
     return bool(getattr(args, "planning_profile_enabled", True))
+
+
+def _profile_in_memory_only(args) -> bool:
+    return bool(getattr(args, "planning_profile_in_memory_only", False))
 
 
 def _bump_profile_counter(name: str, amount: int = 1) -> None:
@@ -122,10 +1218,16 @@ def _copy_last_candidate_counts_to_profile(prof: dict, planner) -> None:
         ("_last_candidate_count_in", "candidate_count_in"),
         ("_last_candidate_count_after_ik", "candidate_count_after_ik"),
         ("_last_candidate_count_motiongen", "candidate_count_motiongen"),
+        ("_last_transport_candidate_count_before_dedup", "transport_candidate_count_before_dedup"),
+        ("_last_transport_candidate_count_after_dedup", "transport_candidate_count_after_dedup"),
+        ("_last_transport_selected_rank", "selected_transport_rank"),
     ):
         value = getattr(planner, attr, None)
         if value is not None:
             prof[field] = int(value)
+    terms = getattr(planner, "_last_transport_selected_cheap_score_terms", None)
+    if isinstance(terms, dict):
+        prof["selected_transport_cheap_score_terms"] = dict(terms)
 
 
 def _status_indicates_timeout(status) -> bool:
@@ -149,8 +1251,25 @@ def _get_or_create_curobo_planner_serialized(args):
     # cuRobo CUDA graph capture is process-global enough that background planner
     # creation can trip over an active foreground capture. Keep GPU-facing cuRobo
     # entry points serialized; background work still runs during robot execution.
+    previous_namespace = getattr(args, "_curobo_planner_cache_namespace", None)
+    namespace_overridden = False
+    if _jimu_full_roof_robust_reliable_v12_enabled(args):
+        family = _native_stage_asset_family(args)
+        if family in {"square", "triangle"}:
+            args._curobo_planner_cache_namespace = f"robust_reliable_v12_{family}"
+            namespace_overridden = True
     with _CUROBO_GPU_LOCK:
-        return curobo_wrapper._get_or_create_curobo_planner(args)
+        planner = curobo_wrapper._get_or_create_curobo_planner(args)
+    if namespace_overridden:
+        setattr(planner, "_jimu_v12_planner_namespace", getattr(args, "_curobo_planner_cache_namespace", None))
+        if previous_namespace is None:
+            try:
+                delattr(args, "_curobo_planner_cache_namespace")
+            except Exception:
+                args._curobo_planner_cache_namespace = previous_namespace
+        else:
+            args._curobo_planner_cache_namespace = previous_namespace
+    return planner
 
 
 def _count_ik_batch_result_details(results) -> None:
@@ -192,24 +1311,337 @@ def _profile_solve_ik(planner, *args, **kwargs):
         return planner.solve_ik(*args, **kwargs)
 
 
-def _profile_fast_chain_solve_batch_start_goal_ik(args, planner, start_qs, goal_poses, *, num_seeds: int):
-    return _profile_solve_batch_start_goal_ik(
-        planner,
-        start_qs,
-        goal_poses,
-        num_seeds=int(num_seeds),
-        use_cuda_graph_batch=bool(getattr(args, "fast_chain_cuda_graph_ik", False)),
-        cuda_graph_batch_size=int(getattr(args, "fast_chain_cuda_graph_ik_max_batch_size", 128) or 0),
-        cuda_graph_fixed_batch_size=int(getattr(args, "fast_chain_cuda_graph_ik_fixed_batch_size", 16) or 0),
+def _detach_curobo_plan_result(result):
+    if result is None:
+        return result
+    try:
+        if getattr(result, "goal_joint", None) is not None:
+            result.goal_joint = np.asarray(result.goal_joint, dtype=np.float32).copy()
+    except Exception:
+        pass
+    try:
+        if getattr(result, "joint_path", None) is not None:
+            result.joint_path = np.asarray(result.joint_path, dtype=np.float32).copy()
+    except Exception:
+        pass
+    try:
+        result.debug = copy.deepcopy(getattr(result, "debug", {}) or {})
+    except Exception:
+        result.debug = dict(getattr(result, "debug", {}) or {})
+    try:
+        result.raw_result = None
+    except Exception:
+        pass
+    return result
+
+
+def _should_detach_native_motiongen_result(planner) -> bool:
+    if getattr(planner, "_jimu_motiongen_planner_view_key", None) is not None:
+        return True
+    if bool(getattr(planner, "_jimu_v15_session_reset_active", False)):
+        return True
+    return False
+
+
+def _cleanup_after_native_motiongen_if_needed(planner) -> None:
+    if not _should_detach_native_motiongen_result(planner):
+        return
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    try:
+        gc.collect()
+    except Exception:
+        pass
+
+
+def _result_summary_to_curobo_plan_result(summary: dict) -> CuRoboPlanResult:
+    q_path_payload = summary.get("joint_path")
+    q_path = None
+    goal_joint = None
+    if q_path_payload is not None:
+        try:
+            q_path = np.asarray(q_path_payload, dtype=np.float32)
+            if q_path.ndim == 1:
+                q_path = q_path.reshape(1, -1)
+            if q_path.shape[0] > 0:
+                goal_joint = np.asarray(q_path[-1], dtype=np.float32)
+        except Exception:
+            q_path = None
+            goal_joint = None
+    return CuRoboPlanResult(
+        success=bool(summary.get("success", False)),
+        status=str(summary.get("status", "")),
+        goal_joint=goal_joint,
+        joint_path=q_path,
+        solve_time=float(summary.get("solve_time", 0.0) or 0.0),
+        ik_time=float(summary.get("ik_time", 0.0) or 0.0),
+        trajopt_time=float(summary.get("trajopt_time", 0.0) or 0.0),
+        raw_result=None,
+        debug=dict(summary.get("debug", {}) or {}),
     )
+
+
+def _subprocess_failure_plan_results(status: str, count: int) -> list[CuRoboPlanResult]:
+    return [
+        CuRoboPlanResult(
+            success=False,
+            status=str(status),
+            raw_result=None,
+            debug={"v14_subprocess_motiongen": True},
+        )
+        for _ in range(max(int(count), 1))
+    ]
+
+
+def _run_native_motiongen_replay_subprocess(args, replay_path: Path, *, expected_count: int) -> list[CuRoboPlanResult]:
+    replay_path = replay_path.expanduser().resolve()
+    result_path = replay_path.with_name(replay_path.stem + "_result.json")
+    log_path = replay_path.with_name(replay_path.stem + "_subprocess.log")
+    task_path = Path(__file__).resolve().with_name("four_wall_task.py")
+    cmd = [
+        sys.executable,
+        "-B",
+        str(task_path),
+        "--jimu-replay-native-motiongen-case",
+        str(replay_path),
+    ]
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.setdefault("TEMP", "D:\\codex_tmp")
+    env.setdefault("TMP", "D:\\codex_tmp")
+    timeout_s = float(getattr(args, "jimu_stable_native_v14_subprocess_motiongen_timeout_s", 90.0) or 90.0)
+    _write_native_stage_checkpoint(
+        args,
+        "motiongen_subprocess_replay",
+        phase="enter",
+        replay_artifact=str(replay_path),
+        subprocess_log=str(log_path),
+        candidate_count=int(expected_count),
+    )
+    try:
+        with log_path.open("w", encoding="utf-8") as log_file:
+            completed = subprocess.run(
+                cmd,
+                cwd=str(Path(__file__).resolve().parent),
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+                timeout=timeout_s,
+            )
+    except subprocess.TimeoutExpired:
+        _write_native_stage_checkpoint(
+            args,
+            "motiongen_subprocess_replay",
+            phase="timeout",
+            replay_artifact=str(replay_path),
+            subprocess_log=str(log_path),
+            timeout_s=float(timeout_s),
+        )
+        _bump_profile_counter("v14_subprocess_motiongen_timeout")
+        return _subprocess_failure_plan_results("V14_SUBPROCESS_MOTIONGEN_TIMEOUT", expected_count)
+    except Exception as exc:
+        _write_native_stage_checkpoint(
+            args,
+            "motiongen_subprocess_replay",
+            phase="failed",
+            replay_artifact=str(replay_path),
+            subprocess_log=str(log_path),
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        _bump_profile_counter("v14_subprocess_motiongen_launch_failure")
+        return _subprocess_failure_plan_results("V14_SUBPROCESS_MOTIONGEN_LAUNCH_FAILURE", expected_count)
+    if int(completed.returncode) == 3221225477:
+        _write_native_stage_checkpoint(
+            args,
+            "motiongen_subprocess_replay",
+            phase="native_crash",
+            replay_artifact=str(replay_path),
+            subprocess_log=str(log_path),
+            returncode=int(completed.returncode),
+        )
+        _bump_profile_counter("v14_subprocess_motiongen_native_crash")
+        return _subprocess_failure_plan_results("V14_SUBPROCESS_NATIVE_CUROBO_CRASH", expected_count)
+    try:
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+        summaries = list(payload.get("results", []) or [])
+        results = [_result_summary_to_curobo_plan_result(item) for item in summaries]
+        if not results:
+            results = _subprocess_failure_plan_results(str(payload.get("classification", "V14_SUBPROCESS_NO_RESULT")), expected_count)
+        while len(results) < int(expected_count):
+            results.append(CuRoboPlanResult(success=False, status="V14_SUBPROCESS_MISSING_RESULT"))
+        _write_native_stage_checkpoint(
+            args,
+            "motiongen_subprocess_replay",
+            phase="exit",
+            replay_artifact=str(replay_path),
+            subprocess_log=str(log_path),
+            result_path=str(result_path),
+            returncode=int(completed.returncode),
+            classification=str(payload.get("classification", "")),
+            candidate_count=int(expected_count),
+        )
+        _bump_profile_counter("v14_subprocess_motiongen_count")
+        return results[: int(expected_count)]
+    except Exception as exc:
+        _write_native_stage_checkpoint(
+            args,
+            "motiongen_subprocess_replay",
+            phase="result_read_failed",
+            replay_artifact=str(replay_path),
+            subprocess_log=str(log_path),
+            result_path=str(result_path),
+            returncode=int(completed.returncode),
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        _bump_profile_counter("v14_subprocess_motiongen_result_read_failure")
+        return _subprocess_failure_plan_results("V14_SUBPROCESS_RESULT_READ_FAILURE", expected_count)
+
+
+def _profile_fast_chain_solve_batch_start_goal_ik(args, planner, start_qs, goal_poses, *, num_seeds: int):
+    try:
+        candidate_count = len(goal_poses or [])
+    except TypeError:
+        candidate_count = 0
+    _set_v10_cuda_graph_context(args, planner, candidate_count=int(candidate_count))
+    use_cuda_graph_batch = bool(getattr(args, "fast_chain_cuda_graph_ik", False))
+    if (
+        use_cuda_graph_batch
+        and _jimu_full_roof_robust_reliable_v12_enabled(args)
+        and _native_stage_asset_family(args) == "triangle"
+    ):
+        use_cuda_graph_batch = False
+        _bump_profile_counter("v12_triangle_cuda_graph_ik_bypass")
+    use_sequential_triangle_ik = (
+        _jimu_full_roof_robust_reliable_v12_enabled(args)
+        and _native_stage_asset_family(args) == "triangle"
+    )
+    checkpoint_fields = dict(
+        candidate_count=int(candidate_count),
+        num_seeds=int(num_seeds),
+        use_cuda_graph_batch=bool(use_cuda_graph_batch),
+        requested_cuda_graph_batch=bool(getattr(args, "fast_chain_cuda_graph_ik", False)),
+        use_sequential_ik=bool(use_sequential_triangle_ik),
+    )
+    _write_native_stage_checkpoint(
+        args,
+        "sequential_ik_no_batch" if use_sequential_triangle_ik else ("cuda_graph_ik_batch" if use_cuda_graph_batch else "batch_ik_no_cuda_graph"),
+        phase="enter",
+        **checkpoint_fields,
+    )
+    try:
+        if use_sequential_triangle_ik:
+            _bump_profile_counter("v12_triangle_sequential_ik_batches")
+            results = []
+            for seq_index, (start_q, goal_pose) in enumerate(zip(list(start_qs or []), list(goal_poses or []))):
+                _write_native_stage_checkpoint(
+                    args,
+                    "sequential_ik_single",
+                    phase="enter",
+                    sequential_index=int(seq_index),
+                    **checkpoint_fields,
+                )
+                single_result = _profile_solve_ik(
+                    planner,
+                    start_q,
+                    goal_pose,
+                    num_seeds=int(num_seeds),
+                )
+                single_result = _detach_curobo_plan_result(single_result)
+                results.append(single_result)
+                _write_native_stage_checkpoint(
+                    args,
+                    "sequential_ik_single",
+                    phase="exit",
+                    sequential_index=int(seq_index),
+                    success=bool(getattr(single_result, "success", False)),
+                    status=str(getattr(single_result, "status", "")),
+                    **checkpoint_fields,
+                )
+        else:
+            results = _profile_solve_batch_start_goal_ik(
+                planner,
+                start_qs,
+                goal_poses,
+                num_seeds=int(num_seeds),
+                use_cuda_graph_batch=bool(use_cuda_graph_batch),
+                cuda_graph_batch_size=int(getattr(args, "fast_chain_cuda_graph_ik_max_batch_size", 128) or 0),
+                cuda_graph_fixed_batch_size=int(getattr(args, "fast_chain_cuda_graph_ik_fixed_batch_size", 16) or 0),
+            )
+            if _jimu_full_roof_robust_reliable_v12_enabled(args) and _native_stage_asset_family(args) == "triangle":
+                results = [_detach_curobo_plan_result(result) for result in list(results or [])]
+        _write_native_stage_checkpoint(
+            args,
+            "sequential_ik_no_batch" if use_sequential_triangle_ik else ("cuda_graph_ik_batch" if use_cuda_graph_batch else "batch_ik_no_cuda_graph"),
+            phase="post_solve",
+            **checkpoint_fields,
+        )
+        if _jimu_full_roof_robust_fast_v10_enabled(args):
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            except Exception as exc:
+                _write_native_stage_checkpoint(
+                    args,
+                    "cuda_graph_ik_batch",
+                    phase="post_sync_error",
+                    error=f"{type(exc).__name__}: {exc}",
+                    **checkpoint_fields,
+                )
+                raise
+        _write_native_stage_checkpoint(
+            args,
+            "sequential_ik_no_batch" if use_sequential_triangle_ik else ("cuda_graph_ik_batch" if use_cuda_graph_batch else "batch_ik_no_cuda_graph"),
+            phase="post_sync",
+            **checkpoint_fields,
+        )
+        return results
+    finally:
+        _write_native_stage_checkpoint(
+            args,
+            "sequential_ik_no_batch" if use_sequential_triangle_ik else ("cuda_graph_ik_batch" if use_cuda_graph_batch else "batch_ik_no_cuda_graph"),
+            phase="exit",
+            **checkpoint_fields,
+        )
 
 
 def _profile_plan_to_pose(planner, *args, **kwargs):
     _bump_profile_counter("motiongen_call_count")
     if _graph_enabled_from_kwargs(kwargs):
         _bump_profile_counter("graph_call_count")
-    with _CUROBO_GPU_LOCK:
-        result = planner.plan_to_pose(*args, **kwargs)
+    native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_to_pose")
+    _write_native_motiongen_replay_artifact(
+        planner,
+        native_args,
+        native_stage,
+        "plan_to_pose",
+        start_qs=[args[0]] if len(args) > 0 else [],
+        goal_poses=[args[1]] if len(args) > 1 else [],
+        call_kwargs=kwargs,
+    )
+    with _native_stage_checkpoint(
+        native_args,
+        native_stage,
+        motiongen_api="plan_to_pose",
+        **_motiongen_planner_view_checkpoint_fields(planner),
+    ):
+        with _CUROBO_GPU_LOCK:
+            result = planner.plan_to_pose(*args, **kwargs)
+        if _should_detach_native_motiongen_result(planner):
+            result = _detach_curobo_plan_result(result)
+            _cleanup_after_native_motiongen_if_needed(planner)
+    if _should_detach_native_motiongen_result(planner):
+        result = _detach_curobo_plan_result(result)
     _count_motiongen_result(result)
     return result
 
@@ -223,8 +1655,30 @@ def _profile_plan_constrained_linear_to_pose(planner, *args, **kwargs):
     short constrained-line primitives on the selected pair.
     """
     _bump_profile_counter("constrained_linear_call_count")
-    with _CUROBO_GPU_LOCK:
-        result = planner.plan_to_pose(*args, **kwargs)
+    native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_constrained_linear_to_pose")
+    _write_native_motiongen_replay_artifact(
+        planner,
+        native_args,
+        native_stage,
+        "plan_constrained_linear_to_pose",
+        start_qs=[args[0]] if len(args) > 0 else [],
+        goal_poses=[args[1]] if len(args) > 1 else [],
+        call_kwargs=kwargs,
+    )
+    with _native_stage_checkpoint(
+        native_args,
+        native_stage,
+        motiongen_api="plan_constrained_linear_to_pose",
+        **_motiongen_planner_view_checkpoint_fields(planner),
+    ):
+        with _CUROBO_GPU_LOCK:
+            result = planner.plan_to_pose(*args, **kwargs)
+        if _should_detach_native_motiongen_result(planner):
+            result = _detach_curobo_plan_result(result)
+            _cleanup_after_native_motiongen_if_needed(planner)
+    if _should_detach_native_motiongen_result(planner):
+        result = _detach_curobo_plan_result(result)
     _count_motiongen_result(result)
     return result
 
@@ -233,8 +1687,30 @@ def _profile_plan_to_joint_state(planner, *args, **kwargs):
     _bump_profile_counter("motiongen_call_count")
     if _graph_enabled_from_kwargs(kwargs):
         _bump_profile_counter("graph_call_count")
-    with _CUROBO_GPU_LOCK:
-        result = planner.plan_to_joint_state(*args, **kwargs)
+    native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_to_joint_state")
+    _write_native_motiongen_replay_artifact(
+        planner,
+        native_args,
+        native_stage,
+        "plan_to_joint_state",
+        start_qs=[args[0]] if len(args) > 0 else [],
+        goal_qs=[args[1]] if len(args) > 1 else [],
+        call_kwargs=kwargs,
+    )
+    with _native_stage_checkpoint(
+        native_args,
+        native_stage,
+        motiongen_api="plan_to_joint_state",
+        **_motiongen_planner_view_checkpoint_fields(planner),
+    ):
+        with _CUROBO_GPU_LOCK:
+            result = planner.plan_to_joint_state(*args, **kwargs)
+        if _should_detach_native_motiongen_result(planner):
+            result = _detach_curobo_plan_result(result)
+            _cleanup_after_native_motiongen_if_needed(planner)
+    if _should_detach_native_motiongen_result(planner):
+        result = _detach_curobo_plan_result(result)
     _count_motiongen_result(result)
     return result
 
@@ -243,8 +1719,30 @@ def _profile_plan_goalset_to_poses(planner, *args, **kwargs):
     _bump_profile_counter("motiongen_call_count")
     if _graph_enabled_from_kwargs(kwargs):
         _bump_profile_counter("graph_call_count")
-    with _CUROBO_GPU_LOCK:
-        result = planner.plan_goalset_to_poses(*args, **kwargs)
+    native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_goalset_to_poses")
+    _write_native_motiongen_replay_artifact(
+        planner,
+        native_args,
+        native_stage,
+        "plan_goalset_to_poses",
+        start_qs=[args[0]] if len(args) > 0 else [],
+        goal_poses=args[1] if len(args) > 1 else [],
+        call_kwargs=kwargs,
+    )
+    with _native_stage_checkpoint(
+        native_args,
+        native_stage,
+        motiongen_api="plan_goalset_to_poses",
+        **_motiongen_planner_view_checkpoint_fields(planner),
+    ):
+        with _CUROBO_GPU_LOCK:
+            result = planner.plan_goalset_to_poses(*args, **kwargs)
+        if _should_detach_native_motiongen_result(planner):
+            result = _detach_curobo_plan_result(result)
+            _cleanup_after_native_motiongen_if_needed(planner)
+    if _should_detach_native_motiongen_result(planner):
+        result = _detach_curobo_plan_result(result)
     _count_motiongen_result(result)
     return result
 
@@ -253,8 +1751,30 @@ def _profile_plan_batch_to_poses(planner, *args, **kwargs):
     _bump_profile_counter("motiongen_call_count")
     if _graph_enabled_from_kwargs(kwargs):
         _bump_profile_counter("graph_call_count")
-    with _CUROBO_GPU_LOCK:
-        results = planner.plan_batch_to_poses(*args, **kwargs)
+    native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_batch_to_poses")
+    _write_native_motiongen_replay_artifact(
+        planner,
+        native_args,
+        native_stage,
+        "plan_batch_to_poses",
+        start_qs=[args[0]] if len(args) > 0 else [],
+        goal_poses=args[1] if len(args) > 1 else [],
+        call_kwargs=kwargs,
+    )
+    with _native_stage_checkpoint(
+        native_args,
+        native_stage,
+        motiongen_api="plan_batch_to_poses",
+        **_motiongen_planner_view_checkpoint_fields(planner),
+    ):
+        with _CUROBO_GPU_LOCK:
+            results = planner.plan_batch_to_poses(*args, **kwargs)
+        if _should_detach_native_motiongen_result(planner):
+            results = [_detach_curobo_plan_result(result) for result in list(results or [])]
+            _cleanup_after_native_motiongen_if_needed(planner)
+    if _should_detach_native_motiongen_result(planner):
+        results = [_detach_curobo_plan_result(result) for result in list(results or [])]
     for result in list(results or []):
         _count_motiongen_result(result)
     return results
@@ -264,8 +1784,49 @@ def _profile_plan_batch_start_goal_pairs(planner, *args, **kwargs):
     _bump_profile_counter("motiongen_call_count")
     if _graph_enabled_from_kwargs(kwargs):
         _bump_profile_counter("graph_call_count")
-    with _CUROBO_GPU_LOCK:
-        results = planner.plan_batch_start_goal_pairs(*args, **kwargs)
+    native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_batch_start_goal_pairs")
+    replay_artifact = _write_native_motiongen_replay_artifact(
+        planner,
+        native_args,
+        native_stage,
+        "plan_batch_start_goal_pairs",
+        start_qs=args[0] if len(args) > 0 else [],
+        goal_poses=args[1] if len(args) > 1 else [],
+        call_kwargs=kwargs,
+    )
+    try:
+        candidate_count = len(args[1] if len(args) > 1 else kwargs.get("goal_poses", []) or [])
+    except Exception:
+        candidate_count = 0
+    if (
+        replay_artifact is not None
+        and _should_use_stable_native_subprocess_motiongen(
+            native_args,
+            native_stage,
+            "plan_batch_start_goal_pairs",
+            candidate_count=int(candidate_count),
+        )
+    ):
+        return _run_native_motiongen_replay_subprocess(
+            native_args,
+            replay_artifact,
+            expected_count=int(candidate_count),
+        )
+    with _native_stage_checkpoint(
+        native_args,
+        native_stage,
+        motiongen_api="plan_batch_start_goal_pairs",
+        candidate_count=int(candidate_count),
+        **_motiongen_planner_view_checkpoint_fields(planner),
+    ):
+        with _CUROBO_GPU_LOCK:
+            results = planner.plan_batch_start_goal_pairs(*args, **kwargs)
+        if _should_detach_native_motiongen_result(planner):
+            results = [_detach_curobo_plan_result(result) for result in list(results or [])]
+            _cleanup_after_native_motiongen_if_needed(planner)
+    if _should_detach_native_motiongen_result(planner):
+        results = [_detach_curobo_plan_result(result) for result in list(results or [])]
     for result in list(results or []):
         _count_motiongen_result(result)
     return results
@@ -354,6 +1915,8 @@ def _ensure_profile(args) -> None:
     global _PROFILE_PATH, _PROFILE_REGISTERED
     if not _profile_enabled(args):
         return
+    if _profile_in_memory_only(args):
+        return
     if _PROFILE_PATH is None:
         _PROFILE_PATH = _profile_path(args)
         if _PROFILE_PATH.parent != Path("."):
@@ -429,6 +1992,17 @@ def _jimu_wall_success_cache_key(args, source_name: str | None = None) -> str | 
         axis = "x" if side in {"left", "right"} else "y"
         return f"exterior_{axis}_{side}_l{level}_{approach}"
     return f"wall_l{level}_{approach}"
+
+
+def _jimu_square_wall_xy_robust_v1_enabled(args, source_name: str | None = None) -> bool:
+    source = curobo_wrapper.normalize_object_name(source_name or getattr(args, "object_name", None))
+    if not bool(getattr(args, "jimu_square_wall_xy_robust_v1", False)):
+        return False
+    if source is None or not _is_jimu_wall_source_name(source):
+        return False
+    if _is_jimu_triangle_source(args, source):
+        return False
+    return True
 
 
 def _jimu_wall_success_cache(args) -> dict | None:
@@ -630,9 +2204,13 @@ def _transport_candidate_dedup_key(args, candidate: dict) -> tuple:
     )
 
 
+def _transport_candidate_dedup_enabled(args) -> bool:
+    return bool(getattr(args, "jimu_dedup_transport_candidates", False))
+
+
 def _dedup_transport_candidates(args, candidates, *, context: str, prof: dict | None = None):
     items = list(candidates or [])
-    if not bool(getattr(args, "jimu_dedup_transport_candidates", False)) or len(items) <= 1:
+    if not _transport_candidate_dedup_enabled(args) or len(items) <= 1:
         if prof is not None:
             prof["candidate_count_before_dedup"] = len(items)
             prof["candidate_count_after_dedup"] = len(items)
@@ -661,6 +2239,191 @@ def _dedup_transport_candidates(args, candidates, *, context: str, prof: dict | 
     return deduped
 
 
+def _safe_candidate_pose_position(candidate: dict, *keys: str) -> np.ndarray | None:
+    for key in keys:
+        pose = candidate.get(key)
+        if pose is None:
+            continue
+        try:
+            return np.asarray(targeted.base.flatten_np(pose.p)[:3], dtype=np.float64).reshape(3)
+        except Exception:
+            try:
+                return np.asarray(_get_pose_position(pose), dtype=np.float64).reshape(3)
+            except Exception:
+                continue
+    return None
+
+
+def _candidate_pose_distance_m(candidate: dict, a_keys: tuple[str, ...], b_keys: tuple[str, ...]) -> float:
+    a = _safe_candidate_pose_position(candidate, *a_keys)
+    b = _safe_candidate_pose_position(candidate, *b_keys)
+    if a is None or b is None:
+        return 0.0
+    value = float(np.linalg.norm(a - b))
+    return value if np.isfinite(value) else 0.0
+
+
+def _candidate_joint_delta_norm(candidate: dict) -> float:
+    start_q = _q7_or_none(candidate.get("start_q"))
+    if start_q is None:
+        return 99.0
+    q_goal = _candidate_reusable_prefilter_q(candidate, start_q=start_q)
+    if q_goal is None:
+        return 99.0
+    value = float(np.linalg.norm(np.asarray(q_goal, dtype=np.float64).reshape(-1)[:7] - start_q))
+    return value if np.isfinite(value) else 99.0
+
+
+def _candidate_numeric_term(candidate: dict, keys: tuple[str, ...], default: float = 0.0) -> float:
+    for key in keys:
+        value = candidate.get(key)
+        if value is None:
+            continue
+        try:
+            f_value = float(value)
+        except Exception:
+            continue
+        if np.isfinite(f_value):
+            return f_value
+    return float(default)
+
+
+def _transport_family_priority(candidate: dict) -> int:
+    mode = str(candidate.get("jimu_approach_mode", candidate.get("place_mode", "")) or "").lower()
+    label = " ".join(str(candidate.get(key, "") or "") for key in ("variant_label", "label")).lower()
+    text = f"{mode} {label}"
+    if "horizontal" in text or "outside_approach" in text or "outside_path" in text or "outside-in" in text:
+        return 0
+    if "oblique" in text or "tilt" in text:
+        return 1
+    if "topdown" in text or "vertical" in text or "drop_place" in text:
+        return 2
+    return 1
+
+
+def _transport_candidate_cheap_score_terms(args, candidate: dict) -> dict[str, float | int]:
+    cached = candidate.get("_transport_cheap_score_terms")
+    if isinstance(cached, dict):
+        return cached
+    q_goal_joint_delta = _candidate_joint_delta_norm(candidate)
+    pre_place_distance_m = _candidate_pose_distance_m(
+        candidate,
+        ("pre_place_pose", "hover_pose", "pose"),
+        ("place_pose", "release_pose"),
+    )
+    transport_pose_distance_m = _candidate_pose_distance_m(
+        candidate,
+        ("pose", "hover_pose", "pre_place_pose"),
+        ("release_pose", "place_pose"),
+    )
+    place_z_delta_m = 0.0
+    pre_place_p = _safe_candidate_pose_position(candidate, "pre_place_pose", "hover_pose", "pose")
+    place_p = _safe_candidate_pose_position(candidate, "place_pose", "release_pose")
+    if pre_place_p is not None and place_p is not None:
+        place_z_delta_m = float(abs(pre_place_p[2] - place_p[2]))
+    release_pos_err_m = _candidate_numeric_term(
+        candidate,
+        ("release_pos_err_m", "release_position_error_m", "_prefilter_ik_pos_error"),
+        0.0,
+    )
+    release_rot_err_deg = _candidate_numeric_term(
+        candidate,
+        ("release_rot_err_deg", "release_rotation_error_deg"),
+        0.0,
+    )
+    release_margin_m = max(0.0, float(getattr(args, "jimu_release_pos_tol_m", 0.005) or 0.005) - release_pos_err_m)
+    release_margin_deg = max(
+        0.0,
+        float(getattr(args, "jimu_release_rot_tol_deg", 5.0) or 5.0) - release_rot_err_deg,
+    )
+    held_sweep_risk = _candidate_numeric_term(
+        candidate,
+        (
+            "held_sweep_risk",
+            "triangle_held_sweep_risk",
+            "held_piece_sweep_risk",
+            "place_clearance_penalty",
+            "clearance_penalty",
+        ),
+        0.0,
+    )
+    clearance_path_estimate_m = _candidate_numeric_term(
+        candidate,
+        ("post_place_clearance_path_len_m", "clearance_path_len_m", "clearance_distance_m"),
+        pre_place_distance_m,
+    )
+    terms: dict[str, float | int] = {
+        "family_priority": int(_transport_family_priority(candidate)),
+        "q_goal_joint_delta": round(float(q_goal_joint_delta), 6),
+        "pre_place_distance_m": round(float(pre_place_distance_m), 6),
+        "transport_pose_distance_m": round(float(transport_pose_distance_m), 6),
+        "place_z_delta_m": round(float(place_z_delta_m), 6),
+        "release_pos_err_m": round(float(release_pos_err_m), 6),
+        "release_rot_err_deg": round(float(release_rot_err_deg), 6),
+        "release_margin_m": round(float(release_margin_m), 6),
+        "release_margin_deg": round(float(release_margin_deg), 6),
+        "held_sweep_risk": round(float(held_sweep_risk), 6),
+        "clearance_path_estimate_m": round(float(clearance_path_estimate_m), 6),
+    }
+    candidate["_transport_cheap_score_terms"] = terms
+    return terms
+
+
+def _transport_candidate_cheap_sort_key(args, candidate: dict) -> tuple:
+    terms = _transport_candidate_cheap_score_terms(args, candidate)
+    return (
+        int(terms.get("family_priority", 1) or 1),
+        float(terms.get("q_goal_joint_delta", 99.0) or 99.0),
+        float(terms.get("held_sweep_risk", 0.0) or 0.0),
+        -float(terms.get("release_margin_m", 0.0) or 0.0),
+        -float(terms.get("release_margin_deg", 0.0) or 0.0),
+        float(terms.get("transport_pose_distance_m", 0.0) or 0.0),
+        float(terms.get("pre_place_distance_m", 0.0) or 0.0),
+        float(terms.get("clearance_path_estimate_m", 0.0) or 0.0),
+        float(terms.get("place_z_delta_m", 0.0) or 0.0),
+    )
+
+
+def _assign_transport_candidate_runtime_ranks(args, candidates) -> None:
+    for rank, candidate in enumerate(list(candidates or []), start=1):
+        if not isinstance(candidate, dict):
+            continue
+        candidate["_transport_runtime_rank"] = int(rank)
+
+
+def _attach_transport_runtime_selection_fields(item: dict, candidate: dict, args=None, rank: int | None = None) -> None:
+    rank = int(rank if rank is not None else candidate.get("_transport_runtime_rank", 0) or 0)
+    if rank > 0:
+        item["selected_transport_rank"] = rank
+    terms = candidate.get("_transport_cheap_score_terms")
+    if not isinstance(terms, dict) and args is not None and _jimu_full_roof_robust_reliable_v11_enabled(args):
+        terms = _transport_candidate_cheap_score_terms(args, dict(candidate))
+    if isinstance(terms, dict):
+        item["selected_transport_cheap_score_terms"] = dict(terms)
+
+
+def _store_last_transport_selected(planner, winners) -> None:
+    selected = None
+    try:
+        selected = sorted(list(winners or []), key=_candidate_sort_key)[0]
+    except Exception:
+        try:
+            selected = list(winners or [])[0]
+        except Exception:
+            selected = None
+    if not isinstance(selected, dict):
+        return
+    rank = selected.get("selected_transport_rank", selected.get("_transport_runtime_rank", None))
+    if rank is not None:
+        try:
+            planner._last_transport_selected_rank = int(rank)
+        except Exception:
+            pass
+    terms = selected.get("selected_transport_cheap_score_terms", selected.get("_transport_cheap_score_terms", None))
+    if isinstance(terms, dict):
+        planner._last_transport_selected_cheap_score_terms = dict(terms)
+
+
 def _transport_candidate_runtime_sort_key(args, candidate: dict):
     return (
         int(candidate.get("_jimu_success_priority_rank", 1) or 1),
@@ -674,6 +2437,10 @@ def _profile_stage(args, stage_name: str, **fields):
     counter_start = _snapshot_profile_counters()
     ik_batch_hist_start = _snapshot_profile_ik_batch_size_hist()
     rec = dict(fields)
+    prev_native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    prev_native_stage = getattr(_PROFILE_THREAD_LOCAL, "native_stage", None)
+    _PROFILE_THREAD_LOCAL.native_args = args
+    _PROFILE_THREAD_LOCAL.native_stage = stage_name
     try:
         yield rec
         rec.setdefault("success", True)
@@ -694,6 +2461,20 @@ def _profile_stage(args, stage_name: str, **fields):
         if "candidate_count" in rec and "candidate_count_in" not in rec:
             rec["candidate_count_in"] = rec.get("candidate_count")
         _record_profile(args, stage_name, **rec)
+        if prev_native_args is None:
+            try:
+                delattr(_PROFILE_THREAD_LOCAL, "native_args")
+            except AttributeError:
+                pass
+        else:
+            _PROFILE_THREAD_LOCAL.native_args = prev_native_args
+        if prev_native_stage is None:
+            try:
+                delattr(_PROFILE_THREAD_LOCAL, "native_stage")
+            except AttributeError:
+                pass
+        else:
+            _PROFILE_THREAD_LOCAL.native_stage = prev_native_stage
 
 
 def _print_profile_summary() -> None:
@@ -725,6 +2506,570 @@ def _print_profile_summary() -> None:
             f"[planning_profile] {obj:12s} | {stage:28s} | {count:2d} | "
             f"{success_count:2d} | {total_ms:8.1f} | {avg_ms:7.1f} | {max_ms:7.1f} | {bar}"
         )
+
+
+def _write_jimu_triangle_robust_report(args, final_ok: bool) -> None:
+    if not bool(getattr(args, "jimu_triangle_robust_report", True)):
+        return
+    if not bool(getattr(args, "jimu_second_layer_triangle_profile", False)):
+        return
+    report_dir = Path(str(getattr(args, "jimu_triangle_robust_report_dir", "D:/codex_media/jimu") or "D:/codex_media/jimu")).expanduser()
+    try:
+        report_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        print(f"[triangle-robust-report] warning: cannot create report dir {report_dir}: {exc}")
+        return
+    raw_run_name = str(getattr(args, "run_name", "") or "").strip()
+    if not raw_run_name:
+        raw_debug_dir = str(getattr(args, "debug_dir", "") or "").strip()
+        if raw_debug_dir:
+            raw_run_name = Path(raw_debug_dir).name
+    if not raw_run_name:
+        raw_video_path = str(getattr(args, "sim_motion_video_path", "") or "").strip()
+        if raw_video_path:
+            raw_run_name = Path(raw_video_path).stem
+    run_name = _safe_profile_filename_part(raw_run_name, fallback="triangle_robust")
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    report_path = report_dir / f"{run_name}_{timestamp}_robust_report.json"
+
+    stage_counts: dict[str, dict[str, object]] = {}
+    top_elapsed: list[dict[str, object]] = []
+    reject_reasons: Counter = Counter()
+    triangle_chain_records: list[dict[str, object]] = []
+    for rec in list(_PROFILE_RECORDS):
+        stage = str(rec.get("stage_name", ""))
+        if not stage:
+            continue
+        bucket = stage_counts.setdefault(stage, {"count": 0, "success": 0, "failure": 0, "statuses": Counter()})
+        bucket["count"] = int(bucket["count"]) + 1
+        if bool(rec.get("success", False)):
+            bucket["success"] = int(bucket["success"]) + 1
+        else:
+            bucket["failure"] = int(bucket["failure"]) + 1
+        status = str(rec.get("status", "") or "")
+        if status:
+            bucket["statuses"][status] += 1
+        for key in (
+            "post_place_clearance_failure_reasons",
+            "triangle_contact_reject_reasons",
+            "triangle_held_sweep_reject_family_counts",
+            "triangle_clearance_reject_family_counts",
+        ):
+            value = rec.get(key)
+            if isinstance(value, dict):
+                reject_reasons.update({str(k): int(v) for k, v in value.items()})
+        elapsed = float(rec.get("elapsed_ms", 0.0) or 0.0)
+        if elapsed > 0.0:
+            top_elapsed.append(
+                {
+                    "stage_name": stage,
+                    "object_name": rec.get("object_name", ""),
+                    "elapsed_ms": round(elapsed, 3),
+                    "status": rec.get("status", ""),
+                    "success": bool(rec.get("success", False)),
+                }
+            )
+        if stage in {"triangle_joint_chain_robust_summary", "triangle_joint_chain_v4_selected"}:
+            triangle_chain_records.append(
+                {
+                    "stage_name": stage,
+                    "object_name": rec.get("object_name", ""),
+                    "complete_chain_count": rec.get("complete_chain_count"),
+                    "low_redundancy": bool(rec.get("low_redundancy", False)),
+                    "selected_family": rec.get("selected_family", ""),
+                    "selected_grasp": rec.get("selected_grasp", ""),
+                    "selected_pre_place": rec.get("selected_pre_place", ""),
+                    "selected_chain_margin_metrics": rec.get("selected_chain_margin_metrics", {}),
+                    "top_chains": rec.get("top_chains", []),
+                    "held_sweep_reject_family_counts": rec.get("triangle_held_sweep_reject_family_counts", {}),
+                    "clearance_reject_family_counts": rec.get("triangle_clearance_reject_family_counts", {}),
+                    "triangle_effective_complete_chain_limit": rec.get("triangle_effective_complete_chain_limit"),
+                    "triangle_base_complete_chain_limit": rec.get("triangle_base_complete_chain_limit"),
+                    "triangle_adaptive_complete_chain_cap": rec.get("triangle_adaptive_complete_chain_cap"),
+                }
+            )
+    normalized_stage_counts = {}
+    for stage, bucket in stage_counts.items():
+        statuses = bucket.get("statuses")
+        normalized_stage_counts[stage] = {
+            "count": int(bucket.get("count", 0) or 0),
+            "success": int(bucket.get("success", 0) or 0),
+            "failure": int(bucket.get("failure", 0) or 0),
+            "statuses": dict(statuses) if isinstance(statuses, Counter) else {},
+        }
+    top_elapsed.sort(key=lambda item: float(item.get("elapsed_ms", 0.0) or 0.0), reverse=True)
+    selected_chain_records = [
+        rec for rec in triangle_chain_records if str(rec.get("stage_name", "")) == "triangle_joint_chain_v4_selected"
+    ]
+    episode_start_perf = getattr(args, "_episode_start_perf_counter", None)
+    episode_elapsed_s = None
+    try:
+        if episode_start_perf is not None:
+            episode_elapsed_s = round(time.perf_counter() - float(episode_start_perf), 3)
+    except Exception:
+        episode_elapsed_s = None
+    piece_timing: dict[str, dict[str, float | int]] = {}
+    graph_ik_stages = {
+        "winner_chain_ik_preselect",
+        "joint_search_fast_chain_ik_screen",
+        "triangle_release_broad_reach_scan",
+        "triangle_release_orientation_scan",
+    }
+    filter_stages = {
+        "triangle_joint_chain_robust_summary",
+        "triangle_joint_chain_v4_selected",
+        "triangle_post_place_clearance_precheck",
+        "placed_pose_prediction_compare",
+        "triangle_grasp_contact_metric",
+    }
+    motiongen_tokens = (
+        "transport",
+        "final_contact",
+        "plan",
+        "motiongen",
+        "post_place_clearance",
+    )
+    execute_tokens = (
+        "execute",
+        "gripper",
+        "playback",
+        "place_hover_release",
+        "post_gripper_close",
+    )
+    for rec in list(_PROFILE_RECORDS):
+        obj = str(rec.get("object_name", "") or "")
+        if not obj or not _is_jimu_triangle_source(args, obj):
+            continue
+        bucket = piece_timing.setdefault(
+            obj,
+            {
+                "piece_elapsed_s": 0.0,
+                "graph_ik_elapsed_s": 0.0,
+                "filter_elapsed_s": 0.0,
+                "motiongen_elapsed_s": 0.0,
+                "execute_elapsed_s": 0.0,
+                "clearance_elapsed_s": 0.0,
+                "profile_record_count": 0,
+            },
+        )
+        elapsed_s = float(rec.get("elapsed_ms", 0.0) or 0.0) / 1000.0
+        stage = str(rec.get("stage_name", "") or "")
+        bucket["piece_elapsed_s"] = round(float(bucket["piece_elapsed_s"]) + elapsed_s, 3)
+        bucket["profile_record_count"] = int(bucket["profile_record_count"]) + 1
+        if stage in graph_ik_stages or "ik" in stage:
+            bucket["graph_ik_elapsed_s"] = round(float(bucket["graph_ik_elapsed_s"]) + elapsed_s, 3)
+        if stage in filter_stages or "reject" in stage or "compare" in stage:
+            bucket["filter_elapsed_s"] = round(float(bucket["filter_elapsed_s"]) + elapsed_s, 3)
+        if any(token in stage for token in motiongen_tokens):
+            bucket["motiongen_elapsed_s"] = round(float(bucket["motiongen_elapsed_s"]) + elapsed_s, 3)
+        if any(token in stage for token in execute_tokens):
+            bucket["execute_elapsed_s"] = round(float(bucket["execute_elapsed_s"]) + elapsed_s, 3)
+        if "clearance" in stage:
+            bucket["clearance_elapsed_s"] = round(float(bucket["clearance_elapsed_s"]) + elapsed_s, 3)
+    low_redundancy_count = sum(1 for rec in selected_chain_records if bool(rec.get("low_redundancy", False)))
+    if final_ok and low_redundancy_count <= 0:
+        robust_result_class = "strict_success"
+    elif final_ok:
+        robust_result_class = "success_but_low_redundancy"
+    else:
+        failure_text = " ".join(
+            [
+                str(getattr(args, "_episode_failure_kind", "") or ""),
+                str(getattr(args, "_episode_failure_phase", "") or ""),
+                " ".join(str(k) for k in reject_reasons.keys()),
+                " ".join(
+                    str(status)
+                    for bucket in normalized_stage_counts.values()
+                    for status in dict(bucket.get("statuses", {}) or {}).keys()
+                ),
+            ]
+        ).lower()
+        if (
+            "ik" in failure_text
+            or "release" in failure_text
+            or "aligned_contact" in failure_text
+            or "no_valid_paired_relation" in failure_text
+        ):
+            robust_result_class = "diagnostic_boundary_failure"
+        else:
+            robust_result_class = "strict_failure"
+    report = {
+        "run_name": raw_run_name,
+        "created_at": timestamp,
+        "final_success": bool(final_ok),
+        "robust_result_class": robust_result_class,
+        "episode_elapsed_s": episode_elapsed_s,
+        "triangle_fast_v6_enabled": bool(getattr(args, "jimu_triangle_fast_v6", True)),
+        "triangle_fast_primary_only_first_pass": bool(
+            getattr(args, "jimu_triangle_fast_primary_only_first_pass", True)
+        ),
+        "graph_ik_input_count": sum(
+            int(rec.get("graph_ik_input_count", rec.get("candidate_count", 0)) or 0)
+            for rec in _PROFILE_RECORDS
+            if str(rec.get("stage_name", "")) == "winner_chain_ik_preselect"
+        ),
+        "graph_ik_after_geometry_gate_count": sum(
+            int(rec.get("graph_ik_after_geometry_gate_count", rec.get("candidate_count", 0)) or 0)
+            for rec in _PROFILE_RECORDS
+            if str(rec.get("stage_name", "")) == "winner_chain_ik_preselect"
+        ),
+        "motiongen_attempt_count": sum(
+            int(rec.get("candidate_count", 0) or 0)
+            for rec in _PROFILE_RECORDS
+            if str(rec.get("stage_name", "")) == "joint_search_transport_hover"
+        ),
+        "primary_set_success": all(
+            str(rec.get("selected_family", "")) in {"horizontal_outside_in", ""}
+            for rec in selected_chain_records
+        ),
+        "deferred_family_used": sorted(
+            {
+                str(rec.get("selected_family", ""))
+                for rec in selected_chain_records
+                if str(rec.get("selected_family", "")) not in {"", "horizontal_outside_in"}
+            }
+        ),
+        "triangle_fast_v6_geometry_gate": list(
+            getattr(args, "_triangle_fast_v6_geometry_gate_summaries", []) or []
+        ),
+        "low_redundancy_piece_count": int(low_redundancy_count),
+        "failure_kind": str(getattr(args, "_episode_failure_kind", "") or ""),
+        "failure_phase": str(getattr(args, "_episode_failure_phase", "") or ""),
+        "target_floor_xy": _native_stage_target_floor_xy(args),
+        "profile_jsonl": "" if _PROFILE_PATH is None else str(_PROFILE_PATH),
+        "video_path": str(getattr(args, "sim_motion_video_path", "") or ""),
+        "stage_counts": normalized_stage_counts,
+        "profile_counters": {str(k): int(v) for k, v in sorted(_PROFILE_COUNTERS.items())},
+        "v11_attached_object_toggle_suppressed": int(_PROFILE_COUNTERS.get("v11_attached_object_toggle_suppressed", 0)),
+        "v11_dynamic_link_toggle_leak": int(_PROFILE_COUNTERS.get("v11_dynamic_link_toggle_leak", 0)),
+        "triangle_metric_counts": {
+            "post_close": sum(
+                1
+                for rec in _PROFILE_RECORDS
+                if str(rec.get("stage_name", "")) == "triangle_grasp_contact_metric"
+                and str(rec.get("context", "")) == "post_gripper_close"
+            ),
+            "preclearance_success": sum(
+                1
+                for rec in _PROFILE_RECORDS
+                if str(rec.get("stage_name", "")) == "triangle_post_place_clearance_precheck"
+                and bool(rec.get("success", False))
+            ),
+            "release_pose_success": sum(
+                1
+                for rec in _PROFILE_RECORDS
+                if str(rec.get("stage_name", "")) == "placed_pose_prediction_compare"
+                and bool(rec.get("success", False))
+            ),
+            "post_place_clearance_success": sum(
+                1
+                for rec in _PROFILE_RECORDS
+                if str(rec.get("stage_name", "")) == "post_place_clearance"
+                and bool(rec.get("success", False))
+            ),
+        },
+        "final_collision": getattr(args, "_last_jimu_final_collision_summary", None),
+        "triangle_chain_records": triangle_chain_records,
+        "triangle_piece_timing": piece_timing,
+        "reject_reason_counts": dict(reject_reasons),
+        "top_elapsed_stages": top_elapsed[:12],
+    }
+    try:
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        print(f"[triangle-robust-report] wrote {report_path}")
+    except Exception as exc:
+        print(f"[triangle-robust-report] warning: failed to write {report_path}: {exc}")
+
+
+def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
+    if not (
+        bool(getattr(args, "jimu_full_roof_fast_v7", False))
+        or bool(getattr(args, "jimu_full_roof_robust_fast_v9", False))
+        or bool(getattr(args, "jimu_full_roof_robust_fast_v10", False))
+    ):
+        return
+    report_dir = Path(str(getattr(args, "jimu_full_roof_fast_report_dir", "D:/codex_media/jimu") or "D:/codex_media/jimu")).expanduser()
+    try:
+        report_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        print(f"[full-roof-fast-v7] warning: cannot create report dir {report_dir}: {exc}")
+        return
+    raw_run_name = str(getattr(args, "run_name", "") or "").strip()
+    if not raw_run_name:
+        raw_debug_dir = str(getattr(args, "debug_dir", "") or "").strip()
+        raw_run_name = Path(raw_debug_dir).name if raw_debug_dir else "full_roof_fast_v7"
+    run_name = _safe_profile_filename_part(raw_run_name, fallback="full_roof_fast_v7")
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    report_path = report_dir / f"{run_name}_{timestamp}_full_roof_fast_v7_report.json"
+    first_roles = {"right_wall", "back_wall", "left_wall", "front_wall"}
+    second_roles = {"right_second_wall", "back_second_wall", "left_second_wall", "front_second_wall"}
+    stage_rows: list[dict[str, object]] = []
+    layer_elapsed = {"init_elapsed_s": 0.0, "square_layer_elapsed_s": 0.0, "triangle_layer_elapsed_s": 0.0}
+    execution_elapsed_s = 0.0
+    planning_elapsed_s = 0.0
+    cycle_outer_elapsed_s = 0.0
+    graph_ik_elapsed_s = 0.0
+    motiongen_elapsed_s = 0.0
+    clearance_elapsed_s = 0.0
+    graph_ik_input_count = 0
+    graph_ik_after_geometry_gate_count = 0
+    motiongen_attempt_count = 0
+    transport_candidate_count_before_dedup = 0
+    transport_candidate_count_after_dedup = 0
+    transport_dedup_removed_count = 0
+    selected_transport_ranks: list[int] = []
+    selected_transport_score_terms: list[dict[str, object]] = []
+    execution_tokens = ("execute", "gripper", "playback", "place_hover_release", "post_gripper_close")
+    motiongen_tokens = ("transport", "final_contact", "motiongen", "post_place_clearance")
+    stage_summary: dict[str, dict[str, object]] = {}
+    object_profile_elapsed: dict[str, float] = {}
+    cycle_total_by_object: dict[str, float] = {}
+    cycle_episode_by_object: dict[str, float] = {}
+    for rec in list(_PROFILE_RECORDS):
+        stage = str(rec.get("stage_name", "") or "")
+        obj = str(rec.get("object_name", "") or "")
+        elapsed_s = float(rec.get("elapsed_ms", 0.0) or 0.0) / 1000.0
+        if elapsed_s <= 0.0:
+            continue
+        summary = stage_summary.setdefault(
+            stage,
+            {"count": 0, "success": 0, "total_s": 0.0, "max_s": 0.0, "objects": {}},
+        )
+        summary["count"] = int(summary["count"]) + 1
+        summary["success"] = int(summary["success"]) + (1 if bool(rec.get("success", False)) else 0)
+        summary["total_s"] = float(summary["total_s"]) + elapsed_s
+        summary["max_s"] = max(float(summary["max_s"]), elapsed_s)
+        objects = summary.setdefault("objects", {})
+        if isinstance(objects, dict) and obj:
+            objects[obj] = round(float(objects.get(obj, 0.0) or 0.0) + elapsed_s, 3)
+        is_outer_cycle_stage = stage in {
+            "cycle_create_or_activate_wall",
+            "cycle_run_episode_wall",
+            "cycle_total_wall",
+        }
+        if is_outer_cycle_stage:
+            cycle_outer_elapsed_s += elapsed_s
+            if stage == "cycle_total_wall" and obj:
+                cycle_total_by_object[obj] = max(cycle_total_by_object.get(obj, 0.0), elapsed_s)
+            elif stage == "cycle_run_episode_wall" and obj:
+                cycle_episode_by_object[obj] = max(cycle_episode_by_object.get(obj, 0.0), elapsed_s)
+        else:
+            planning_elapsed_s += elapsed_s
+            if obj:
+                object_profile_elapsed[obj] = object_profile_elapsed.get(obj, 0.0) + elapsed_s
+            if stage == "scene_capture":
+                layer_elapsed["init_elapsed_s"] += elapsed_s
+            elif obj in first_roles:
+                layer_elapsed["square_layer_elapsed_s"] += elapsed_s
+            elif obj in second_roles or _is_jimu_triangle_source(args, obj):
+                layer_elapsed["triangle_layer_elapsed_s"] += elapsed_s
+            if "ik" in stage:
+                graph_ik_elapsed_s += elapsed_s
+            if any(token in stage for token in motiongen_tokens):
+                motiongen_elapsed_s += elapsed_s
+            if any(token in stage for token in execution_tokens):
+                execution_elapsed_s += elapsed_s
+            if "clearance" in stage:
+                clearance_elapsed_s += elapsed_s
+        if stage == "winner_chain_ik_preselect":
+            graph_ik_input_count += int(rec.get("graph_ik_input_count", rec.get("candidate_count", 0)) or 0)
+            graph_ik_after_geometry_gate_count += int(
+                rec.get("graph_ik_after_geometry_gate_count", rec.get("candidate_count", 0)) or 0
+            )
+        if stage == "joint_search_transport_hover":
+            motiongen_attempt_count += int(rec.get("candidate_count", 0) or 0)
+            if "candidate_count_before_dedup" in rec:
+                transport_candidate_count_before_dedup += int(rec.get("candidate_count_before_dedup", 0) or 0)
+            elif "transport_candidate_count_before_dedup" in rec:
+                transport_candidate_count_before_dedup += int(rec.get("transport_candidate_count_before_dedup", 0) or 0)
+            if "candidate_count_after_dedup" in rec:
+                transport_candidate_count_after_dedup += int(rec.get("candidate_count_after_dedup", 0) or 0)
+            elif "transport_candidate_count_after_dedup" in rec:
+                transport_candidate_count_after_dedup += int(rec.get("transport_candidate_count_after_dedup", 0) or 0)
+            transport_dedup_removed_count += int(rec.get("dedup_removed_count", 0) or 0)
+            selected_rank = rec.get("selected_transport_rank", None)
+            if selected_rank is not None:
+                try:
+                    selected_transport_ranks.append(int(selected_rank))
+                except Exception:
+                    pass
+            selected_terms = rec.get("selected_transport_cheap_score_terms")
+            if isinstance(selected_terms, dict):
+                selected_transport_score_terms.append(
+                    {
+                        "object_name": obj,
+                        "rank": int(selected_rank) if selected_rank is not None else None,
+                        "terms": dict(selected_terms),
+                    }
+                )
+        stage_rows.append(
+            {
+                "stage_name": stage,
+                "object_name": obj,
+                "elapsed_ms": round(elapsed_s * 1000.0, 3),
+                "success": bool(rec.get("success", False)),
+                "status": rec.get("status", ""),
+            }
+        )
+    stage_rows.sort(key=lambda item: float(item.get("elapsed_ms", 0.0) or 0.0), reverse=True)
+    wall_clock_s = None
+    start_perf = getattr(args, "_episode_start_perf_counter", None)
+    try:
+        if start_perf is not None:
+            wall_clock_s = round(time.perf_counter() - float(start_perf), 3)
+    except Exception:
+        wall_clock_s = None
+    completed_summary = getattr(args, "_last_jimu_final_collision_summary", None)
+    unprofiled_wall_clock_s = None
+    if wall_clock_s is not None:
+        try:
+            unprofiled_wall_clock_s = round(float(wall_clock_s) - float(planning_elapsed_s), 3)
+        except Exception:
+            unprofiled_wall_clock_s = None
+    stage_summary_rows = []
+    for stage_name, item in stage_summary.items():
+        stage_summary_rows.append(
+            {
+                "stage_name": stage_name,
+                "count": int(item.get("count", 0) or 0),
+                "success": int(item.get("success", 0) or 0),
+                "total_s": round(float(item.get("total_s", 0.0) or 0.0), 3),
+                "max_s": round(float(item.get("max_s", 0.0) or 0.0), 3),
+                "objects": item.get("objects", {}),
+            }
+        )
+    stage_summary_rows.sort(key=lambda item: float(item.get("total_s", 0.0) or 0.0), reverse=True)
+    object_elapsed_rows = []
+    for obj_name in sorted(set(object_profile_elapsed) | set(cycle_total_by_object) | set(cycle_episode_by_object)):
+        profiled_s = float(object_profile_elapsed.get(obj_name, 0.0) or 0.0)
+        total_s = float(cycle_total_by_object.get(obj_name, 0.0) or 0.0)
+        episode_s = float(cycle_episode_by_object.get(obj_name, 0.0) or 0.0)
+        object_elapsed_rows.append(
+            {
+                "object_name": obj_name,
+                "cycle_total_s": round(total_s, 3),
+                "cycle_episode_s": round(episode_s, 3),
+                "profiled_inner_s": round(profiled_s, 3),
+                "unprofiled_inner_s": round(max(episode_s - profiled_s, 0.0), 3),
+            }
+        )
+    object_elapsed_rows.sort(key=lambda item: float(item.get("cycle_total_s", 0.0) or 0.0), reverse=True)
+    hotspot_tokens = ("joint_search_transport_hover", "joint_search_start_lift", "final_contact", "post_place_clearance")
+    motiongen_variance_hotspots = []
+    for row in stage_summary_rows:
+        stage_name = str(row.get("stage_name", "") or "")
+        if not any(token in stage_name for token in hotspot_tokens):
+            continue
+        objects = row.get("objects", {})
+        slow_objects = []
+        if isinstance(objects, dict):
+            slow_objects = [
+                {"object_name": str(name), "elapsed_s": round(float(value), 3)}
+                for name, value in sorted(objects.items(), key=lambda kv: float(kv[1]), reverse=True)[:6]
+            ]
+        motiongen_variance_hotspots.append(
+            {
+                "stage_name": stage_name,
+                "count": int(row.get("count", 0) or 0),
+                "total_s": round(float(row.get("total_s", 0.0) or 0.0), 3),
+                "max_s": round(float(row.get("max_s", 0.0) or 0.0), 3),
+                "slow_objects": slow_objects,
+            }
+        )
+    report = {
+        "run_name": raw_run_name,
+        "created_at": timestamp,
+        "jimu_full_roof_fast_v7": True,
+        "jimu_full_roof_robust_fast_v9": bool(getattr(args, "jimu_full_roof_robust_fast_v9", False)),
+        "jimu_full_roof_robust_fast_v10": bool(getattr(args, "jimu_full_roof_robust_fast_v10", False)),
+        "jimu_full_roof_robust_reliable_v11": bool(getattr(args, "jimu_full_roof_robust_reliable_v11", False)),
+        "jimu_full_roof_robust_reliable_v12": bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)),
+        "jimu_stable_native_v14_hard_refresh": bool(getattr(args, "jimu_stable_native_v14_hard_refresh", False)),
+        "jimu_stable_native_v14_subprocess_motiongen": bool(
+            getattr(args, "jimu_stable_native_v14_subprocess_motiongen", False)
+        ),
+        "jimu_stable_native_v15_session_reset_before_triangle_transport": bool(
+            getattr(args, "jimu_stable_native_v15_session_reset_before_triangle_transport", False)
+        ),
+        "profile_name": (
+            "robust_reliable_v12"
+            if bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False))
+            else "robust_reliable_v11"
+            if bool(getattr(args, "jimu_full_roof_robust_reliable_v11", False))
+            else "robust_fast_v10"
+            if bool(getattr(args, "jimu_full_roof_robust_fast_v10", False))
+            else ("robust_fast_v9" if bool(getattr(args, "jimu_full_roof_robust_fast_v9", False)) else "fast_v7")
+        ),
+        "v9_disable_native_fd_stdout_suppression": bool(
+            getattr(args, "jimu_full_roof_v9_disable_native_fd_stdout_suppression", True)
+        ),
+        "disable_native_fd_stdout_suppression": bool(
+            getattr(args, "jimu_full_roof_disable_native_fd_stdout_suppression", True)
+        ),
+        "final_success": bool(final_ok),
+        "wall_clock_s": wall_clock_s,
+        "target_wall_clock_s": 100.0,
+        "effective_grid_relation_count": int(getattr(args, "jimu_grid_relation_count", 0) or 0),
+        "effective_triangle_relation_slots": int(
+            getattr(args, "jimu_triangle_fast_v6_relation_slots", 0) or 0
+        ),
+        "fast_fixed_batch_size": int(
+            getattr(args, "fast_chain_cuda_graph_ik_fixed_batch_size", 0) or 0
+        ),
+        "effective_transport_q_goal_trials": int(getattr(args, "transport_prefilter_q_goal_max_trials", 1) or 0),
+        "effective_square_top_pairs": int(getattr(args, "jimu_square_wall_robust_fast_top_pairs", 0) or 0),
+        "effective_max_complete_chains": int(getattr(args, "jimu_batch_fast_max_complete_chains", 0) or 0),
+        "effective_fast_chain_top_pairs": int(getattr(args, "fast_chain_top_pairs", 0) or 0),
+        "init_elapsed_s": round(float(layer_elapsed["init_elapsed_s"]), 3),
+        "square_layer_elapsed_s": round(float(layer_elapsed["square_layer_elapsed_s"]), 3),
+        "triangle_layer_elapsed_s": round(float(layer_elapsed["triangle_layer_elapsed_s"]), 3),
+        "planning_elapsed_s": round(float(planning_elapsed_s), 3),
+        "cycle_outer_elapsed_s": round(float(cycle_outer_elapsed_s), 3),
+        "unprofiled_wall_clock_s": unprofiled_wall_clock_s,
+        "execution_elapsed_s": round(float(execution_elapsed_s), 3),
+        "graph_ik_elapsed_s": round(float(graph_ik_elapsed_s), 3),
+        "motiongen_elapsed_s": round(float(motiongen_elapsed_s), 3),
+        "clearance_elapsed_s": round(float(clearance_elapsed_s), 3),
+        "graph_ik_input_count": int(graph_ik_input_count),
+        "graph_ik_after_geometry_gate_count": int(graph_ik_after_geometry_gate_count),
+        "motiongen_attempt_count": int(motiongen_attempt_count),
+        "transport_candidate_count_before_dedup": int(transport_candidate_count_before_dedup),
+        "transport_candidate_count_after_dedup": int(transport_candidate_count_after_dedup),
+        "transport_candidate_dedup_removed_count": int(transport_dedup_removed_count),
+        "selected_transport_rank": min(selected_transport_ranks) if selected_transport_ranks else None,
+        "selected_transport_ranks": selected_transport_ranks[:64],
+        "selected_transport_cheap_score_terms": selected_transport_score_terms[:32],
+        "motiongen_variance_hotspots": motiongen_variance_hotspots[:16],
+        "profile_counters": {str(k): int(v) for k, v in sorted(_PROFILE_COUNTERS.items())},
+        "native_session_reset_count": int(_PROFILE_COUNTERS.get("v15_native_session_reset_count", 0)),
+        "native_session_reset_reasons": list(getattr(args, "_jimu_v15_native_session_reset_reasons", []) or [])[:32],
+        "collision_world_replay_path": str(getattr(args, "_native_collision_world_last_replay_artifact", "") or ""),
+        "last_world_signature_hash": str(getattr(args, "_native_last_world_signature_hash", "") or ""),
+        "last_attached_payload_hash": _stable_short_hash(getattr(args, "_native_last_attached_payload", None)),
+        "v11_attached_object_toggle_suppressed": int(_PROFILE_COUNTERS.get("v11_attached_object_toggle_suppressed", 0)),
+        "v11_dynamic_link_toggle_leak": int(_PROFILE_COUNTERS.get("v11_dynamic_link_toggle_leak", 0)),
+        "v12_attached_object_sphere_cache_suppressed": int(_PROFILE_COUNTERS.get("v12_attached_object_sphere_cache_suppressed", 0)),
+        "v12_attached_object_sphere_restore_suppressed": int(_PROFILE_COUNTERS.get("v12_attached_object_sphere_restore_suppressed", 0)),
+        "target_floor_xy": _native_stage_target_floor_xy(args),
+        "render_mode": str(getattr(args, "render_mode", "") or ""),
+        "record_sim_motion_video": bool(getattr(args, "record_sim_motion_video", False)),
+        "final_collision": completed_summary,
+        "detail_log": str(getattr(args, "_jimu_full_roof_fast_detail_log", "") or ""),
+        "stage_summary_top": stage_summary_rows[:32],
+        "object_elapsed_breakdown": object_elapsed_rows,
+        "top_elapsed_stages": stage_rows[:16],
+        "profile_jsonl": "" if _PROFILE_PATH is None else str(_PROFILE_PATH),
+    }
+    try:
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        print(
+            f"[full-roof-fast-v7] wall_clock_s={wall_clock_s}, "
+            f"square_layer_elapsed_s={report['square_layer_elapsed_s']}, "
+            f"triangle_layer_elapsed_s={report['triangle_layer_elapsed_s']}, "
+            f"report={report_path}"
+        )
+    except Exception as exc:
+        print(f"[full-roof-fast-v7] warning: failed to write {report_path}: {exc}")
 
 
 def _configure_curobo_torch_extensions(args) -> None:
@@ -803,6 +3148,50 @@ def build_arg_parser():
         place_clearance_retry_max_generated_candidates=12,
         place_clearance_retry_min_penalty=0.01,
         place_clearance_retry_allow_unscored=True,
+        jimu_triangle_strict_post_place_clearance=True,
+        jimu_triangle_post_place_clearance_side_retreats_m=[0.015, 0.025, 0.040],
+        jimu_triangle_post_place_clearance_lifts_m=[0.060, 0.090],
+        jimu_triangle_post_place_clearance_topdown_lifts_m=[0.060, 0.080, 0.100],
+        jimu_triangle_robust_v3=True,
+        jimu_triangle_robust_v4=True,
+        jimu_triangle_robust_complete_chains=3,
+        jimu_triangle_robust_min_complete_chains=2,
+        jimu_triangle_robust_adaptive_chain_cap=5,
+        jimu_triangle_robust_held_sweep_expand_threshold=3,
+        jimu_triangle_robust_final_contact_checks=8,
+        jimu_triangle_robust_held_sweep_reject_penalty=2.0,
+        jimu_triangle_robust_report=True,
+        jimu_triangle_robust_report_dir="D:/codex_media/jimu",
+        jimu_full_roof_fast_v7=False,
+        jimu_full_roof_robust_fast_v9=False,
+        jimu_full_roof_robust_fast_v10=False,
+        jimu_full_roof_robust_reliable_v11=False,
+        jimu_full_roof_robust_reliable_v12=False,
+        jimu_stable_native_v14_hard_refresh=False,
+        jimu_stable_native_v14_subprocess_motiongen=False,
+        jimu_stable_native_v14_subprocess_motiongen_max_candidates=1,
+        jimu_stable_native_v14_subprocess_motiongen_timeout_s=90.0,
+        jimu_stable_native_v14_skip_pose_batch_after_q_goal_fail=False,
+        jimu_stable_native_v14_skip_pose_batch_max_candidates=1,
+        jimu_stable_native_v14_skip_tiny_triangle_transport_motiongen=False,
+        jimu_stable_native_v14_skip_tiny_triangle_transport_motiongen_max_candidates=1,
+        jimu_stable_native_v15_session_reset_before_triangle_transport=False,
+        jimu_full_roof_v9_disable_native_fd_stdout_suppression=True,
+        jimu_full_roof_disable_native_fd_stdout_suppression=True,
+        jimu_full_roof_fast_report_dir="D:/codex_media/jimu",
+        jimu_full_roof_fast_quiet_child_stdout=True,
+        jimu_full_roof_fast_write_detail_log=False,
+        jimu_triangle_pair_first_direct_transport_before_lift=False,
+        sim_motion_suppress_solver_stdout=False,
+        sim_motion_suppress_step_stdout=False,
+        planning_profile_in_memory_only=False,
+        jimu_triangle_fast_onepass=True,
+        jimu_triangle_fast_v6=True,
+        jimu_triangle_fast_primary_only_first_pass=False,
+        jimu_triangle_fast_v6_relation_slots=48,
+        jimu_triangle_fast_max_motiongen_chains=4,
+        jimu_triangle_fast_wide_fallback_families=False,
+        jimu_triangle_diagnostic_broad_scan=False,
         topdown_grasp_yaw_variant_deg=[0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0, 180.0],
         sphere_grasp_yaw_variant_deg=[
             0.0,
@@ -859,6 +3248,292 @@ def build_arg_parser():
         dest="planning_profile_enabled",
         action="store_false",
         help="Disable planning stage profiling.",
+    )
+    parser.add_argument(
+        "--planning-profile-in-memory-only",
+        dest="planning_profile_in_memory_only",
+        action="store_true",
+        default=False,
+        help="Collect planning profile records in memory for final reports without per-record JSONL writes.",
+    )
+    parser.add_argument(
+        "--no-planning-profile-in-memory-only",
+        dest="planning_profile_in_memory_only",
+        action="store_false",
+        help="Write planning profile records to JSONL as they are produced.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-fast-v7",
+        dest="jimu_full_roof_fast_v7",
+        action="store_true",
+        default=False,
+        help="Strict full Jimu roof fast benchmark profile.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-fast-v7",
+        dest="jimu_full_roof_fast_v7",
+        action="store_false",
+        help="Disable the full Jimu roof fast benchmark profile.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-robust-fast-v9",
+        dest="jimu_full_roof_robust_fast_v9",
+        action="store_true",
+        default=False,
+        help="Strict robust-fast full Jimu roof profile using Grid24, triangle slots24, and fixed CUDA graph batch32.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-robust-fast-v9",
+        dest="jimu_full_roof_robust_fast_v9",
+        action="store_false",
+        help="Disable the robust-fast v9 full roof profile.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-robust-fast-v10",
+        dest="jimu_full_roof_robust_fast_v10",
+        action="store_true",
+        default=False,
+        help="Enable robust-fast v10 full-roof profile with native-stage checkpointing.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-robust-fast-v10",
+        dest="jimu_full_roof_robust_fast_v10",
+        action="store_false",
+        help="Disable the robust-fast v10 full roof profile.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-robust-reliable-v11",
+        dest="jimu_full_roof_robust_reliable_v11",
+        action="store_true",
+        default=False,
+        help="Enable robust-reliable v11 full-roof profile with conservative triangle attached-object collision handling.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-robust-reliable-v11",
+        dest="jimu_full_roof_robust_reliable_v11",
+        action="store_false",
+        help="Disable the robust-reliable v11 full roof profile.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-robust-reliable-v12",
+        dest="jimu_full_roof_robust_reliable_v12",
+        action="store_true",
+        default=False,
+        help="Enable robust-reliable v12 full-roof profile with stricter triangle attached-object native isolation.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-robust-reliable-v12",
+        dest="jimu_full_roof_robust_reliable_v12",
+        action="store_false",
+        help="Disable the robust-reliable v12 full roof profile.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v13-planner-view",
+        dest="jimu_stable_native_v13_planner_view",
+        action="store_true",
+        default=False,
+        help="Experimental: use isolated triangle transport-hover MotionGen planner views. Not enabled by default until native-crash validation passes.",
+    )
+    parser.add_argument(
+        "--no-jimu-stable-native-v13-planner-view",
+        dest="jimu_stable_native_v13_planner_view",
+        action="store_false",
+        help="Disable experimental v13 planner-view isolation.",
+    )
+    parser.add_argument(
+        "--jimu-replay-native-motiongen-case",
+        type=Path,
+        default=None,
+        help="Replay a captured Jimu native MotionGen case JSON and exit without running an episode.",
+    )
+    parser.add_argument(
+        "--jimu-replay-collision-world-update-case",
+        type=Path,
+        default=None,
+        help="Replay a captured Jimu collision-world update case JSON and exit without running an episode.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v14-hard-refresh",
+        dest="jimu_stable_native_v14_hard_refresh",
+        action="store_true",
+        default=False,
+        help="Experimental: rebuild a fresh native planner state before triangle transport-hover MotionGen. Does not change candidates or strict gates.",
+    )
+    parser.add_argument(
+        "--no-jimu-stable-native-v14-hard-refresh",
+        dest="jimu_stable_native_v14_hard_refresh",
+        action="store_false",
+        help="Disable experimental v14 triangle transport-hover native hard refresh.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v14-subprocess-motiongen",
+        dest="jimu_stable_native_v14_subprocess_motiongen",
+        action="store_true",
+        default=False,
+        help="Experimental: run small triangle transport-hover MotionGen replay artifacts in a fresh subprocess to isolate process-level native CuRobo crashes.",
+    )
+    parser.add_argument(
+        "--no-jimu-stable-native-v14-subprocess-motiongen",
+        dest="jimu_stable_native_v14_subprocess_motiongen",
+        action="store_false",
+        help="Disable experimental v14 subprocess-isolated MotionGen.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v14-subprocess-motiongen-max-candidates",
+        type=int,
+        default=1,
+        help="Maximum candidate count eligible for v14 subprocess-isolated triangle transport-hover MotionGen.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v14-subprocess-motiongen-timeout-s",
+        type=float,
+        default=90.0,
+        help="Timeout for each v14 subprocess-isolated MotionGen replay call.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v14-skip-pose-batch-after-q-goal-fail",
+        dest="jimu_stable_native_v14_skip_pose_batch_after_q_goal_fail",
+        action="store_true",
+        default=False,
+        help="Experimental: for tiny triangle transport-hover batches, skip pose-batch MotionGen when every q-goal prefilter MotionGen already failed.",
+    )
+    parser.add_argument(
+        "--no-jimu-stable-native-v14-skip-pose-batch-after-q-goal-fail",
+        dest="jimu_stable_native_v14_skip_pose_batch_after_q_goal_fail",
+        action="store_false",
+        help="Disable the v14 q-goal-failure pose-batch skip.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v14-skip-pose-batch-max-candidates",
+        type=int,
+        default=1,
+        help="Maximum candidate count eligible for v14 q-goal-failure pose-batch skip.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v14-skip-tiny-triangle-transport-motiongen",
+        dest="jimu_stable_native_v14_skip_tiny_triangle_transport_motiongen",
+        action="store_true",
+        default=False,
+        help="Experimental: skip tiny triangle transport-hover MotionGen batches and let ranked chain search continue.",
+    )
+    parser.add_argument(
+        "--no-jimu-stable-native-v14-skip-tiny-triangle-transport-motiongen",
+        dest="jimu_stable_native_v14_skip_tiny_triangle_transport_motiongen",
+        action="store_false",
+        help="Disable v14 tiny triangle transport-hover MotionGen skip.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v14-skip-tiny-triangle-transport-motiongen-max-candidates",
+        type=int,
+        default=1,
+        help="Maximum candidate count eligible for v14 tiny triangle transport-hover MotionGen skip.",
+    )
+    parser.add_argument(
+        "--jimu-stable-native-v15-session-reset-before-triangle-transport",
+        dest="jimu_stable_native_v15_session_reset_before_triangle_transport",
+        action="store_true",
+        default=False,
+        help="Experimental v15: rebuild the active CuRobo native session before triangle transport-hover without changing candidates or strict gates.",
+    )
+    parser.add_argument(
+        "--no-jimu-stable-native-v15-session-reset-before-triangle-transport",
+        dest="jimu_stable_native_v15_session_reset_before_triangle_transport",
+        action="store_false",
+        help="Disable experimental v15 native session reset.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-v9-disable-native-fd-stdout-suppression",
+        dest="jimu_full_roof_v9_disable_native_fd_stdout_suppression",
+        action="store_true",
+        default=True,
+        help="For robust-fast v9, avoid low-level file-descriptor stdout/stderr redirection around native CuRobo calls.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-v9-disable-native-fd-stdout-suppression",
+        dest="jimu_full_roof_v9_disable_native_fd_stdout_suppression",
+        action="store_false",
+        help="Allow the previous native fd stdout/stderr suppression behavior.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-disable-native-fd-stdout-suppression",
+        dest="jimu_full_roof_disable_native_fd_stdout_suppression",
+        action="store_true",
+        default=True,
+        help="For robust-fast full-roof profiles, avoid low-level file-descriptor stdout/stderr redirection around native CuRobo calls.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-disable-native-fd-stdout-suppression",
+        dest="jimu_full_roof_disable_native_fd_stdout_suppression",
+        action="store_false",
+        help="Allow low-level fd stdout/stderr suppression around native CuRobo calls.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-fast-quiet-child-stdout",
+        dest="jimu_full_roof_fast_quiet_child_stdout",
+        action="store_true",
+        help="In no-video full-roof fast runs, write verbose per-cycle logs to a detail file instead of the terminal.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-fast-quiet-child-stdout",
+        dest="jimu_full_roof_fast_quiet_child_stdout",
+        action="store_false",
+        help="Keep verbose per-cycle full-roof fast logs on stdout.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-fast-write-detail-log",
+        dest="jimu_full_roof_fast_write_detail_log",
+        action="store_true",
+        help="Write suppressed full-roof fast per-cycle stdout to full_roof_fast_v7_detail.log for diagnostics.",
+    )
+    parser.add_argument(
+        "--no-jimu-full-roof-fast-write-detail-log",
+        dest="jimu_full_roof_fast_write_detail_log",
+        action="store_false",
+        help="Discard suppressed full-roof fast per-cycle stdout in no-video benchmark runs.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-pair-first-direct-transport-before-lift",
+        dest="jimu_triangle_pair_first_direct_transport_before_lift",
+        action="store_true",
+        help="For triangle pair-first chains, try the ranked direct transport first and use start-lift only as recovery.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-pair-first-direct-transport-before-lift",
+        dest="jimu_triangle_pair_first_direct_transport_before_lift",
+        action="store_false",
+        help="Use the previous triangle pair-first lift-before-transport behavior.",
+    )
+    parser.add_argument(
+        "--jimu-full-roof-fast-report-dir",
+        type=str,
+        default="D:/codex_media/jimu",
+        help="Directory for full-roof fast v7 timing reports.",
+    )
+    parser.add_argument(
+        "--sim-motion-suppress-solver-stdout",
+        dest="sim_motion_suppress_solver_stdout",
+        action="store_true",
+        default=False,
+        help="Suppress verbose solver stdout in no-video fast benchmark runs.",
+    )
+    parser.add_argument(
+        "--no-sim-motion-suppress-solver-stdout",
+        dest="sim_motion_suppress_solver_stdout",
+        action="store_false",
+        help="Keep verbose solver stdout.",
+    )
+    parser.add_argument(
+        "--sim-motion-suppress-step-stdout",
+        dest="sim_motion_suppress_step_stdout",
+        action="store_true",
+        default=False,
+        help="Suppress per-step playback stdout in no-video fast benchmark runs.",
+    )
+    parser.add_argument(
+        "--no-sim-motion-suppress-step-stdout",
+        dest="sim_motion_suppress_step_stdout",
+        action="store_false",
+        help="Keep per-step playback stdout.",
     )
     parser.add_argument(
         "--empty-grasp-check-after-lift",
@@ -967,6 +3642,19 @@ def build_arg_parser():
         type=int,
         default=0,
         help="In dry-run fused Jimu place playback, repeat the pre-place boundary waypoint this many env.step frames before final contact.",
+    )
+    parser.add_argument(
+        "--jimu-validate-fused-place-before-playback",
+        dest="jimu_validate_fused_place_before_playback",
+        action="store_true",
+        default=True,
+        help="Run an extra dense robot and held-piece validation immediately before fused dry-run place playback.",
+    )
+    parser.add_argument(
+        "--no-jimu-validate-fused-place-before-playback",
+        dest="jimu_validate_fused_place_before_playback",
+        action="store_false",
+        help="Skip the duplicate pre-playback validation when the selected chain was already strictly validated.",
     )
     parser.add_argument(
         "--place-clearance-score",
@@ -1086,6 +3774,235 @@ def build_arg_parser():
         dest="place_clearance_retry_allow_unscored",
         action="store_false",
         help="Skip clearance retry when no candidate exceeds the forced clearance penalty threshold.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-strict-post-place-clearance",
+        dest="jimu_triangle_strict_post_place_clearance",
+        action="store_true",
+        default=True,
+        help="Triangle-only: require a validated empty-gripper post-place clearance path before accepting a placement.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-strict-post-place-clearance",
+        dest="jimu_triangle_strict_post_place_clearance",
+        action="store_false",
+        help="Triangle-only: keep legacy warning-only behavior when post-place clearance cannot be planned.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-post-place-clearance-side-retreats-m",
+        type=float,
+        nargs="*",
+        default=[0.015, 0.025, 0.040],
+        help="Triangle-only empty-gripper retreat distances along the outside direction after release.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-post-place-clearance-lifts-m",
+        type=float,
+        nargs="*",
+        default=[0.060, 0.090],
+        help="Triangle-only empty-gripper lifts after an outside retreat.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-post-place-clearance-topdown-lifts-m",
+        type=float,
+        nargs="*",
+        default=[0.060, 0.080, 0.100],
+        help="Triangle-only pure upward empty-gripper clearance heights for topdown/oblique release candidates.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-v3",
+        dest="jimu_triangle_robust_v3",
+        action="store_true",
+        default=True,
+        help="Triangle-only: enable robust v3 multi-chain ranking and strict report output.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-robust-v3",
+        dest="jimu_triangle_robust_v3",
+        action="store_false",
+        help="Disable triangle robust v3 multi-chain ranking.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-v4",
+        dest="jimu_triangle_robust_v4",
+        action="store_true",
+        default=True,
+        help="Triangle-only: enable feasible-region chain margin scoring and adaptive redundancy collection.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-robust-v4",
+        dest="jimu_triangle_robust_v4",
+        action="store_false",
+        help="Disable triangle robust v4 feasible-region margin scoring.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-complete-chains",
+        type=int,
+        default=3,
+        help="Triangle-only complete-chain budget collected before ranked MotionGen execution.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-min-complete-chains",
+        type=int,
+        default=2,
+        help="Triangle-only minimum desired strict complete chains before a target is considered well-covered.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-adaptive-chain-cap",
+        type=int,
+        default=5,
+        help="Triangle-only adaptive complete-chain cap used when redundancy is low or held-sweep rejects are high.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-held-sweep-expand-threshold",
+        type=int,
+        default=3,
+        help="Triangle-only held-piece sweep reject count that expands complete-chain collection to the adaptive cap.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-final-contact-checks",
+        type=int,
+        default=8,
+        help="Triangle-only minimum number of transport winners to final-contact validate per pass.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-held-sweep-reject-penalty",
+        type=float,
+        default=2.0,
+        help="Triangle-only generic sort penalty per earlier held-piece sweep rejection in the same placement family.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-report",
+        dest="jimu_triangle_robust_report",
+        action="store_true",
+        default=True,
+        help="Write a JSON robustness report for triangle-profile validation runs.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-robust-report",
+        dest="jimu_triangle_robust_report",
+        action="store_false",
+        help="Disable triangle robustness report output.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-robust-report-dir",
+        type=str,
+        default="D:/codex_media/jimu",
+        help="Directory for triangle robustness JSON reports.",
+    )
+    parser.add_argument(
+        "--jimu-square-wall-xy-robust-v1",
+        dest="jimu_square_wall_xy_robust_v1",
+        action="store_true",
+        default=False,
+        help="Square-wall-only XY robust candidate ranking and diagnostics.",
+    )
+    parser.add_argument(
+        "--no-jimu-square-wall-xy-robust-v1",
+        dest="jimu_square_wall_xy_robust_v1",
+        action="store_false",
+        help="Disable square-wall XY robust mode.",
+    )
+    parser.add_argument(
+        "--jimu-square-wall-robust-report-dir",
+        type=str,
+        default="D:/codex_media/jimu",
+        help="Directory for square-wall robust JSONL diagnostics.",
+    )
+    parser.add_argument(
+        "--jimu-square-wall-robust-wide-budget",
+        choices=["auto", "off", "on"],
+        default="auto",
+        help="Square-wall robust budget mode.",
+    )
+    parser.add_argument(
+        "--jimu-square-wall-robust-fast-top-pairs",
+        type=int,
+        default=16,
+        help="Square-wall robust fast mode: maximum ranked IK chains sent to sequential MotionGen before failure.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-fast-onepass",
+        dest="jimu_triangle_fast_onepass",
+        action="store_true",
+        default=True,
+        help=(
+            "Triangle-only fast path: collect one strict complete chain, rank by the normal geometric "
+            "score, and try only the top bounded MotionGen candidates."
+        ),
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-fast-onepass",
+        dest="jimu_triangle_fast_onepass",
+        action="store_false",
+        help="Triangle-only: restore robust multi-chain collection for diagnostics.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-fast-v6",
+        dest="jimu_triangle_fast_v6",
+        action="store_true",
+        default=True,
+        help="Triangle-only Fast v6: geometry-gate candidate generation and use a lean first-pass relation set.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-fast-v6",
+        dest="jimu_triangle_fast_v6",
+        action="store_false",
+        help="Disable Triangle Fast v6 and restore the previous Fast v5 candidate budget/order.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-fast-primary-only-first-pass",
+        dest="jimu_triangle_fast_primary_only_first_pass",
+        action="store_true",
+        default=False,
+        help="Triangle Fast v6: spend first-pass relation slots on primary horizontal side-push candidates before deferred families.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-fast-primary-only-first-pass",
+        dest="jimu_triangle_fast_primary_only_first_pass",
+        action="store_false",
+        help="Triangle Fast v6: keep v5-style reserved relation slots for oblique/topdown fallback families.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-fast-v6-relation-slots",
+        type=int,
+        default=48,
+        help="Triangle Fast v6 cap for first-pass Graph IK relation slots; square-wall runs are unaffected.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-fast-max-motiongen-chains",
+        type=int,
+        default=4,
+        help="Triangle-only fast path cap on IK-ranked pairs that may reach MotionGen.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-fast-wide-fallback-families",
+        dest="jimu_triangle_fast_wide_fallback_families",
+        action="store_true",
+        default=False,
+        help=(
+            "Triangle-only fast path: include expensive reachability/apex-horizontal fallback families. "
+            "Default keeps the lean one-pass family set; diagnostics can enable the wide set."
+        ),
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-fast-wide-fallback-families",
+        dest="jimu_triangle_fast_wide_fallback_families",
+        action="store_false",
+        help="Disable expensive triangle fast fallback families.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-diagnostic-broad-scan",
+        dest="jimu_triangle_diagnostic_broad_scan",
+        action="store_true",
+        default=False,
+        help="Triangle-only failure diagnostics: enable expensive broad release reachability scans.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-diagnostic-broad-scan",
+        dest="jimu_triangle_diagnostic_broad_scan",
+        action="store_false",
+        help="Disable expensive broad triangle release scans.",
     )
     parser.add_argument(
         "--random-cycle-targets",
@@ -1484,6 +4401,261 @@ def build_arg_parser():
         type=float,
         default=0.001,
         help="Joint-position quantization in radians for --jimu-dedup-transport-candidates.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-side-grasp-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="For upright Jimu triangle panels, add horizontal side-grasp candidates without changing square-panel grasps.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-side-grasp-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.012, 0.018, 0.024, 0.006, 0.032],
+        help="Horizontal contact-center to TCP standoffs tested for upright Jimu triangle side grasps.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-side-grasp-height-shifts-m",
+        type=float,
+        nargs="*",
+        default=[0.010, -0.005, -0.020],
+        help="World-Z contact height shifts from the triangle AABB center for side-grasp candidates.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-side-grasp-width-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.0, 0.008, -0.008, 0.016, -0.016, 0.024, -0.024],
+        help="Left/right offsets along the upright triangle width axis for side-grasp candidates.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-apex-horizontal-grasp-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Triangle-only: add horizontal thickness-pinch candidates near the apex, derived from mesh extents.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-apex-horizontal-grasp-down-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.010, 0.020, 0.030],
+        help="Triangle-only horizontal pinch contact heights measured downward from the apex.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-apex-horizontal-grasp-standoffs-m",
+        type=float,
+        nargs="*",
+        default=[0.0035],
+        help="Triangle-only horizontal apex pinch TCP offsets that align the closed pad midpoint to the contact point.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-apex-horizontal-source-standoffs-m",
+        type=float,
+        nargs="*",
+        default=[0.0035, 0.006, 0.010],
+        help="Triangle-only source-driven horizontal apex pinch TCP-to-contact offsets along the approach axis.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-apex-horizontal-grasp-width-compensations-m",
+        type=float,
+        nargs="*",
+        default=[0.016, 0.014, 0.018],
+        help="Triangle-only horizontal apex pinch compensation along the approach width axis for real pad midpoint alignment.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-topdown-apex-down-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.100, 0.080, 0.065, 0.050, 0.035, 0.020, 0.012, 0.028],
+        help="Offsets from the triangle apex down along the triangle height axis for top-down triangle grasps.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-topdown-width-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.0, 0.006, -0.006, 0.012, -0.012, 0.024, -0.024, 0.034, -0.034],
+        help="Left/right offsets along the triangle width axis for top-down triangle grasps.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-topdown-approach-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.0, 0.008, -0.008],
+        help="Horizontal approach-direction offsets for top-down triangle grasps.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-topdown-tcp-up-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.015, 0.030, 0.045, 0.060, 0.080],
+        help="World-Z TCP offsets above the biased apex contact point for top-down triangle grasps.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-place-side-distances-m",
+        type=float,
+        nargs="*",
+        default=[0.015, 0.025, 0.040, 0.060, 0.080],
+        help="Triangle-only second-layer outside-in horizontal pre-place distances.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-side-place-apex-down-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.105, 0.115, 0.090, 0.075, 0.060, 0.045],
+        help="Triangle-only side-place contact heights measured downward from the apex.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-place-oblique-z-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.040, 0.070, 0.100],
+        help="Triangle-only second-layer extra upward offsets for oblique outside-in pre-place hovers.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-oblique-release-tilt-degs",
+        type=float,
+        nargs="*",
+        default=[15.0, 20.0, 30.0, 35.0, 45.0, 50.0],
+        help="Triangle-only oblique outside-in release approach tilt variants.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-oblique-release-standoffs-m",
+        type=float,
+        nargs="*",
+        default=[0.015, 0.020, 0.030, 0.035, 0.050],
+        help="Triangle-only oblique outside-in TCP standoff variants.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-place-topdown-heights-m",
+        type=float,
+        nargs="*",
+        default=[0.080, 0.060, 0.040, 0.020, 0.010],
+        help="Triangle-only second-layer high-to-low vertical pre-place heights tried after horizontal and oblique side pushes.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-outside-path-tcp-insets-m",
+        type=float,
+        nargs="*",
+        default=[0.016, 0.024, 0.032, 0.008],
+        help="Triangle-only near-contact release TCP offsets toward the room interior while the triangle body still approaches from outside.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-outside-path-tcp-up-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.015, 0.030, 0.045],
+        help="Triangle-only vertical TCP offsets for outside-path compensated release relations.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-target-paired-candidate-limit",
+        type=int,
+        default=320,
+        help="Triangle-only cap for target-paired grasp/release relations after priority sorting.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-parallel-place-sources-per-grasp",
+        type=int,
+        default=16,
+        help="Triangle-only cap on side/oblique/topdown pre-place candidates paired per grasp relation.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-start-lift-distances-m",
+        type=float,
+        nargs="*",
+        default=[0.130, 0.080, 0.040],
+        help="Triangle-only post-grasp lift distances tried before transport planning.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-grasp-contact-gate",
+        dest="jimu_triangle_grasp_contact_gate",
+        action="store_true",
+        default=True,
+        help="Reject triangle grasp candidates whose closed-pad contact metric is offset from the triangle prism.",
+    )
+    parser.add_argument(
+        "--no-jimu-triangle-grasp-contact-gate",
+        dest="jimu_triangle_grasp_contact_gate",
+        action="store_false",
+        help="Disable the triangle-only closed-pad contact metric gate.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-grasp-max-pad-surface-distance-m",
+        type=float,
+        default=0.0015,
+        help="Triangle-only max closed pad inner-surface distance from the triangle face.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-grasp-max-offset-m",
+        type=float,
+        default=0.002,
+        help="Triangle-only max aggregate grasp offset before rejecting a candidate.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-grasp-min-axis-alignment",
+        type=float,
+        default=0.90,
+        help="Triangle-only minimum |dot(gripper closing axis, triangle thickness axis)|.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-grasp-silhouette-tol-m",
+        type=float,
+        default=0.002,
+        help="Triangle-only allowed width-height silhouette miss distance.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-grasp-min-contact-half-width-m",
+        type=float,
+        default=0.010,
+        help="Triangle-only minimum available half-width at the projected contact height.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-apex-horizontal-grasp-min-contact-half-width-m",
+        type=float,
+        default=0.0060,
+        help="Triangle-only relaxed minimum half-width for explicitly marked horizontal apex pinch candidates.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-apex-horizontal-max-lateral-offset-m",
+        type=float,
+        default=0.005,
+        help="Triangle-only max pad-midpoint lateral offset from the intended apex pinch contact point.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-closed-pad-gap-m",
+        type=float,
+        default=0.0,
+        help="Optional closed simulated pad-center gap for pre-close triangle contact screening; <=0 derives it from triangle thickness.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-grasp-pad-gap-tol-m",
+        type=float,
+        default=0.0015,
+        help="Triangle-only allowed pad-center gap excess beyond the object thickness plus pad sizes.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-pad-half-size-m",
+        type=float,
+        default=0.0030,
+        help="Effective half size of the simulated pad contact cube used to convert pad-center gap into pad-surface distance.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-actual-closed-max-pad-gap-m",
+        type=float,
+        default=0.040,
+        help="Triangle-only post-close maximum real simulated pad-center gap before the grasp is considered not closed.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-place-fail-actual-grasp-diagnostic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="When triangle grasp IK passes but no place IK pair exists, close the simulated gripper at the best grasp q and log actual pad contact before returning failure.",
+    )
+    parser.add_argument(
+        "--jimu-triangle-place-ik-seed-from-cycle-start",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Triangle-only: seed second-layer place hover/release IK from the cycle start q instead of the far-source grasp q.",
     )
     parser.add_argument(
         "--fast-chain-screening",
@@ -2568,8 +5740,257 @@ def build_arg_parser():
 
 def parse_args():
     args = build_arg_parser().parse_args()
+    if not bool(getattr(args, "jimu_full_roof_v9_disable_native_fd_stdout_suppression", True)):
+        args.jimu_full_roof_disable_native_fd_stdout_suppression = False
+    if bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)):
+        args.jimu_full_roof_robust_reliable_v11 = True
+    if bool(getattr(args, "jimu_full_roof_robust_reliable_v11", False)):
+        args.jimu_full_roof_robust_fast_v10 = True
+    if bool(getattr(args, "jimu_full_roof_robust_fast_v10", False)):
+        args.jimu_full_roof_robust_fast_v9 = True
+    if bool(getattr(args, "jimu_full_roof_robust_fast_v9", False)):
+        args.jimu_full_roof_fast_v7 = True
+    if bool(getattr(args, "jimu_full_roof_fast_v7", False)):
+        args.jimu_grid_relation_count = 32 if bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)) else 24
+        args.fast_chain_cuda_graph_ik_fixed_batch_size = 32
+        args.jimu_triangle_fast_onepass = True
+        args.jimu_triangle_fast_v6 = True
+        args.jimu_triangle_fast_primary_only_first_pass = True
+        args.jimu_triangle_fast_v6_relation_slots = min(
+            max(int(getattr(args, "jimu_triangle_fast_v6_relation_slots", 24) or 24), 1),
+            24,
+        )
+        args.jimu_triangle_fast_max_motiongen_chains = min(
+            max(int(getattr(args, "jimu_triangle_fast_max_motiongen_chains", 4) or 4), 1),
+            4,
+        )
+        args.jimu_triangle_fast_wide_fallback_families = False
+        args.jimu_triangle_diagnostic_broad_scan = False
+        args.jimu_triangle_robust_complete_chains = 1
+        args.jimu_triangle_robust_min_complete_chains = 1
+        args.jimu_triangle_robust_adaptive_chain_cap = 1
+        args.jimu_triangle_robust_final_contact_checks = min(
+            max(int(getattr(args, "jimu_triangle_robust_final_contact_checks", 4) or 4), 1),
+            4,
+        )
+        args.jimu_square_wall_xy_robust_v1 = True
+        args.jimu_square_wall_robust_wide_budget = "auto" if bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)) else "off"
+        if bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)):
+            args.jimu_square_wall_robust_fast_top_pairs = max(
+                int(getattr(args, "jimu_square_wall_robust_fast_top_pairs", 8) or 8),
+                12,
+            )
+        args.jimu_square_wall_robust_fast_top_pairs = min(
+            max(int(getattr(args, "jimu_square_wall_robust_fast_top_pairs", 8) or 8), 1),
+            12 if bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)) else 8,
+        )
+        args.jimu_triangle_start_lift_distances_m = [0.130]
+        args.sim_motion_suppress_solver_stdout = True
+        args.sim_motion_suppress_step_stdout = True
+        args.jimu_full_roof_fast_quiet_child_stdout = True
+        args.jimu_full_roof_fast_write_detail_log = False
+        args.jimu_triangle_pair_first_direct_transport_before_lift = True
+        args.planning_profile_in_memory_only = True
+        args.jimu_release_pos_tol_m = 0.005
+        args.jimu_release_rot_tol_deg = 5.0
+        args.jimu_fail_on_release_pose_error = True
     _configure_curobo_torch_extensions(args)
     return args
+
+
+def _path_from_replay_value(value) -> Path | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return Path(text).expanduser()
+
+
+def _build_replay_planner(payload: dict):
+    cfg = payload.get("planner_config", {}) if isinstance(payload, dict) else {}
+    robot_cfg_path = _path_from_replay_value(cfg.get("robot_cfg_path"))
+    planner = curobo_wrapper.RM75CuRoboPlanner(
+        curobo_wrapper.RM75CuRoboPlannerConfig(
+            curobo_root=Path(str(cfg.get("curobo_root") or ".")).expanduser(),
+            urdf=Path(str(cfg.get("urdf") or "")).expanduser(),
+            robot_cfg_path=robot_cfg_path,
+            ee_link=str(cfg.get("ee_link") or "gripper_tcp"),
+            device=str(cfg.get("device") or "cuda:0"),
+            torch_extensions_dir=Path(str(cfg.get("torch_extensions_dir") or curobo_wrapper.DEFAULT_TORCH_EXTENSIONS_DIR)).expanduser(),
+            cuda_arch_list=None if cfg.get("cuda_arch_list") is None else str(cfg.get("cuda_arch_list")),
+            num_ik_seeds=int(cfg.get("num_ik_seeds", 64) or 64),
+            num_trajopt_seeds=int(cfg.get("num_trajopt_seeds", 1) or 1),
+            num_graph_seeds=int(cfg.get("num_graph_seeds", 1) or 1),
+            interpolation_dt=float(cfg.get("interpolation_dt", 0.02) or 0.02),
+            position_threshold=float(cfg.get("position_threshold", 0.005) or 0.005),
+            rotation_threshold=float(cfg.get("rotation_threshold", 0.05) or 0.05),
+            use_cuda_graph=bool(cfg.get("use_cuda_graph", False)),
+            self_collision_check=bool(cfg.get("self_collision_check", True)),
+            self_collision_opt=bool(cfg.get("self_collision_opt", True)),
+            collision_activation_distance=float(cfg.get("collision_activation_distance", 0.02) or 0.02),
+            profile_motiongen_internal_ik=bool(cfg.get("profile_motiongen_internal_ik", False)),
+        )
+    )
+    world = payload.get("world", {}) if isinstance(payload.get("world", {}), dict) else {}
+    planner.set_world_from_obstacles(
+        cuboids=list(world.get("cuboids_in_base", []) or []),
+        meshes=list(world.get("meshes_in_base", []) or []),
+    )
+    attached = payload.get("attached_payload")
+    if isinstance(attached, dict) and bool(attached.get("active", False)):
+        attach_kwargs = dict(attached.get("attach_kwargs", {}) or {})
+        planner.attach_object_box_to_robot(
+            attached.get("current_q"),
+            attached.get("box_dims"),
+            object_pose_world=attached.get("object_pose_base"),
+            world_z_offset=float(attached.get("world_z_offset", 0.0) or 0.0),
+            **attach_kwargs,
+        )
+    disabled_links = list(payload.get("disabled_links_tuple", []) or [])
+    if disabled_links:
+        planner.set_world_collision_for_links(disabled_links, enabled=False)
+    return planner
+
+
+def _run_native_motiongen_replay_case(args, replay_path: Path) -> int:
+    replay_path = replay_path.expanduser().resolve()
+    report_path = replay_path.with_name(replay_path.stem + "_result.json")
+    payload = json.loads(replay_path.read_text(encoding="utf-8"))
+    result_payload = {
+        "schema_version": 1,
+        "replay_case": str(replay_path),
+        "started_at_s": time.time(),
+        "classification": "replay_input_invalid",
+        "motiongen_api": str(payload.get("motiongen_api", "")),
+        "candidate_count": int(payload.get("candidate_count", 0) or 0),
+        "candidate_labels": list(payload.get("candidate_labels", []) or []),
+    }
+    try:
+        planner = _build_replay_planner(payload)
+        api = str(payload.get("motiongen_api", ""))
+        kwargs = dict(payload.get("call_kwargs", {}) or {})
+        start_qs = list(payload.get("start_qs", []) or [])
+        goal_poses = list(payload.get("goal_poses", []) or [])
+        goal_qs = list(payload.get("goal_qs", []) or [])
+        if api == "plan_batch_start_goal_pairs":
+            results = planner.plan_batch_start_goal_pairs(start_qs, goal_poses, **kwargs)
+        elif api == "plan_to_pose":
+            if not start_qs or not goal_poses:
+                raise ValueError("plan_to_pose replay requires one start_q and one goal_pose")
+            results = [planner.plan_to_pose(start_qs[0], goal_poses[0], **kwargs)]
+        elif api == "plan_to_joint_state":
+            if not start_qs or not goal_qs:
+                raise ValueError("plan_to_joint_state replay requires one start_q and one goal_q")
+            results = [planner.plan_to_joint_state(start_qs[0], goal_qs[0], **kwargs)]
+        elif api == "plan_goalset_to_poses":
+            if not start_qs:
+                raise ValueError("plan_goalset_to_poses replay requires one start_q")
+            results = [planner.plan_goalset_to_poses(start_qs[0], goal_poses, **kwargs)]
+        elif api == "plan_batch_to_poses":
+            if not start_qs:
+                raise ValueError("plan_batch_to_poses replay requires one start_q")
+            results = planner.plan_batch_to_poses(start_qs[0], goal_poses, **kwargs)
+        else:
+            raise ValueError(f"unsupported replay motiongen_api={api!r}")
+        summaries = []
+        for item in list(results or []):
+            joint_path = getattr(item, "joint_path", None)
+            goal_joint = getattr(item, "goal_joint", None)
+            summaries.append(
+                {
+                    "success": bool(getattr(item, "success", False)),
+                    "status": str(getattr(item, "status", "")),
+                    "waypoints": 0 if joint_path is None else int(np.asarray(joint_path).shape[0]),
+                    "solve_time": float(getattr(item, "solve_time", 0.0) or 0.0),
+                    "ik_time": float(getattr(item, "ik_time", 0.0) or 0.0),
+                    "trajopt_time": float(getattr(item, "trajopt_time", 0.0) or 0.0),
+                    "goal_joint": None if goal_joint is None else np.asarray(goal_joint, dtype=np.float32).reshape(-1).tolist(),
+                    "joint_path": None if joint_path is None else np.asarray(joint_path, dtype=np.float32).tolist(),
+                    "debug": dict(getattr(item, "debug", {}) or {}),
+                }
+            )
+        result_payload["results"] = summaries
+        result_payload["classification"] = "replay_success" if any(item.get("success") for item in summaries) else "replay_motiongen_failure"
+        return_code = 0
+    except Exception as exc:
+        result_payload["classification"] = "replay_input_invalid"
+        result_payload["error"] = f"{type(exc).__name__}: {exc}"
+        result_payload["traceback_tail"] = traceback.format_exc()[-4000:]
+        return_code = 3
+    finally:
+        result_payload["finished_at_s"] = time.time()
+        result_payload["elapsed_s"] = float(result_payload["finished_at_s"] - result_payload["started_at_s"])
+        report_path.write_text(json.dumps(result_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        print(f"[native-replay] classification={result_payload['classification']} report={report_path}")
+    return return_code
+
+
+def _run_collision_world_replay_case(args, replay_path: Path) -> int:
+    replay_path = replay_path.expanduser().resolve()
+    report_path = replay_path.with_name(replay_path.stem + "_result.json")
+    payload = json.loads(replay_path.read_text(encoding="utf-8"))
+    result_payload = {
+        "schema_version": 1,
+        "replay_case": str(replay_path),
+        "started_at_s": time.time(),
+        "classification": "replay_world_input_invalid",
+        "native_stage": str(payload.get("native_stage", "")),
+        "label": str(payload.get("label", "")),
+    }
+    try:
+        planner = _build_replay_planner(
+            {
+                "planner_config": payload.get("planner_config", {}),
+                "world": {"cuboids_in_base": [], "meshes_in_base": []},
+            }
+        )
+        world = payload.get("world", {}) if isinstance(payload.get("world", {}), dict) else {}
+        cuboids_in_base = list(world.get("cuboids_in_base", []) or [])
+        meshes_in_base = list(world.get("meshes_in_base", []) or [])
+        planner.set_world_from_obstacles(cuboids=cuboids_in_base, meshes=meshes_in_base)
+        disabled_links = list(payload.get("disabled_links_tuple", []) or [])
+        if disabled_links:
+            planner.set_world_collision_for_links(disabled_links, enabled=False)
+        attached = payload.get("attached_payload")
+        attach_ok = None
+        if isinstance(attached, dict) and bool(attached.get("active", False)):
+            attach_kwargs = dict(attached.get("attach_kwargs", {}) or {})
+            attach_ok = planner.attach_object_box_to_robot(
+                attached.get("current_q"),
+                attached.get("box_dims"),
+                object_pose_world=attached.get("object_pose_base"),
+                world_z_offset=float(attached.get("world_z_offset", 0.0) or 0.0),
+                **attach_kwargs,
+            )
+        result_payload.update(
+            {
+                "classification": "replay_world_update_success",
+                "cuboid_count": len(cuboids_in_base),
+                "mesh_count": len(meshes_in_base),
+                "disabled_link_count": len(disabled_links),
+                "attached_payload_active": bool(getattr(planner, "attached_object_active", False)),
+                "attached_payload_attach_ok": attach_ok,
+                "native_session_id": int(getattr(planner, "_native_session_id", 0) or 0),
+                "motiongen_instance_id": id(getattr(planner, "motion_gen", None)),
+            }
+        )
+        return_code = 0
+    except Exception as exc:
+        result_payload["classification"] = "replay_world_update_failure"
+        result_payload["error"] = f"{type(exc).__name__}: {exc}"
+        result_payload["traceback_tail"] = traceback.format_exc()[-4000:]
+        return_code = 3
+    finally:
+        result_payload["finished_at_s"] = time.time()
+        result_payload["elapsed_s"] = float(result_payload["finished_at_s"] - result_payload["started_at_s"])
+        report_path.write_text(json.dumps(result_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        print(f"[world-replay] classification={result_payload['classification']} report={report_path}")
+    return return_code
+
+
+def _argv_has_option(option_name: str) -> bool:
+    return any(item == option_name or str(item).startswith(option_name + "=") for item in sys.argv[1:])
 
 
 def _detect_empty_grasp_after_lift(
@@ -2750,6 +6171,16 @@ def _execute_fused_place_hover_release_with_async_empty_check(
                     prof["success"] = False
                     prof["status"] = "DENSE_VALIDATE_FAIL"
                     return False, None, check_result
+                if not _validate_jimu_held_piece_geometry_path_if_needed(
+                    demo,
+                    args,
+                    q_start,
+                    fused_path,
+                    label=f"{label}_pre_execute",
+                ):
+                    prof["success"] = False
+                    prof["status"] = "JIMU_HELD_GEOMETRY_VALIDATE_FAIL"
+                    return False, None, check_result
             ok, q_sent = targeted.base.execute_pose_path_stage(
                 demo,
                 bridge_mod,
@@ -2793,6 +6224,16 @@ def _execute_fused_place_hover_release_with_async_empty_check(
         if not dense_ok:
             prof["success"] = False
             prof["status"] = "DENSE_VALIDATE_FAIL"
+            return False, None, check_result
+        if not _validate_jimu_held_piece_geometry_path_if_needed(
+            demo,
+            args,
+            q_start,
+            fused_path,
+            label=f"{label}_real_pre_execute",
+        ):
+            prof["success"] = False
+            prof["status"] = "JIMU_HELD_GEOMETRY_VALIDATE_FAIL"
             return False, None, check_result
 
         def _start_async_empty_check(_q_cmd: np.ndarray, stop_event: threading.Event) -> None:
@@ -3428,8 +6869,9 @@ def _attach_transport_payload_to_curobo(planner, demo, args, *, label: str) -> b
                 f"[curobo] {label} attach pose converted world->base: "
                 f"world_p={np.round(obj_pose_attach[:3], 4).tolist()}, "
                 f"base_p={np.round(obj_pose_attach_for_curobo[:3], 4).tolist()}"
-            )
+        )
         base_z_offset = float(getattr(args, "curobo_attach_world_z_offset_m", 0.002))
+        final_z_offset = float(base_z_offset)
         _bump_profile_counter("attach_object_count")
         ok = planner.attach_object_box_to_robot(
             current_q,
@@ -3459,6 +6901,7 @@ def _attach_transport_payload_to_curobo(planner, demo, args, *, label: str) -> b
                     f"reattaching with world_z_offset={adjusted_offset:.4f}m"
                 )
                 planner.detach_object_from_robot()
+                final_z_offset = float(adjusted_offset)
                 _bump_profile_counter("attach_object_count")
                 ok = planner.attach_object_box_to_robot(
                     current_q,
@@ -3475,6 +6918,22 @@ def _attach_transport_payload_to_curobo(planner, demo, args, *, label: str) -> b
                             f"z={adjusted_bottom_z:.4f}m"
                         )
         if ok and getattr(planner, "attached_object_active", False):
+            planner._jimu_last_attach_payload_artifact = {
+                "active": True,
+                "label": str(label),
+                "current_q": np.asarray(current_q, dtype=np.float32).reshape(-1)[:7].tolist(),
+                "box_dims": np.asarray(attach_box_dims, dtype=np.float32).reshape(3).tolist(),
+                "raw_dims": np.asarray(raw_dims, dtype=np.float32).reshape(3).tolist(),
+                "scale_xy": float(scale_xy),
+                "scale_z": float(scale_z),
+                "object_pose_base": np.asarray(obj_pose_attach_for_curobo, dtype=np.float32).reshape(7).tolist(),
+                "world_z_offset": float(final_z_offset),
+                "attach_kwargs": _json_safe_for_replay(attach_kwargs),
+            }
+            try:
+                args._native_last_attached_payload = planner._jimu_last_attach_payload_artifact
+            except Exception:
+                pass
             if bool(getattr(args, "curobo_debug", False)):
                 _visualize_attached_spheres(planner, demo, args)
             profile_success = True
@@ -4059,6 +7518,7 @@ def _refresh_curobo_world(
     extra_scene_obstacles: list[dict] | None = None,
 ) -> None:
     _bump_profile_counter("world_refresh_count")
+    _write_native_stage_checkpoint(args, "collision_world_update", phase="enter", label=label)
     if planner.collision_enabled:
         requested_excludes = {
             curobo_wrapper.normalize_object_name(x)
@@ -4085,8 +7545,22 @@ def _refresh_curobo_world(
             cuboids.append(_build_virtual_table_cuboid(args))
         world_signature = _world_obstacle_signature(cuboids, meshes)
         world_changed = world_signature != getattr(planner, "_persistent_world_signature", None)
+        try:
+            args._native_last_world_signature = _json_safe_for_replay(world_signature)
+            args._native_last_world_signature_hash = _stable_short_hash(world_signature)
+        except Exception:
+            pass
         planner._last_world_changed = bool(world_changed)
         planner._last_world_cache_hit = not bool(world_changed)
+        _write_native_stage_checkpoint(
+            args,
+            "collision_world_update",
+            phase="pre_native",
+            label=label,
+            cuboid_count=len(cuboids),
+            mesh_count=len(meshes),
+            world_changed=bool(world_changed),
+        )
         if world_changed:
             targeted.base.sync_curobo_collision_world_visuals(
                 demo.env,
@@ -4105,9 +7579,48 @@ def _refresh_curobo_world(
                 meshes,
                 demo,
             )
+            replay_path = _write_collision_world_replay_artifact(
+                planner,
+                args,
+                label=label,
+                cuboids=cuboids,
+                meshes=meshes,
+                cuboids_in_base=cuboids_in_base,
+                meshes_in_base=meshes_in_base,
+                include_active_object=include_active_object,
+                include_table=include_table,
+                exclude_object_names=requested_excludes,
+                world_signature=world_signature,
+                world_changed=world_changed,
+            )
+            planner._jimu_last_world_cuboids_in_base = _json_safe_for_replay(cuboids_in_base)
+            planner._jimu_last_world_meshes_in_base = _json_safe_for_replay(meshes_in_base)
+            planner._jimu_last_collision_world_replay_path = "" if replay_path is None else str(replay_path)
+            planner._jimu_world_revision = int(getattr(planner, "_jimu_world_revision", 0) or 0) + 1
+            if _jimu_full_roof_robust_fast_v10_enabled(args):
+                invalidate = getattr(planner, "_invalidate_cuda_graph_batch_ik_solvers", None)
+                if callable(invalidate):
+                    invalidate()
             with _CUROBO_GPU_LOCK:
                 planner.set_world_from_obstacles(cuboids=cuboids_in_base, meshes=meshes_in_base)
             planner._persistent_world_signature = world_signature
+        else:
+            replay_path = _write_collision_world_replay_artifact(
+                planner,
+                args,
+                label=label,
+                cuboids=cuboids,
+                meshes=meshes,
+                cuboids_in_base=getattr(planner, "_jimu_last_world_cuboids_in_base", []) or [],
+                meshes_in_base=getattr(planner, "_jimu_last_world_meshes_in_base", []) or [],
+                include_active_object=include_active_object,
+                include_table=include_table,
+                exclude_object_names=requested_excludes,
+                world_signature=world_signature,
+                world_changed=world_changed,
+            )
+            if replay_path is not None:
+                planner._jimu_last_collision_world_replay_path = str(replay_path)
         if requested_excludes:
             print(
                 f"[curobo] {label} world: excluded scene obstacle(s): {sorted(requested_excludes)}"
@@ -4144,6 +7657,17 @@ def _refresh_curobo_world(
         print(f"[curobo] planner is in embedded free-space mode for {label}")
     else:
         _clear_visualized_attached_spheres(demo)
+    _write_native_stage_checkpoint(
+        args,
+        "collision_world_update",
+        phase="exit",
+        label=label,
+        world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        native_session_id=int(getattr(planner, "_native_session_id", 0) or 0),
+        replay_artifact=str(getattr(planner, "_jimu_last_collision_world_replay_path", "") or ""),
+        world_signature_hash=_stable_short_hash(getattr(planner, "_persistent_world_signature", None)),
+        motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+    )
 
 
 def _direct_grasp_target_contact_only_disabled_links(planner) -> list[str]:
@@ -4225,7 +7749,88 @@ def _normalize_disabled_world_collision_links(planner, disabled_world_collision_
 def _set_world_collision_for_links(planner, link_names, *, enabled: bool, label: str) -> list[str]:
     normalized = _normalize_disabled_world_collision_links(planner, link_names)
     if normalized:
+        native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+        fixed_disabled = set(getattr(planner, "_jimu_fixed_disabled_world_collision_links", set()) or set())
+        normalized_set = set(normalized)
+        if (
+            fixed_disabled
+            and normalized_set.issubset(fixed_disabled)
+        ):
+            _bump_profile_counter("v13_fixed_planner_view_link_toggle_suppressed")
+            _write_native_stage_checkpoint(
+                native_args,
+                "collision_link_toggle_suppressed",
+                phase="skip",
+                label=label,
+                enabled=bool(enabled),
+                link_count=len(normalized),
+                link_names=list(normalized),
+                disabled_links_tuple=tuple(sorted(fixed_disabled)),
+                planner_view_key=getattr(planner, "_jimu_motiongen_planner_view_key", None),
+                world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+                motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+                reason="v13_fixed_planner_view_collision_mask",
+            )
+            return normalized
+        v11_attached_only = (
+            _jimu_full_roof_robust_reliable_v11_enabled(native_args)
+            and _native_stage_asset_family(native_args) == "triangle"
+            and set(normalized) == {"attached_object"}
+        )
+        if v11_attached_only:
+            _bump_profile_counter("v11_attached_object_toggle_suppressed")
+            _write_native_stage_checkpoint(
+                native_args,
+                "collision_link_toggle_suppressed",
+                phase="skip",
+                label=label,
+                enabled=bool(enabled),
+                link_count=len(normalized),
+                link_names=list(normalized),
+                disabled_links_tuple=tuple(sorted(normalized)),
+                planner_view_key=("v11_strict_attached_object_enabled", _native_stage_asset_family(native_args)),
+                world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+                motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+                reason="v11_keeps_attached_object_world_collision_enabled",
+            )
+            return normalized
+        if _jimu_full_roof_robust_reliable_v11_enabled(native_args):
+            _bump_profile_counter("v11_dynamic_link_toggle_leak")
+        _write_native_stage_checkpoint(
+            native_args,
+            "collision_link_toggle",
+            phase="enter",
+            label=label,
+            enabled=bool(enabled),
+            link_count=len(normalized),
+            link_names=list(normalized),
+            disabled_links_tuple=tuple(sorted(normalized)),
+            planner_view_key=("dynamic_link_toggle", tuple(sorted(normalized)), bool(enabled)),
+            world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+            motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+        )
         planner.set_world_collision_for_links(normalized, enabled=enabled)
+        if _jimu_full_roof_robust_fast_v10_enabled(native_args):
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+        _write_native_stage_checkpoint(
+            native_args,
+            "collision_link_toggle",
+            phase="exit",
+            label=label,
+            enabled=bool(enabled),
+            link_count=len(normalized),
+            link_names=list(normalized),
+            disabled_links_tuple=tuple(sorted(normalized)),
+            planner_view_key=("dynamic_link_toggle", tuple(sorted(normalized)), bool(enabled)),
+            world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+            motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+        )
         action = "re-enabled" if enabled else "temporarily disabled"
         print(f"[curobo] {label} {action} world collision for links: {normalized}")
     return normalized
@@ -5724,6 +9329,713 @@ def _pose_from_world_matrix(T_world_pose: np.ndarray):
     )
 
 
+def _world_matrix_from_link_or_none(demo, link_name: str) -> np.ndarray | None:
+    link = _get_robot_link_by_name(demo, link_name)
+    if link is None or getattr(link, "pose", None) is None:
+        return None
+    try:
+        return _pose_to_matrix_from_pose_obj(link.pose).astype(np.float32)
+    except Exception:
+        return None
+
+
+def _world_matrix_from_pose_owner_or_none(owner) -> np.ndarray | None:
+    pose = getattr(owner, "pose", None)
+    if pose is None:
+        return None
+    try:
+        return _pose_to_matrix_from_pose_obj(pose).astype(np.float32)
+    except Exception:
+        return None
+
+
+def _world_matrix_from_sim_finger_pad_or_none(demo, attr_name: str) -> np.ndarray | None:
+    try:
+        agent = demo.base_env.agent
+    except Exception:
+        agent = None
+    if agent is None:
+        return None
+    return _world_matrix_from_pose_owner_or_none(getattr(agent, attr_name, None))
+
+
+def _jimu_triangle_axes_from_pose(T_world_obj: np.ndarray, object_dims: np.ndarray | None) -> dict | None:
+    T_world_obj = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+    try:
+        dims = np.asarray(object_dims, dtype=np.float32).reshape(3)
+    except Exception:
+        dims = np.asarray([0.074, 0.0065, 0.135], dtype=np.float32)
+    if not np.all(np.isfinite(dims)) or float(np.min(dims)) <= 0.0:
+        dims = np.asarray([0.074, 0.0065, 0.135], dtype=np.float32)
+    axis_order = list(np.argsort(dims))
+    thickness_idx = int(axis_order[0])
+    height_idx = int(np.argmax([abs(float(T_world_obj[2, idx])) for idx in range(3)]))
+    width_candidates = [idx for idx in range(3) if idx not in {thickness_idx, height_idx}]
+    width_idx = int(width_candidates[0] if width_candidates else axis_order[1])
+    half = (dims * 0.5).astype(np.float32)
+    return {
+        "dims": dims.astype(np.float32),
+        "half": half,
+        "width_idx": width_idx,
+        "thickness_idx": thickness_idx,
+        "height_idx": height_idx,
+        "width_axis": T_world_obj[:3, width_idx].astype(np.float32),
+        "thickness_axis": T_world_obj[:3, thickness_idx].astype(np.float32),
+        "height_axis": T_world_obj[:3, height_idx].astype(np.float32),
+    }
+
+
+def _jimu_triangle_contact_threshold(args) -> dict[str, float]:
+    return {
+        "max_pad_surface_distance_m": float(max(getattr(args, "jimu_triangle_grasp_max_pad_surface_distance_m", 0.004), 0.0)),
+        "max_offset_m": float(max(getattr(args, "jimu_triangle_grasp_max_offset_m", 0.005), 0.0)),
+        "min_axis_alignment": float(np.clip(getattr(args, "jimu_triangle_grasp_min_axis_alignment", 0.90), 0.0, 1.0)),
+        "silhouette_tol_m": float(max(getattr(args, "jimu_triangle_grasp_silhouette_tol_m", 0.002), 0.0)),
+        "min_contact_half_width_m": float(max(getattr(args, "jimu_triangle_grasp_min_contact_half_width_m", 0.010), 0.0)),
+        "apex_horizontal_min_contact_half_width_m": float(max(getattr(args, "jimu_triangle_apex_horizontal_grasp_min_contact_half_width_m", 0.0020), 0.0)),
+        "closed_pad_gap_m": float(max(getattr(args, "jimu_triangle_closed_pad_gap_m", 0.0), 0.0)),
+        "pad_gap_tol_m": float(max(getattr(args, "jimu_triangle_grasp_pad_gap_tol_m", 0.0015), 0.0)),
+        "pad_half_size_m": float(max(getattr(args, "jimu_triangle_pad_half_size_m", 0.0030), 0.0)),
+        "actual_closed_max_gap_m": float(max(getattr(args, "jimu_triangle_actual_closed_max_pad_gap_m", 0.040), 0.0)),
+    }
+
+
+def _jimu_triangle_fast_candidate_geometry_metric(
+    args,
+    T_world_obj: np.ndarray,
+    T_world_tcp: np.ndarray,
+    object_dims: np.ndarray | None,
+    candidate: dict | None,
+) -> dict:
+    T_world_obj = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+    T_world_tcp = np.asarray(T_world_tcp, dtype=np.float32).reshape(4, 4)
+    candidate = dict(candidate or {})
+    axes = _jimu_triangle_axes_from_pose(T_world_obj, object_dims)
+    if axes is None:
+        return {
+            "passed": False,
+            "reason": "TRIANGLE_METRIC_BAD_DIMS",
+            "failure_reasons": ["TRIANGLE_METRIC_BAD_DIMS"],
+        }
+    thresholds = _jimu_triangle_contact_threshold(args)
+    dims = axes["dims"]
+    half = axes["half"]
+    width_idx = int(axes["width_idx"])
+    thickness_idx = int(axes["thickness_idx"])
+    height_idx = int(axes["height_idx"])
+    closing_axis = _normalize(T_world_tcp[:3, 1].astype(np.float32))
+    if closing_axis is None:
+        closing_axis = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    width_axis_world = _normalize(axes["width_axis"])
+    if width_axis_world is None:
+        width_axis_world = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    thickness_axis = _normalize(axes["thickness_axis"])
+    if thickness_axis is None:
+        thickness_axis = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    label = str(candidate.get("label", "") or "").lower()
+    apex_horizontal_pinch = bool(candidate.get("jimu_triangle_apex_horizontal_pinch", False)) or "apex_horizontal_pinch" in label
+    apex_edge_pinch = bool(candidate.get("jimu_triangle_apex_edge_pinch", False)) or "apex_edge_pinch" in label
+    expected_contact_axis = width_axis_world if apex_edge_pinch else thickness_axis
+    closing_axis_alignment = float(abs(np.dot(closing_axis, expected_contact_axis)))
+
+    pad_half_size = float(thresholds["pad_half_size_m"])
+    half_thickness = float(half[thickness_idx])
+    expected_contact_pad_gap = float(max(2.0 * (half_thickness + pad_half_size), 0.0))
+    try:
+        candidate_expected_gap = float(candidate.get("jimu_triangle_expected_pad_gap_m", 0.0) or 0.0)
+    except Exception:
+        candidate_expected_gap = 0.0
+    if np.isfinite(candidate_expected_gap) and candidate_expected_gap > 1e-6:
+        expected_contact_pad_gap = float(candidate_expected_gap)
+    configured_gap = float(thresholds["closed_pad_gap_m"])
+    pad_gap = configured_gap if configured_gap > 1e-6 else expected_contact_pad_gap
+    pad_mid_world = T_world_tcp[:3, 3].astype(np.float32) + T_world_tcp[:3, 2].astype(np.float32) * (-0.003485)
+    pad_a_world = (pad_mid_world + closing_axis * (pad_gap * 0.5)).astype(np.float32)
+    pad_b_world = (pad_mid_world - closing_axis * (pad_gap * 0.5)).astype(np.float32)
+    pad_gap_excess = max(0.0, float(pad_gap) - expected_contact_pad_gap)
+
+    inv_R_obj = T_world_obj[:3, :3].T.astype(np.float32)
+    obj_t = T_world_obj[:3, 3].astype(np.float32)
+    pad_a_local = (inv_R_obj @ (pad_a_world - obj_t)).astype(np.float32)
+    pad_b_local = (inv_R_obj @ (pad_b_world - obj_t)).astype(np.float32)
+    mid_local = ((pad_a_local + pad_b_local) * 0.5).astype(np.float32)
+    shape_mid_local = mid_local
+    if (apex_horizontal_pinch or apex_edge_pinch) and candidate:
+        try:
+            expected_contact_local = np.asarray(
+                candidate.get("jimu_triangle_expected_contact_local_m"),
+                dtype=np.float32,
+            ).reshape(3)
+            if np.all(np.isfinite(expected_contact_local)):
+                shape_mid_local = expected_contact_local
+        except Exception:
+            shape_mid_local = mid_local
+
+    left_surface_distance = max(
+        0.0,
+        abs(float(pad_a_local[thickness_idx])) - pad_half_size - half_thickness,
+    )
+    right_surface_distance = max(
+        0.0,
+        abs(float(pad_b_local[thickness_idx])) - pad_half_size - half_thickness,
+    )
+    midpoint_thickness_error = abs(float(shape_mid_local[thickness_idx]))
+    midpoint_thickness_excess = max(0.0, midpoint_thickness_error - half_thickness)
+    local_width = float(shape_mid_local[width_idx])
+    local_height = float(shape_mid_local[height_idx])
+    half_width = float(half[width_idx])
+    half_height = float(half[height_idx])
+    clamped_height = float(np.clip(local_height, -half_height, half_height))
+    if half_height > 1e-8:
+        available_half_width = half_width * max(0.0, (half_height - clamped_height) / (2.0 * half_height))
+    else:
+        available_half_width = 0.0
+    height_error = max(local_height - half_height, -half_height - local_height, 0.0)
+    width_error = max(abs(local_width) - available_half_width, 0.0)
+    silhouette_error = float(np.hypot(width_error, height_error))
+    apex_width_margin = float(available_half_width - abs(local_width))
+    if apex_edge_pinch:
+        edge_pad_center_abs_width = max(float(available_half_width + pad_half_size), 0.0)
+        left_surface_distance = abs(abs(float(pad_a_local[width_idx])) - edge_pad_center_abs_width)
+        right_surface_distance = abs(abs(float(pad_b_local[width_idx])) - edge_pad_center_abs_width)
+
+    aggregate_offset = float(
+        max(
+            left_surface_distance,
+            right_surface_distance,
+            pad_gap_excess,
+            midpoint_thickness_excess,
+            silhouette_error,
+        )
+    )
+    min_contact_half_width = float(
+        thresholds["apex_horizontal_min_contact_half_width_m"]
+        if (apex_horizontal_pinch or apex_edge_pinch)
+        else thresholds["min_contact_half_width_m"]
+    )
+    failure_reasons: list[str] = []
+    allow_axis_misaligned = "topdown_apex" in label and "close_width" not in label
+    min_axis_alignment = float(thresholds["min_axis_alignment"])
+    if apex_edge_pinch:
+        min_axis_alignment = min(min_axis_alignment, 0.85)
+    if (not allow_axis_misaligned) and closing_axis_alignment < min_axis_alignment:
+        failure_reasons.append("TRIANGLE_CLOSING_AXIS_MISALIGNED")
+    if (
+        left_surface_distance > float(thresholds["max_pad_surface_distance_m"])
+        or right_surface_distance > float(thresholds["max_pad_surface_distance_m"])
+    ):
+        failure_reasons.append("TRIANGLE_PAD_TOO_FAR")
+    if pad_gap_excess > float(thresholds["pad_gap_tol_m"]):
+        failure_reasons.append("TRIANGLE_PAD_GAP_TOO_WIDE")
+    if midpoint_thickness_error > half_thickness + 0.002:
+        failure_reasons.append("TRIANGLE_MIDPOINT_OFFSET_TOO_LARGE")
+    if silhouette_error > float(thresholds["silhouette_tol_m"]):
+        failure_reasons.append("TRIANGLE_CONTACT_OUTSIDE_SILHOUETTE")
+    if available_half_width < min_contact_half_width:
+        failure_reasons.append("TRIANGLE_APEX_TOO_NARROW")
+    if aggregate_offset > float(thresholds["max_offset_m"]):
+        failure_reasons.append("TRIANGLE_GRASP_OFFSET_TOO_LARGE")
+    passed = not failure_reasons
+    return {
+        "passed": bool(passed),
+        "reason": "OK" if passed else str(failure_reasons[0]),
+        "failure_reasons": failure_reasons,
+        "triangle_grasp_offset_m": float(aggregate_offset),
+        "triangle_grasp_offset_mm": float(aggregate_offset) * 1000.0,
+        "left_pad_surface_distance_m": float(left_surface_distance),
+        "right_pad_surface_distance_m": float(right_surface_distance),
+        "left_pad_surface_distance_mm": float(left_surface_distance) * 1000.0,
+        "right_pad_surface_distance_mm": float(right_surface_distance) * 1000.0,
+        "closing_axis_alignment": float(closing_axis_alignment),
+        "inside_triangle_silhouette": bool(silhouette_error <= float(thresholds["silhouette_tol_m"])),
+        "silhouette_error_m": float(silhouette_error),
+        "silhouette_error_mm": float(silhouette_error) * 1000.0,
+        "available_contact_half_width_m": float(available_half_width),
+        "available_contact_half_width_mm": float(available_half_width) * 1000.0,
+        "min_contact_half_width_m": float(min_contact_half_width),
+        "min_contact_half_width_mm": float(min_contact_half_width) * 1000.0,
+        "apex_width_margin_m": float(apex_width_margin),
+        "apex_width_margin_mm": float(apex_width_margin) * 1000.0,
+        "pad_midpoint_thickness_error_m": float(midpoint_thickness_error),
+        "pad_midpoint_thickness_error_mm": float(midpoint_thickness_error) * 1000.0,
+        "local_contact_width_m": float(local_width),
+        "local_contact_height_m": float(local_height),
+        "width_idx": int(width_idx),
+        "thickness_idx": int(thickness_idx),
+        "height_idx": int(height_idx),
+        "dims_m": [float(v) for v in dims.tolist()],
+    }
+
+
+def _jimu_triangle_grasp_contact_metric(
+    demo,
+    args,
+    q_arm,
+    source_name: str | None,
+    *,
+    grasp_choice: dict | None = None,
+    object_dims: np.ndarray | None = None,
+    prefer_actual_closed_pads: bool = False,
+    T_world_obj_override: np.ndarray | None = None,
+) -> dict:
+    label = str((grasp_choice or {}).get("label", "") or "")
+    if not _is_jimu_triangle_source(args, source_name):
+        return {"passed": True, "reason": "NOT_TRIANGLE_SOURCE", "failure_reasons": []}
+    thresholds = _jimu_triangle_contact_threshold(args)
+    q_saved = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7]
+    try:
+        targeted.base.sync_demo_arm_qpos(demo, np.asarray(q_arm, dtype=np.float32).reshape(-1)[:7])
+        T_world_tcp = _pose_to_matrix_from_pose_obj(demo.tcp.pose).astype(np.float32)
+        T_world_left_link = _world_matrix_from_link_or_none(demo, "left_pad")
+        T_world_right_link = _world_matrix_from_link_or_none(demo, "right_pad")
+        T_world_left_sim = _world_matrix_from_sim_finger_pad_or_none(demo, "finger1_pad")
+        T_world_right_sim = _world_matrix_from_sim_finger_pad_or_none(demo, "finger2_pad")
+        try:
+            current_pad_gap = targeted.base.get_sim_gripper_pad_gap(demo)
+        except Exception:
+            current_pad_gap = None
+        if T_world_obj_override is not None:
+            try:
+                T_world_obj = np.asarray(T_world_obj_override, dtype=np.float32).reshape(4, 4)
+            except Exception:
+                T_world_obj = None
+        else:
+            try:
+                obj_p, obj_q = demo.get_obj_pose()
+                T_world_obj = targeted.base.pose_to_matrix(
+                    targeted.base.flatten_np(obj_p)[:3].astype(np.float32),
+                    targeted.base.flatten_np(obj_q)[:4].astype(np.float32),
+                ).astype(np.float32)
+            except Exception:
+                T_world_obj = None
+    finally:
+        targeted.base.sync_demo_arm_qpos(demo, q_saved)
+
+    if T_world_obj is None:
+        return {
+            "passed": False,
+            "reason": "TRIANGLE_METRIC_NO_OBJECT_POSE",
+            "failure_reasons": ["TRIANGLE_METRIC_NO_OBJECT_POSE"],
+        }
+    axes = _jimu_triangle_axes_from_pose(T_world_obj, object_dims)
+    if axes is None:
+        return {
+            "passed": False,
+            "reason": "TRIANGLE_METRIC_BAD_DIMS",
+            "failure_reasons": ["TRIANGLE_METRIC_BAD_DIMS"],
+        }
+    dims = axes["dims"]
+    half = axes["half"]
+    width_idx = int(axes["width_idx"])
+    thickness_idx = int(axes["thickness_idx"])
+    height_idx = int(axes["height_idx"])
+
+    closing_axis = _normalize(T_world_tcp[:3, 1].astype(np.float32))
+    if closing_axis is None:
+        closing_axis = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    width_axis_world = _normalize(axes["width_axis"])
+    if width_axis_world is None:
+        width_axis_world = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    thickness_axis = _normalize(axes["thickness_axis"])
+    if thickness_axis is None:
+        thickness_axis = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    label_l = label.lower()
+    apex_horizontal_pinch = bool((grasp_choice or {}).get("jimu_triangle_apex_horizontal_pinch", False)) or "apex_horizontal_pinch" in label_l
+    apex_edge_pinch = bool((grasp_choice or {}).get("jimu_triangle_apex_edge_pinch", False)) or "apex_edge_pinch" in label_l
+    expected_contact_axis = width_axis_world if apex_edge_pinch else thickness_axis
+    closing_axis_alignment = float(abs(np.dot(closing_axis, expected_contact_axis)))
+
+    actual_pad_gap = None
+    if current_pad_gap is not None:
+        try:
+            actual_pad_gap = float(current_pad_gap)
+        except Exception:
+            actual_pad_gap = None
+    actual_pad_source = ""
+    T_world_left = T_world_left_link
+    T_world_right = T_world_right_link
+    if prefer_actual_closed_pads:
+        T_world_left = T_world_left_sim
+        T_world_right = T_world_right_sim
+        actual_pad_source = "sim_finger_pads"
+        if T_world_left is None or T_world_right is None:
+            return {
+                "passed": False,
+                "reason": "TRIANGLE_ACTUAL_PADS_UNAVAILABLE",
+                "failure_reasons": ["TRIANGLE_ACTUAL_PADS_UNAVAILABLE"],
+                "pad_mode": "actual_closed_links_unavailable",
+                "actual_pad_pose_source": actual_pad_source,
+                "actual_pad_gap_m": actual_pad_gap,
+            }
+        if actual_pad_gap is None:
+            return {
+                "passed": False,
+                "reason": "TRIANGLE_ACTUAL_PAD_GAP_UNAVAILABLE",
+                "failure_reasons": ["TRIANGLE_ACTUAL_PAD_GAP_UNAVAILABLE"],
+                "pad_mode": "actual_closed_gap_unavailable",
+                "actual_pad_pose_source": actual_pad_source,
+                "actual_pad_gap_m": None,
+            }
+    else:
+        if T_world_left is None:
+            T_world_left = T_world_left_sim
+            actual_pad_source = "sim_finger_pads"
+        if T_world_right is None:
+            T_world_right = T_world_right_sim
+            actual_pad_source = "sim_finger_pads"
+        if not actual_pad_source and T_world_left is not None and T_world_right is not None:
+            actual_pad_source = "robot_links"
+    actual_closed = (
+        prefer_actual_closed_pads
+        and actual_pad_gap is not None
+        and actual_pad_gap <= float(thresholds["actual_closed_max_gap_m"])
+        and T_world_left is not None
+        and T_world_right is not None
+    )
+    pad_half_size = float(thresholds["pad_half_size_m"])
+    half_thickness = float(half[thickness_idx])
+    expected_contact_pad_gap = float(max(2.0 * (half_thickness + pad_half_size), 0.0))
+    if isinstance(grasp_choice, dict):
+        try:
+            candidate_expected_gap = float(grasp_choice.get("jimu_triangle_expected_pad_gap_m", 0.0) or 0.0)
+        except Exception:
+            candidate_expected_gap = 0.0
+        if np.isfinite(candidate_expected_gap) and candidate_expected_gap > 1e-6:
+            expected_contact_pad_gap = float(candidate_expected_gap)
+    if actual_closed:
+        pad_a_world = T_world_left[:3, 3].astype(np.float32)
+        pad_b_world = T_world_right[:3, 3].astype(np.float32)
+        pad_gap = float(np.linalg.norm(pad_a_world - pad_b_world))
+        pad_mode = "actual_closed_links"
+    elif prefer_actual_closed_pads:
+        return {
+            "passed": False,
+            "reason": "TRIANGLE_ACTUAL_PADS_NOT_CLOSED",
+            "failure_reasons": ["TRIANGLE_ACTUAL_PADS_NOT_CLOSED"],
+            "pad_mode": "actual_closed_links_not_closed",
+            "actual_pad_pose_source": actual_pad_source,
+            "actual_pad_gap_m": actual_pad_gap,
+            "actual_pad_gap_mm": None if actual_pad_gap is None else float(actual_pad_gap) * 1000.0,
+            "actual_closed_max_gap_m": float(thresholds["actual_closed_max_gap_m"]),
+        }
+    else:
+        configured_gap = float(thresholds["closed_pad_gap_m"])
+        pad_gap = configured_gap if configured_gap > 1e-6 else expected_contact_pad_gap
+        pad_mid = T_world_tcp[:3, 3].astype(np.float32) + T_world_tcp[:3, 2].astype(np.float32) * (-0.003485)
+        pad_a_world = (pad_mid + closing_axis * (pad_gap * 0.5)).astype(np.float32)
+        pad_b_world = (pad_mid - closing_axis * (pad_gap * 0.5)).astype(np.float32)
+        pad_mode = "virtual_closed_from_tcp"
+    pad_gap_excess = max(0.0, float(pad_gap) - expected_contact_pad_gap)
+
+    inv_R_obj = T_world_obj[:3, :3].T.astype(np.float32)
+    obj_t = T_world_obj[:3, 3].astype(np.float32)
+    pad_a_local = (inv_R_obj @ (pad_a_world - obj_t)).astype(np.float32)
+    pad_b_local = (inv_R_obj @ (pad_b_world - obj_t)).astype(np.float32)
+    mid_local = ((pad_a_local + pad_b_local) * 0.5).astype(np.float32)
+
+    left_surface_distance = max(
+        0.0,
+        abs(float(pad_a_local[thickness_idx])) - pad_half_size - half_thickness,
+    )
+    right_surface_distance = max(
+        0.0,
+        abs(float(pad_b_local[thickness_idx])) - pad_half_size - half_thickness,
+    )
+    shape_mid_local = mid_local
+    if (apex_horizontal_pinch or apex_edge_pinch) and not prefer_actual_closed_pads and isinstance(grasp_choice, dict):
+        try:
+            expected_contact_local = np.asarray(
+                grasp_choice.get("jimu_triangle_expected_contact_local_m"),
+                dtype=np.float32,
+            ).reshape(3)
+            if np.all(np.isfinite(expected_contact_local)):
+                shape_mid_local = expected_contact_local
+        except Exception:
+            shape_mid_local = mid_local
+    midpoint_thickness_error = abs(float(shape_mid_local[thickness_idx]))
+    midpoint_thickness_excess = max(0.0, midpoint_thickness_error - half_thickness)
+
+    local_width = float(shape_mid_local[width_idx])
+    local_height = float(shape_mid_local[height_idx])
+    half_width = float(half[width_idx])
+    half_height = float(half[height_idx])
+    clamped_height = float(np.clip(local_height, -half_height, half_height))
+    if half_height > 1e-8:
+        available_half_width = half_width * max(0.0, (half_height - clamped_height) / (2.0 * half_height))
+    else:
+        available_half_width = 0.0
+    height_error = max(local_height - half_height, -half_height - local_height, 0.0)
+    width_error = max(abs(local_width) - available_half_width, 0.0)
+    silhouette_error = float(np.hypot(width_error, height_error))
+    apex_width_margin = float(available_half_width - abs(local_width))
+    if apex_edge_pinch:
+        edge_pad_center_abs_width = max(float(available_half_width + pad_half_size), 0.0)
+        left_surface_distance = abs(abs(float(pad_a_local[width_idx])) - edge_pad_center_abs_width)
+        right_surface_distance = abs(abs(float(pad_b_local[width_idx])) - edge_pad_center_abs_width)
+
+    aggregate_offset = float(
+        max(
+            left_surface_distance,
+            right_surface_distance,
+            pad_gap_excess,
+            midpoint_thickness_excess,
+            silhouette_error,
+        )
+    )
+    allow_axis_misaligned = "topdown_apex" in label_l and "close_width" not in label_l
+    min_contact_half_width = float(
+        thresholds["apex_horizontal_min_contact_half_width_m"]
+        if (apex_horizontal_pinch or apex_edge_pinch)
+        else thresholds["min_contact_half_width_m"]
+    )
+    apex_lateral_offset = 0.0
+    if apex_horizontal_pinch and isinstance(grasp_choice, dict):
+        try:
+            expected_contact_local = np.asarray(
+                grasp_choice.get("jimu_triangle_expected_contact_local_m"),
+                dtype=np.float32,
+            ).reshape(3)
+            if np.all(np.isfinite(expected_contact_local)):
+                lateral_delta = (mid_local - expected_contact_local).astype(np.float32)
+                lateral_delta[thickness_idx] = 0.0
+                apex_lateral_offset = float(np.linalg.norm(lateral_delta))
+                aggregate_offset = float(max(aggregate_offset, apex_lateral_offset))
+        except Exception:
+            apex_lateral_offset = 0.0
+    failure_reasons: list[str] = []
+    min_axis_alignment = float(thresholds["min_axis_alignment"])
+    if apex_edge_pinch:
+        min_axis_alignment = min(min_axis_alignment, 0.85)
+    if (not allow_axis_misaligned) and closing_axis_alignment < min_axis_alignment:
+        failure_reasons.append("TRIANGLE_CLOSING_AXIS_MISALIGNED")
+    if (
+        left_surface_distance > float(thresholds["max_pad_surface_distance_m"])
+        or right_surface_distance > float(thresholds["max_pad_surface_distance_m"])
+    ):
+        failure_reasons.append("TRIANGLE_PAD_TOO_FAR")
+    if pad_gap_excess > float(thresholds["pad_gap_tol_m"]):
+        failure_reasons.append("TRIANGLE_PAD_GAP_TOO_WIDE")
+    if midpoint_thickness_error > half_thickness + 0.002:
+        failure_reasons.append("TRIANGLE_MIDPOINT_OFFSET_TOO_LARGE")
+    if silhouette_error > float(thresholds["silhouette_tol_m"]):
+        failure_reasons.append("TRIANGLE_CONTACT_OUTSIDE_SILHOUETTE")
+    if available_half_width < min_contact_half_width:
+        failure_reasons.append("TRIANGLE_APEX_TOO_NARROW")
+    if (apex_horizontal_pinch or apex_edge_pinch) and apex_lateral_offset > float(
+        max(getattr(args, "jimu_triangle_apex_horizontal_max_lateral_offset_m", 0.005), 0.0)
+    ):
+        failure_reasons.append("TRIANGLE_APEX_LATERAL_OFFSET_TOO_LARGE")
+    if aggregate_offset > float(thresholds["max_offset_m"]):
+        failure_reasons.append("TRIANGLE_GRASP_OFFSET_TOO_LARGE")
+    passed = not failure_reasons
+    return {
+        "passed": bool(passed),
+        "reason": "OK" if passed else str(failure_reasons[0]),
+        "failure_reasons": failure_reasons,
+        "pad_mode": pad_mode,
+        "actual_pad_pose_source": actual_pad_source,
+        "actual_pad_gap_m": actual_pad_gap,
+        "actual_pad_gap_mm": None if actual_pad_gap is None else float(actual_pad_gap) * 1000.0,
+        "used_pad_gap_m": float(pad_gap),
+        "expected_contact_pad_gap_m": float(expected_contact_pad_gap),
+        "expected_contact_pad_gap_mm": float(expected_contact_pad_gap) * 1000.0,
+        "pad_gap_excess_m": float(pad_gap_excess),
+        "pad_gap_excess_mm": float(pad_gap_excess) * 1000.0,
+        "triangle_grasp_offset_m": aggregate_offset,
+        "triangle_grasp_offset_mm": aggregate_offset * 1000.0,
+        "left_pad_surface_distance_m": float(left_surface_distance),
+        "right_pad_surface_distance_m": float(right_surface_distance),
+        "left_pad_surface_distance_mm": float(left_surface_distance) * 1000.0,
+        "right_pad_surface_distance_mm": float(right_surface_distance) * 1000.0,
+        "closing_axis_alignment": float(closing_axis_alignment),
+        "inside_triangle_silhouette": bool(silhouette_error <= float(thresholds["silhouette_tol_m"])),
+        "silhouette_error_m": float(silhouette_error),
+        "silhouette_error_mm": float(silhouette_error) * 1000.0,
+        "available_contact_half_width_m": float(available_half_width),
+        "available_contact_half_width_mm": float(available_half_width) * 1000.0,
+        "min_contact_half_width_m": float(min_contact_half_width),
+        "min_contact_half_width_mm": float(min_contact_half_width) * 1000.0,
+        "apex_horizontal_pinch": bool(apex_horizontal_pinch),
+        "apex_edge_pinch": bool(apex_edge_pinch),
+        "apex_width_margin_m": float(apex_width_margin),
+        "apex_width_margin_mm": float(apex_width_margin) * 1000.0,
+        "apex_lateral_offset_m": float(apex_lateral_offset),
+        "apex_lateral_offset_mm": float(apex_lateral_offset) * 1000.0,
+        "pad_midpoint_thickness_error_m": float(midpoint_thickness_error),
+        "pad_midpoint_thickness_error_mm": float(midpoint_thickness_error) * 1000.0,
+        "local_contact_width_m": float(local_width),
+        "local_contact_height_m": float(local_height),
+        "width_idx": int(width_idx),
+        "thickness_idx": int(thickness_idx),
+        "height_idx": int(height_idx),
+        "dims_m": [float(v) for v in dims.tolist()],
+    }
+
+
+def _format_optional_mm(value) -> str:
+    try:
+        if value is None:
+            return "unknown"
+        return f"{float(value):.1f}mm"
+    except Exception:
+        return "unknown"
+
+
+def _jimu_triangle_contact_metric_summary(metric: dict) -> str:
+    return (
+        f"pass={bool(metric.get('passed', False))} "
+        f"reason={metric.get('reason', '')} "
+        f"offset={float(metric.get('triangle_grasp_offset_mm', float('nan'))):.1f}mm "
+        f"left_pad={float(metric.get('left_pad_surface_distance_mm', float('nan'))):.1f}mm "
+        f"right_pad={float(metric.get('right_pad_surface_distance_mm', float('nan'))):.1f}mm "
+        f"gap_excess={float(metric.get('pad_gap_excess_mm', float('nan'))):.1f}mm "
+        f"actual_gap={_format_optional_mm(metric.get('actual_pad_gap_mm'))} "
+        f"axis={float(metric.get('closing_axis_alignment', float('nan'))):.3f} "
+        f"inside={bool(metric.get('inside_triangle_silhouette', False))} "
+        f"half_width={float(metric.get('available_contact_half_width_mm', float('nan'))):.1f}mm "
+        f"min_half={float(metric.get('min_contact_half_width_mm', float('nan'))):.1f}mm "
+        f"edge={bool(metric.get('apex_edge_pinch', False))} "
+        f"apex_width_margin={float(metric.get('apex_width_margin_mm', float('nan'))):.1f}mm "
+        f"apex_lateral={float(metric.get('apex_lateral_offset_mm', float('nan'))):.1f}mm "
+        f"pad_mode={metric.get('pad_mode', '')} "
+        f"pad_source={metric.get('actual_pad_pose_source', '')}"
+    )
+
+
+def _print_jimu_triangle_contact_metric(context: str, label: str, metric: dict) -> None:
+    print(f"[triangle_grasp_contact_metric] {context}: {label}: {_jimu_triangle_contact_metric_summary(metric)}")
+
+
+def _jimu_triangle_grasp_contact_passes(
+    demo,
+    args,
+    q_arm,
+    source_name: str | None,
+    grasp_choice: dict,
+    *,
+    object_dims: np.ndarray | None,
+    context: str,
+    prefer_actual_closed_pads: bool = False,
+    print_on_pass: bool = False,
+) -> tuple[bool, dict]:
+    metric = _jimu_triangle_grasp_contact_metric(
+        demo,
+        args,
+        q_arm,
+        source_name,
+        grasp_choice=grasp_choice,
+        object_dims=object_dims,
+        prefer_actual_closed_pads=prefer_actual_closed_pads,
+    )
+    grasp_choice["jimu_triangle_grasp_contact_metric"] = dict(metric)
+    for key in (
+        "triangle_grasp_offset_mm",
+        "left_pad_surface_distance_mm",
+        "right_pad_surface_distance_mm",
+        "closing_axis_alignment",
+        "inside_triangle_silhouette",
+        "available_contact_half_width_mm",
+        "min_contact_half_width_mm",
+        "apex_horizontal_pinch",
+        "apex_edge_pinch",
+        "apex_width_margin_mm",
+        "apex_lateral_offset_mm",
+        "actual_pad_gap_mm",
+        "pad_mode",
+        "actual_pad_pose_source",
+    ):
+        if key in metric:
+            grasp_choice[f"jimu_{key}"] = metric[key]
+    passed = bool(metric.get("passed", False))
+    _record_profile(
+        args,
+        "triangle_grasp_contact_metric",
+        success=passed,
+        status=str(metric.get("reason", "OK" if passed else "FAIL")),
+        context=str(context),
+        label=str(grasp_choice.get("label", "")),
+        source_name=str(source_name or ""),
+        triangle_grasp_offset_mm=metric.get("triangle_grasp_offset_mm"),
+        left_pad_surface_distance_mm=metric.get("left_pad_surface_distance_mm"),
+        right_pad_surface_distance_mm=metric.get("right_pad_surface_distance_mm"),
+        closing_axis_alignment=metric.get("closing_axis_alignment"),
+        inside_triangle_silhouette=metric.get("inside_triangle_silhouette"),
+        available_contact_half_width_mm=metric.get("available_contact_half_width_mm"),
+        apex_width_margin_mm=metric.get("apex_width_margin_mm"),
+        failure_reasons=metric.get("failure_reasons", []),
+    )
+    if print_on_pass or not passed:
+        _print_jimu_triangle_contact_metric(context, str(grasp_choice.get("label", "")), metric)
+    return passed, metric
+
+
+def _jimu_triangle_grasp_contact_failure_counter_add(counter: Counter, metric: dict) -> None:
+    reasons = list(metric.get("failure_reasons") or [])
+    if not reasons:
+        reasons = [str(metric.get("reason", "UNKNOWN") or "UNKNOWN")]
+    for reason in reasons:
+        counter[str(reason)] += 1
+
+
+def _jimu_triangle_run_actual_pad_contact_diagnostic(
+    demo,
+    args,
+    source_name: str | None,
+    grasp_choice: dict | None,
+    object_dims: np.ndarray | None,
+    *,
+    context: str,
+) -> tuple[bool, dict] | None:
+    if (
+        grasp_choice is None
+        or not bool(getattr(args, "jimu_triangle_grasp_contact_gate", True))
+        or not bool(getattr(args, "jimu_triangle_place_fail_actual_grasp_diagnostic", True))
+        or not _is_jimu_triangle_source(args, source_name)
+    ):
+        return None
+    q_grasp = _q7_or_none(
+        grasp_choice.get("_winner_preselect_q_grasp", grasp_choice.get("q_grasp"))
+    )
+    if q_grasp is None:
+        return None
+    q_saved = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7].copy()
+    try:
+        obj_p, obj_q = demo.get_obj_pose()
+        obj_saved = (
+            targeted.base.flatten_np(obj_p)[:3].astype(np.float32).copy(),
+            targeted.base.flatten_np(obj_q)[:4].astype(np.float32).copy(),
+        )
+    except Exception:
+        obj_saved = None
+    try:
+        targeted.base.sync_demo_arm_qpos(demo, q_grasp)
+        targeted.base.sync_demo_gripper_state(demo, closed=True, steps=4)
+        ok, metric = _jimu_triangle_grasp_contact_passes(
+            demo,
+            args,
+            q_grasp,
+            source_name,
+            grasp_choice,
+            object_dims=object_dims,
+            context=context,
+            prefer_actual_closed_pads=True,
+            print_on_pass=True,
+        )
+        grasp_choice["jimu_triangle_actual_pad_diagnostic_metric"] = dict(metric)
+        return ok, metric
+    finally:
+        try:
+            targeted.base.sync_demo_gripper_state(demo, closed=False, steps=2)
+        except Exception:
+            pass
+        if obj_saved is not None:
+            _set_active_object_pose_quiet(demo, obj_saved[0], obj_saved[1])
+        try:
+            targeted.base.sync_demo_arm_qpos(demo, q_saved)
+        except Exception:
+            pass
+
+
 def _hidden_visual_pose():
     return targeted.Pose.create_from_pq(
         p=np.asarray([0.0, 0.0, -10.0], dtype=np.float32),
@@ -6483,7 +10795,10 @@ def _plan_short_world_z_lift_ik(
 
         if q_path is None:
             source_name = _current_source_object_name(args)
-            allow_segmented_lift = bool(getattr(args, "allow_segmented_ik_rescue", False))
+            allow_segmented_lift = bool(getattr(args, "allow_segmented_ik_rescue", False)) or (
+                _is_jimu_triangle_source(args, source_name)
+                and str(label).startswith("joint_start_lift_")
+            )
             if not allow_segmented_lift:
                 print(
                     f"[joint_search] {label}: skipped segmented IK lift rescue "
@@ -6671,6 +10986,144 @@ def _plan_short_grasp_approach_retreat_ik(
     return q_path
 
 
+def _plan_short_world_direction_retreat_ik(
+    planner,
+    demo,
+    args,
+    start_q,
+    direction_world,
+    *,
+    distance_m: float,
+    label: str,
+    include_table: bool = True,
+    exclude_object_names: set[str] | None = None,
+    disabled_world_collision_links: list[str] | None = None,
+):
+    direction = _normalize(np.asarray(direction_world, dtype=np.float32).reshape(3))
+    if direction is None:
+        return None
+    distance_m = float(max(distance_m, 0.0))
+    if distance_m <= 1e-5:
+        return None
+    start_q = np.asarray(start_q, dtype=np.float32).reshape(-1)[:7]
+    targeted.base.sync_demo_arm_qpos(demo, start_q)
+    pose_start = demo.tcp.pose
+    p_start = _get_pose_position(pose_start)
+    pose_goal = targeted.base.make_pose_with_position(
+        pose_start,
+        (p_start + direction.astype(np.float32) * distance_m).astype(np.float32),
+    )
+
+    _refresh_curobo_world(
+        planner,
+        demo,
+        args,
+        label=f"{label}_world",
+        include_active_object=False,
+        include_table=include_table,
+        exclude_object_names=exclude_object_names,
+    )
+    requested_disabled_links = _normalize_disabled_world_collision_links(planner, disabled_world_collision_links)
+    restore_attached_spheres = "attached_object" in set(requested_disabled_links or [])
+    if restore_attached_spheres:
+        _cache_attached_spheres_for_contact(planner)
+    disabled_world_collision_links = _set_world_collision_for_links(
+        planner,
+        requested_disabled_links,
+        enabled=False,
+        label=label,
+    )
+    q_path = None
+    try:
+        print(
+            f"[joint_search] {label}: trying cuRobo constrained world-direction retreat "
+            f"(direction={np.round(direction, 4).tolist()}, distance={distance_m:.3f}m)"
+        )
+        q_path = _plan_constrained_linear_segment(
+            planner,
+            demo,
+            args,
+            start_q,
+            pose_start,
+            pose_goal,
+            label=label,
+            validation_pos_tol_m=float(max(getattr(args, "strict_short_linear_waypoint_pos_tol_m", 0.010), 0.0)),
+        )
+    finally:
+        _set_world_collision_for_links(
+            planner,
+            disabled_world_collision_links,
+            enabled=True,
+            label=label,
+        )
+        if restore_attached_spheres:
+            _restore_attached_spheres_after_contact(planner)
+
+    if q_path is None:
+        print(f"[joint_search] {label}: constrained world-direction retreat failed")
+        return None
+    if not _validate_candidate_joint_path_with_demo_planner(
+        demo,
+        start_q,
+        q_path,
+        use_attach=True,
+        label=f"{label}_world_direction_retreat",
+    ):
+        return None
+    return q_path
+
+
+def _square_wall_robust_post_grasp_clearance_directions(
+    args,
+    source_name: str | None,
+    grasp_choice: dict | None,
+    place_candidates,
+) -> list[tuple[str, np.ndarray]]:
+    if not _jimu_square_wall_xy_robust_v1_enabled(args, source_name):
+        return []
+    if not isinstance(grasp_choice, dict):
+        return []
+    pose_start = grasp_choice.get("deferred_grasp_pose", grasp_choice.get("pose"))
+    if pose_start is None:
+        return []
+    try:
+        grasp_p = _get_pose_position(pose_start)
+    except Exception:
+        return []
+    out: list[tuple[str, np.ndarray]] = []
+
+    def add(label: str, vec, *, include_up_variant: bool = False) -> None:
+        arr = np.asarray(vec, dtype=np.float32).reshape(3)
+        arr[2] = 0.0
+        normed = _normalize(arr)
+        if normed is None:
+            return
+        for _, existing in out:
+            if abs(float(np.dot(existing, normed))) >= 0.985:
+                return
+        out.append((label, normed.astype(np.float32)))
+        if include_up_variant:
+            up_vec = _normalize(normed.astype(np.float32) * 0.90 + np.asarray([0.0, 0.0, 0.35], dtype=np.float32))
+            if up_vec is not None:
+                out.append((f"{label}_up", up_vec.astype(np.float32)))
+
+    for candidate in list(place_candidates or [])[:4]:
+        if not isinstance(candidate, dict):
+            continue
+        raw_direction = candidate.get("jimu_approach_direction_world")
+        if raw_direction is not None:
+            add("place_outside_axis", raw_direction, include_up_variant=True)
+        release_pose = _place_candidate_release_pose(candidate)
+        if release_pose is None:
+            continue
+        try:
+            release_p = _get_pose_position(release_pose)
+        except Exception:
+            continue
+        add("target_away_axis", grasp_p - release_p, include_up_variant=True)
+    return out[:4]
+
+
 def _plan_short_tcp_up_axis_lift_ik(
     planner,
     demo,
@@ -6842,6 +11295,64 @@ def _validate_final_contact_attached_path_if_needed(demo, args, start_q, q_path,
     return bool(ok)
 
 
+def _validate_jimu_held_piece_geometry_path_if_needed(
+    demo,
+    args,
+    start_q,
+    q_path,
+    *,
+    label: str,
+    T_tcp_obj_override=None,
+) -> bool:
+    if not bool(getattr(args, "jimu_fail_on_held_piece_placed_piece_overlap", True)):
+        return True
+    validate_fn = getattr(targeted.base, "validate_jimu_held_piece_geometry_path", None)
+    if not callable(validate_fn):
+        return True
+    max_delta_fn = getattr(targeted.base, "_dense_collision_validate_max_delta", None)
+    max_delta = 0.01
+    if callable(max_delta_fn):
+        try:
+            max_delta = float(max_delta_fn(True))
+        except Exception:
+            max_delta = 0.01
+    q_values = [np.asarray(q, dtype=np.float32).reshape(-1)[:7] for q in list(q_path or [])]
+    try:
+        ok = bool(
+            validate_fn(
+                demo,
+                args,
+                np.asarray(start_q, dtype=np.float32).reshape(-1)[:7],
+                q_values,
+                label=label,
+                max_delta=max_delta,
+                T_tcp_obj_override=T_tcp_obj_override,
+            )
+        )
+    except TypeError:
+        ok = bool(
+            validate_fn(
+                demo,
+                args,
+                np.asarray(start_q, dtype=np.float32).reshape(-1)[:7],
+                q_values,
+                label=label,
+                max_delta=max_delta,
+            )
+        )
+    _record_profile(
+        args,
+        "jimu_held_piece_geometry_path_validate",
+        success=ok,
+        status="CLEAR" if ok else "GEOMETRY_OVERLAP",
+        label=str(label),
+        path_waypoints=len(q_values),
+        max_delta=max_delta,
+        fk_validate_enabled=bool(getattr(args, "jimu_fast_held_geometry_fk_validate", False)),
+    )
+    return ok
+
+
 def _collision_record_for_profile(collision) -> dict:
     text_func = getattr(targeted.base, "collision_to_text", None)
     try:
@@ -6950,13 +11461,36 @@ def _diagnose_dense_joint_path_collision(
     max_delta: float,
     allow_start_in_collision: bool = False,
 ) -> dict:
+    started = time.perf_counter()
+    profile_args = getattr(demo, "args", None)
+    raw_points = list(q_path or [])
+
+    def _finish(result: dict, *, point_count: int | None = None) -> dict:
+        try:
+            _record_profile(
+                profile_args,
+                "dense_joint_path_collision",
+                success=bool(result.get("success", False)),
+                status=str(result.get("status", "")),
+                elapsed_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                path_waypoints=int(point_count if point_count is not None else len(raw_points)),
+                max_delta=float(max_delta),
+                use_attach=bool(use_attach),
+                allow_start_in_collision=bool(allow_start_in_collision),
+                path_segment_idx=result.get("path_segment_idx"),
+                collision_kind=result.get("collision_kind"),
+            )
+        except Exception:
+            pass
+        return result
+
     q_prev = _q7_or_none(q_start)
     if q_prev is None:
-        return {"success": False, "status": "INVALID_START_Q"}
-    points = [_q7_or_none(q) for q in list(q_path or [])]
+        return _finish({"success": False, "status": "INVALID_START_Q"}, point_count=0)
+    points = [_q7_or_none(q) for q in raw_points]
     points = [q for q in points if q is not None]
     if not points:
-        return {"success": True, "status": "EMPTY_PATH", "path_waypoints": 0}
+        return _finish({"success": True, "status": "EMPTY_PATH", "path_waypoints": 0}, point_count=0)
     for idx, q_target in enumerate(points):
         q_target = _retarget_path_goal_to_nearest_equivalent(demo, q_target, q_prev)
         seg_diag = _diagnose_dense_linear_segment_collision(
@@ -6977,15 +11511,18 @@ def _diagnose_dense_joint_path_collision(
                     "use_attach": bool(use_attach),
                 }
             )
-            return seg_diag
+            return _finish(seg_diag, point_count=len(points))
         q_prev = q_target
-    return {
-        "success": True,
-        "status": "CLEAR",
-        "path_waypoints": int(len(points)),
-        "max_delta": float(max_delta),
-        "use_attach": bool(use_attach),
-    }
+    return _finish(
+        {
+            "success": True,
+            "status": "CLEAR",
+            "path_waypoints": int(len(points)),
+            "max_delta": float(max_delta),
+            "use_attach": bool(use_attach),
+        },
+        point_count=len(points),
+    )
 
 
 def _print_dense_collision_diagnosis(label: str, diag: dict) -> None:
@@ -8386,6 +12923,7 @@ def _store_candidate_prefilter_record(
     candidate["_prefilter_ik_pos_error"] = float(pos_err)
     candidate["_prefilter_ik_rot_error"] = float(rot_err)
     candidate["_prefilter_ik_score"] = float(_ik_score(pos_err, rot_err) if ik_score is None else ik_score)
+    candidate.pop("_transport_cheap_score_terms", None)
     if role:
         candidate[f"q_{role}"] = q
 
@@ -8857,21 +13395,22 @@ def _evaluate_curobo_pose_candidates_goalset(
                     f"[curobo] {label} batch chunk {chunk_idx}/{num_chunks}: "
                     f"{len(chunk)} candidate(s)"
                 )
-            batch_results = _profile_plan_batch_to_poses(
-                planner,
-                start_q,
-                planner_poses,
-                enable_graph=bool(getattr(args, "curobo_enable_graph", False)),
-                max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
-                timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
-                num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
-                num_trajopt_seeds=int(
-                    getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
-                ),
-                num_graph_seeds=int(
-                    getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
-                ),
-            )
+            with _maybe_suppress_triangle_fast_solver_stdout(args, _current_source_object_name(args)):
+                batch_results = _profile_plan_batch_to_poses(
+                    planner,
+                    start_q,
+                    planner_poses,
+                    enable_graph=bool(getattr(args, "curobo_enable_graph", False)),
+                    max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
+                    timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
+                    num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
+                    num_trajopt_seeds=int(
+                        getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
+                    ),
+                    num_graph_seeds=int(
+                        getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
+                    ),
+                )
             for candidate, planner_pose, result in zip(chunk, planner_poses, batch_results):
                 candidate_label = str(candidate["label"])
                 if not result.success or result.joint_path is None:
@@ -9011,12 +13550,25 @@ def _fast_chain_rank_place_candidates(
     the full search if this subset fails.
     """
     top_pairs = int(getattr(args, "fast_chain_top_pairs", 3) or 0)
+    source_name = _current_source_object_name(args)
+    if _jimu_triangle_fast_onepass_enabled(args, source_name):
+        top_pairs = min(max(top_pairs, 1), max(1, int(getattr(args, "jimu_triangle_fast_max_motiongen_chains", 4) or 4)))
     if top_pairs <= 0:
         return []
     remaining = sorted(list(candidates or []), key=_pre_place_screen_sort_key)
     if not remaining:
         return []
-    source_name = _current_source_object_name(args)
+    if _is_jimu_triangle_source(args, source_name):
+        disabled_world_collision_links = _post_grasp_lift_disabled_world_links(
+            planner,
+            disabled_world_collision_links,
+        )
+        if not bool(getattr(args, "jimu_strict_attached_object_world_collision", False)):
+            disabled_world_collision_links = sorted(set(disabled_world_collision_links or []) | {"attached_object"})
+        print(
+            f"[joint_search] {label} triangle place IK uses contact-tolerant attached payload screening: "
+            f"{disabled_world_collision_links}"
+        )
     if source_name == "bi":
         small_remaining = _bi_insert_small_lane_candidates(remaining, args, label=label)
         if small_remaining:
@@ -9075,13 +13627,14 @@ def _fast_chain_rank_place_candidates(
                 )
                 for item in chunk
             ]
-            combined_results = _profile_fast_chain_solve_batch_start_goal_ik(
-                args,
-                planner,
-                start_qs + start_qs,
-                hover_poses + release_poses,
-                num_seeds=ik_seeds,
-            )
+            with _maybe_suppress_triangle_fast_solver_stdout(args, source_name):
+                combined_results = _profile_fast_chain_solve_batch_start_goal_ik(
+                    args,
+                    planner,
+                    start_qs + start_qs,
+                    hover_poses + release_poses,
+                    num_seeds=ik_seeds,
+                )
             hover_results = combined_results[: len(chunk)]
             release_results = combined_results[len(chunk) :]
             for item, hover_result, release_result in zip(chunk, hover_results, release_results):
@@ -9223,8 +13776,39 @@ def _evaluate_curobo_pose_candidates_multi_start(
     disabled_world_collision_links: list[str] | None = None,
 ):
     _refresh_curobo_world(planner, demo, args, label=label, include_active_object=include_active_object, include_table=include_table, exclude_object_names=exclude_object_names)
+    planner = _stable_native_v15_session_reset(
+        planner,
+        demo,
+        args,
+        label=label,
+        include_active_object=include_active_object,
+        include_table=include_table,
+        exclude_object_names=exclude_object_names,
+        disabled_world_collision_links=disabled_world_collision_links,
+    )
+    planner = _stable_native_transport_hard_refresh_planner(
+        planner,
+        demo,
+        args,
+        label=label,
+        include_active_object=include_active_object,
+        include_table=include_table,
+        exclude_object_names=exclude_object_names,
+        disabled_world_collision_links=disabled_world_collision_links,
+    )
+    planner = _stable_native_transport_planner_view(
+        planner,
+        demo,
+        args,
+        label=label,
+        include_active_object=include_active_object,
+        include_table=include_table,
+        exclude_object_names=exclude_object_names,
+        disabled_world_collision_links=disabled_world_collision_links,
+    )
     remaining = list(candidates or [])
     remaining.sort(key=lambda item: _transport_candidate_runtime_sort_key(args, item))
+    transport_runtime_ranks = {id(item): rank for rank, item in enumerate(remaining, start=1)}
     if not remaining:
         return []
 
@@ -9319,6 +13903,10 @@ def _evaluate_curobo_pose_candidates_multi_start(
     planner._last_candidate_count_in = int(ik_screen_total)
     planner._last_candidate_count_after_ik = 0
     planner._last_candidate_count_motiongen = 0
+    planner._last_transport_candidate_count_before_dedup = int(ik_screen_total)
+    planner._last_transport_candidate_count_after_dedup = int(len(remaining))
+    planner._last_transport_selected_rank = None
+    planner._last_transport_selected_cheap_score_terms = None
     reused_prefilter_count = 0
     for start_idx in range(0, len(remaining), chunk_size):
         chunk = remaining[start_idx : start_idx + chunk_size]
@@ -9388,6 +13976,7 @@ def _evaluate_curobo_pose_candidates_multi_start(
                     soft_pass_count += 1
     remaining = ik_screened
     remaining.sort(key=lambda item: _transport_candidate_runtime_sort_key(args, item))
+    transport_runtime_ranks = {id(item): rank for rank, item in enumerate(remaining, start=1)}
     planner._last_candidate_count_after_ik = int(len(remaining))
     status_str = ", ".join(f"{k}={v}" for k, v in sorted(ik_status_counts.items()))
     soft_info = ""
@@ -9424,6 +14013,14 @@ def _evaluate_curobo_pose_candidates_multi_start(
         f"in {num_chunks} batch chunk(s) of size <= {chunk_size}"
     )
     planner._last_candidate_count_motiongen = int(len(remaining))
+
+    if _should_skip_tiny_triangle_transport_motiongen(args, label, len(remaining)):
+        print(
+            f"[curobo] {label} v14 skipped tiny triangle transport-hover MotionGen "
+            f"for {len(remaining)} candidate(s); treating as no winner"
+        )
+        _bump_profile_counter("v14_tiny_triangle_transport_motiongen_skipped")
+        return []
 
     if include_table and bool(getattr(args, "curobo_table_collision", True)):
         _refresh_curobo_world(
@@ -9476,6 +14073,12 @@ def _evaluate_curobo_pose_candidates_multi_start(
         item["terminal_align"] = terminal_align
         item["planner_pose"] = planner_pose
         item.setdefault("q_hover", q_path[-1])
+        _attach_transport_runtime_selection_fields(
+            item,
+            candidate,
+            args,
+            rank=transport_runtime_ranks.get(id(candidate)),
+        )
         if not _precheck_transport_winner_release_endpoint(
             planner,
             demo,
@@ -9527,16 +14130,17 @@ def _evaluate_curobo_pose_candidates_multi_start(
                     ee_link_name=ee_link_name,
                 )
                 _bump_profile_counter("prefilter_q_goal_motiongen_count")
-                js_result = _profile_plan_to_joint_state(
-                    planner,
-                    start_q,
-                    q_goal,
-                    enable_graph=False,
-                    max_attempts=int(getattr(args, "transport_prefilter_q_goal_max_attempts", 1) or 1),
-                    timeout=float(getattr(args, "transport_prefilter_q_goal_timeout", 2.0) or 2.0),
-                    num_trajopt_seeds=int(getattr(args, "transport_prefilter_q_goal_num_trajopt_seeds", 1) or 1),
-                    num_graph_seeds=1,
-                )
+                with _native_selected_candidate_labels([candidate_label]):
+                    js_result = _profile_plan_to_joint_state(
+                        planner,
+                        start_q,
+                        q_goal,
+                        enable_graph=False,
+                        max_attempts=int(getattr(args, "transport_prefilter_q_goal_max_attempts", 1) or 1),
+                        timeout=float(getattr(args, "transport_prefilter_q_goal_timeout", 2.0) or 2.0),
+                        num_trajopt_seeds=int(getattr(args, "transport_prefilter_q_goal_num_trajopt_seeds", 1) or 1),
+                        num_graph_seeds=1,
+                    )
                 if not js_result.success or js_result.joint_path is None:
                     q_goal_failures.append((candidate_label, str(js_result.status)))
                     if str(js_result.status) == "MotionGenStatus.INVALID_START_STATE_WORLD_COLLISION":
@@ -9569,13 +14173,26 @@ def _evaluate_curobo_pose_candidates_multi_start(
                     f"{len(q_goal_failures)}/{q_goal_trials} trial(s) failed | "
                     f"statuses={dict(by_status)} | top_labels={by_label.most_common(6)}"
                 )
+            if (
+                not winners
+                and q_goal_failures
+                and _should_skip_pose_batch_after_q_goal_fail(args, label, len(remaining), q_goal_trials)
+            ):
+                print(
+                    f"[curobo] {label} v14 skipped pose-batch MotionGen after "
+                    f"{q_goal_trials}/{len(remaining)} q-goal trial(s) failed; treating as no winner"
+                )
+                _bump_profile_counter("v14_pose_batch_skipped_after_q_goal_fail")
+                return []
             if len(winners) >= use_max_winners:
                 winners.sort(key=_candidate_sort_key)
+                _store_last_transport_selected(planner, winners)
                 return winners[:use_max_winners]
             if q_goal_winner_ids:
                 remaining = [item for item in remaining if id(item) not in q_goal_winner_ids]
                 if not remaining:
                     winners.sort(key=_candidate_sort_key)
+                    _store_last_transport_selected(planner, winners)
                     return winners[:use_max_winners]
                 num_chunks = max(1, (len(remaining) + chunk_size - 1) // chunk_size)
         if use_max_winners == 1 and len(remaining) > 1:
@@ -9599,21 +14216,22 @@ def _evaluate_curobo_pose_candidates_multi_start(
                     for item in remaining
                 ]
                 print(f"[curobo] {label} using goalset fast-path for {len(remaining)} same-start target(s)")
-                goalset_result = _profile_plan_goalset_to_poses(
-                    planner,
-                    start_q0,
-                    planner_poses,
-                    enable_graph=bool(getattr(args, "curobo_enable_graph", False) if enable_graph is None else enable_graph),
-                    max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
-                    timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
-                    num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
-                    num_trajopt_seeds=int(
-                        getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
-                    ),
-                    num_graph_seeds=int(
-                        getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
-                    ),
-                )
+                with _native_selected_candidate_labels([str(item["label"]) for item in remaining]):
+                    goalset_result = _profile_plan_goalset_to_poses(
+                        planner,
+                        start_q0,
+                        planner_poses,
+                        enable_graph=bool(getattr(args, "curobo_enable_graph", False) if enable_graph is None else enable_graph),
+                        max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
+                        timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
+                        num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
+                        num_trajopt_seeds=int(
+                            getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
+                        ),
+                        num_graph_seeds=int(
+                            getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
+                        ),
+                    )
                 goal_idx = int((goalset_result.debug or {}).get("goalset_index", -1))
                 if goalset_result.success and goalset_result.joint_path is not None and 0 <= goal_idx < len(remaining):
                     candidate = remaining[goal_idx]
@@ -9654,6 +14272,12 @@ def _evaluate_curobo_pose_candidates_multi_start(
                             item["terminal_align"] = terminal_align
                             item["planner_pose"] = planner_poses[goal_idx]
                             item.setdefault("q_hover", q_path[-1])
+                            _attach_transport_runtime_selection_fields(
+                                item,
+                                candidate,
+                                args,
+                                rank=transport_runtime_ranks.get(id(candidate)),
+                            )
                             if not _precheck_transport_winner_release_endpoint(
                                 planner,
                                 demo,
@@ -9676,6 +14300,7 @@ def _evaluate_curobo_pose_candidates_multi_start(
                                     f"clearance_penalty={clearance_penalty:.3f}, "
                                     f"waypoints={metrics['waypoint_count']}"
                                 )
+                                _store_last_transport_selected(planner, winners)
                                 return winners
                 else:
                     print(f"[curobo] {label} goalset fast-path failed with status={goalset_result.status}; falling back to pair batch")
@@ -9700,21 +14325,22 @@ def _evaluate_curobo_pose_candidates_multi_start(
                     f"[curobo] {label} batch chunk {chunk_idx}/{num_chunks}: "
                     f"{len(chunk)} pair(s)"
                 )
-            batch_results = _profile_plan_batch_start_goal_pairs(
-                planner,
-                start_qs,
-                planner_poses,
-                enable_graph=bool(getattr(args, "curobo_enable_graph", False) if enable_graph is None else enable_graph),
-                max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
-                timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
-                num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
-                num_trajopt_seeds=int(
-                    getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
-                ),
-                num_graph_seeds=int(
-                    getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
-                ),
-            )
+            with _native_selected_candidate_labels([str(item["label"]) for item in chunk]):
+                batch_results = _profile_plan_batch_start_goal_pairs(
+                    planner,
+                    start_qs,
+                    planner_poses,
+                    enable_graph=bool(getattr(args, "curobo_enable_graph", False) if enable_graph is None else enable_graph),
+                    max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
+                    timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
+                    num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
+                    num_trajopt_seeds=int(
+                        getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
+                    ),
+                    num_graph_seeds=int(
+                        getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
+                    ),
+                )
             batch_failures: list[tuple[str, str]] = []
             for candidate, planner_pose, result in zip(chunk, planner_poses, batch_results):
                 candidate_label = str(candidate["label"])
@@ -9764,6 +14390,12 @@ def _evaluate_curobo_pose_candidates_multi_start(
                 item["terminal_align"] = terminal_align
                 item["planner_pose"] = planner_pose
                 item.setdefault("q_hover", q_path[-1])
+                _attach_transport_runtime_selection_fields(
+                    item,
+                    candidate,
+                    args,
+                    rank=transport_runtime_ranks.get(id(candidate)),
+                )
                 if not _precheck_transport_winner_release_endpoint(
                     planner,
                     demo,
@@ -9839,6 +14471,7 @@ def _evaluate_curobo_pose_candidates_multi_start(
         )
 
     winners.sort(key=_candidate_sort_key)
+    _store_last_transport_selected(planner, winners)
     return winners
 
 
@@ -9981,8 +14614,9 @@ def _build_direct_grasp_candidates(
         if pen_grasp_pose is not None:
             raw_grasp_pose = pen_grasp_pose
 
+    triangle_fast_source = _jimu_triangle_fast_onepass_enabled(args, source_name)
     fixed_tabletop_place_first_candidates: list[dict] = []
-    if _is_fixed_tabletop_source(source_name):
+    if _is_fixed_tabletop_source(source_name) and not triangle_fast_source:
         fixed_tabletop_place_first_candidates = _build_fixed_tabletop_place_first_grasp_candidates(
             demo,
             args,
@@ -9995,6 +14629,33 @@ def _build_direct_grasp_candidates(
         )
         if not _is_jimu_wall_source_name(source_name):
             return fixed_tabletop_place_first_candidates
+    triangle_target_paired_candidates = _build_jimu_triangle_target_paired_grasp_candidates(
+        demo,
+        args,
+        place_rule,
+        bridge_mod,
+        scene_capture_cache,
+        place_state_cache,
+        T_world_obj0,
+        object_extents,
+        source_name,
+    )
+    if triangle_fast_source and triangle_target_paired_candidates:
+        try:
+            min_fast_target_pairs = max(
+                int(getattr(args, "jimu_triangle_fast_max_motiongen_chains", 4) or 4) * 8,
+                int(getattr(args, "fast_chain_relation_ik_slots", 64) or 64) // 2,
+                16,
+            )
+        except Exception:
+            min_fast_target_pairs = 32
+        if len(triangle_target_paired_candidates) >= int(min_fast_target_pairs):
+            print(
+                f"[direct_grasp] {source_name}: triangle fast using "
+                f"{len(triangle_target_paired_candidates)} target-paired candidate(s); "
+                "skipped broad current-pose triangle/direct grasp expansion"
+            )
+            return list(triangle_target_paired_candidates)
 
     rule_grasp_bias_variants = list(getattr(place_rule, "grasp_bias_variants", ()) or []) if place_rule is not None else []
     use_rule_bias_variants = bool(rule_grasp_bias_variants) and object_axis_world is not None
@@ -10290,6 +14951,20 @@ def _build_direct_grasp_candidates(
                             "grasp_approach_roll_deg": float(approach_roll_deg),
                         }
                     )
+    triangle_candidates = _build_jimu_triangle_grasp_candidates(
+        demo,
+        args,
+        T_world_obj0,
+        object_extents,
+        source_name,
+    )
+    if triangle_target_paired_candidates or triangle_candidates:
+        candidates = (
+            list(triangle_target_paired_candidates or [])
+            + list(triangle_candidates or [])
+            + list(candidates or [])
+        )
+
     def _display_variant_label_for_print(label):
         if not use_rule_bias_variants:
             return label
@@ -10871,6 +15546,1674 @@ def _horizontal_direction_variants(
     return variants
 
 
+def _is_jimu_triangle_source(args, source_name: str | None) -> bool:
+    source = str(source_name or "").strip().lower()
+    if bool(getattr(args, "jimu_second_layer_triangle_profile", False)) and source in {
+        "right_second_wall",
+        "back_second_wall",
+        "left_second_wall",
+        "front_second_wall",
+    }:
+        return True
+    parts = [str(getattr(args, "object_name", "") or "").lower()]
+    for attr in ("mesh_file", "sim_asset_file"):
+        raw = str(getattr(args, attr, "") or "")
+        parts.append(Path(raw).name.lower() if raw else "")
+    asset_text = " ".join(parts)
+    return "triangle" in asset_text
+
+
+def _pose_from_approach_and_closing(position: np.ndarray, approach_axis: np.ndarray, closing_axis: np.ndarray):
+    approach = _normalize(np.asarray(approach_axis, dtype=np.float32).reshape(3))
+    if approach is None:
+        return None
+    closing = np.asarray(closing_axis, dtype=np.float32).reshape(3)
+    closing = closing - float(np.dot(closing, approach)) * approach
+    closing = _normalize(closing)
+    if closing is None:
+        return None
+    ortho = _normalize(np.cross(closing, approach))
+    if ortho is None:
+        return None
+    closing = _normalize(np.cross(approach, ortho))
+    if closing is None:
+        return None
+    R_tcp = np.stack([ortho, closing, approach], axis=1).astype(np.float32)
+    q_tcp = targeted.base.bridge_mod_mat2quat(R_tcp).astype(np.float32)
+    return targeted.Pose.create_from_pq(p=np.asarray(position, dtype=np.float32).reshape(3), q=q_tcp)
+
+
+def _build_jimu_triangle_grasp_candidates(
+    demo,
+    args,
+    T_world_obj_current: np.ndarray,
+    object_dims: np.ndarray | None,
+    source_name: str | None,
+) -> list[dict]:
+    if not bool(getattr(args, "jimu_triangle_side_grasp_enabled", True)):
+        return []
+    if not _is_jimu_triangle_source(args, source_name):
+        return []
+
+    T_world_obj_current = np.asarray(T_world_obj_current, dtype=np.float32).reshape(4, 4)
+    try:
+        center = np.asarray(demo.get_object_world_aabb_center(), dtype=np.float32).reshape(3)
+    except Exception:
+        center = T_world_obj_current[:3, 3].astype(np.float32)
+
+    try:
+        dims = np.asarray(object_dims, dtype=np.float32).reshape(3)
+    except Exception:
+        dims = np.asarray([0.074, 0.0065, 0.135], dtype=np.float32)
+    axis_order = list(np.argsort(dims))
+    thickness_idx = int(axis_order[0])
+    height_idx = int(np.argmax([abs(float(T_world_obj_current[2, idx])) for idx in range(3)]))
+    width_candidates = [idx for idx in range(3) if idx not in {thickness_idx, height_idx}]
+    width_idx = int(width_candidates[0] if width_candidates else axis_order[1])
+
+    thickness_axis = T_world_obj_current[:3, thickness_idx].astype(np.float32)
+    thickness_axis[2] = 0.0
+    thickness_axis = _normalize(thickness_axis)
+    if thickness_axis is None:
+        thickness_axis = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    width_axis = T_world_obj_current[:3, width_idx].astype(np.float32)
+    width_axis[2] = 0.0
+    width_axis = _normalize(width_axis)
+    if width_axis is None:
+        width_axis = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    height_axis = T_world_obj_current[:3, height_idx].astype(np.float32)
+    if float(height_axis[2]) < 0.0:
+        height_axis = -height_axis
+    height_axis = _normalize(height_axis)
+    if height_axis is None:
+        height_axis = np.asarray([0.0, 0.0, 1.0], dtype=np.float32)
+
+    base_p = _get_robot_base_world_transform(demo)[:3, 3].astype(np.float32)
+    approach_offset_axis = base_p - center
+    approach_offset_axis[2] = 0.0
+    approach_offset_axis = _normalize(approach_offset_axis)
+    if approach_offset_axis is None:
+        approach_offset_axis = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    approach_offset_axis = approach_offset_axis - float(np.dot(approach_offset_axis, width_axis)) * width_axis
+    approach_offset_axis = _normalize(approach_offset_axis)
+    if approach_offset_axis is None:
+        approach_offset_axis = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+
+    side_standoffs = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_side_grasp_offsets_m", [0.024, 0.032, 0.016, 0.040]),
+        min_value=0.0,
+    ) or [0.024]
+    side_height_shifts = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_side_grasp_height_shifts_m", [0.010, -0.005, -0.020]),
+    ) or [0.010]
+    side_width_offsets = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_side_grasp_width_offsets_m", [0.0, 0.008, -0.008, 0.016, -0.016]),
+    ) or [0.0]
+    side_directions = _horizontal_direction_variants(demo, center, T_world_obj_current=T_world_obj_current)
+    filtered_side_directions: list[tuple[str, np.ndarray]] = []
+    for direction_label, direction in side_directions:
+        approach_dir = np.asarray(direction, dtype=np.float32).reshape(3).copy()
+        approach_dir[2] = 0.0
+        approach_dir = _normalize(approach_dir)
+        if approach_dir is None or abs(float(np.dot(approach_dir, thickness_axis))) > 0.85:
+            continue
+        filtered_side_directions.append((direction_label, approach_dir))
+    if not filtered_side_directions:
+        filtered_side_directions = [("width_pos", width_axis), ("width_neg", -width_axis)]
+
+    candidates: list[dict] = []
+    seen: set[tuple] = set()
+
+    def append_candidate(label: str, grasp_pose, extra: dict) -> None:
+        pregrasp_pose = demo.build_pregrasp_pose(grasp_pose)
+        grasp_pose_checked, pregrasp_pose_checked, grasp_tcp_raise = targeted.base.enforce_min_grasp_tcp_z(
+            grasp_pose,
+            pregrasp_pose,
+            args.min_grasp_tcp_z,
+        )
+        T_world_tcp_grasp = targeted.base.pose_to_matrix(
+            targeted.base.flatten_np(grasp_pose_checked.p)[:3],
+            targeted.base.flatten_np(grasp_pose_checked.q)[:4],
+        )
+        key = (
+            tuple(np.round(targeted.base.flatten_np(grasp_pose_checked.p)[:3], 5).tolist()),
+            tuple(np.round(targeted.base.flatten_np(grasp_pose_checked.q)[:4], 5).tolist()),
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        item = {
+            "label": label,
+            "pose": grasp_pose_checked,
+            "pregrasp_pose": pregrasp_pose_checked,
+            "T_tcp_obj": (np.linalg.inv(T_world_tcp_grasp) @ T_world_obj_current).astype(np.float32),
+            "grasp_approach_roll_deg": 0.0,
+            "jimu_triangle_grasp_tcp_raise_m": float(grasp_tcp_raise),
+        }
+        item.update(extra)
+        candidates.append(item)
+
+    for height_shift in side_height_shifts:
+        for width_offset in side_width_offsets:
+            contact_center = (center + height_axis * float(height_shift) + width_axis * float(width_offset)).astype(np.float32)
+            for standoff in side_standoffs:
+                for direction_label, approach_axis in filtered_side_directions:
+                    tcp_p = (contact_center - approach_axis * float(standoff)).astype(np.float32)
+                    grasp_pose = _pose_from_approach_and_closing(tcp_p, approach_axis, thickness_axis)
+                    if grasp_pose is None:
+                        continue
+                    label = (
+                        "grasp_direct_triangle_side_flat"
+                        f"_{direction_label}"
+                        f"_stand{int(round(float(standoff) * 1000.0))}mm"
+                        f"_height{int(round(float(height_shift) * 1000.0)):+d}mm"
+                        f"_width{int(round(float(width_offset) * 1000.0)):+d}mm"
+                    )
+                    append_candidate(
+                        label,
+                        grasp_pose,
+                        {
+                            "grasp_axis_shift_m": float(width_offset),
+                            "grasp_z_lift_m": 0.0,
+                            "jimu_triangle_side_flat_grasp": True,
+                            "jimu_triangle_side_standoff_m": float(standoff),
+                            "jimu_triangle_side_height_shift_m": float(height_shift),
+                            "jimu_triangle_side_direction": str(direction_label),
+                        },
+                    )
+
+    apex = center + height_axis * (float(dims[height_idx]) * 0.5)
+    topdown_closing_variants = [
+        ("close_thickness", thickness_axis),
+        ("close_thickness_flip", -thickness_axis),
+    ]
+    for apex_down in (_unique_finite_float_list(getattr(args, "jimu_triangle_topdown_apex_down_offsets_m", [0.020, 0.012, 0.028, 0.036]), min_value=0.0) or [0.020]):
+        for width_offset in (_unique_finite_float_list(getattr(args, "jimu_triangle_topdown_width_offsets_m", [0.0, 0.006, -0.006, 0.012, -0.012])) or [0.0]):
+            for approach_offset in (_unique_finite_float_list(getattr(args, "jimu_triangle_topdown_approach_offsets_m", [0.0, 0.008, -0.008])) or [0.0]):
+                for tcp_up in (_unique_finite_float_list(getattr(args, "jimu_triangle_topdown_tcp_up_offsets_m", [0.080, 0.065, 0.050, 0.035]), min_value=0.0) or [0.035]):
+                    contact_center = (
+                        apex
+                        - height_axis * float(apex_down)
+                        + width_axis * float(width_offset)
+                        + approach_offset_axis * float(approach_offset)
+                    ).astype(np.float32)
+                    tcp_p = (contact_center + np.asarray([0.0, 0.0, float(tcp_up)], dtype=np.float32)).astype(np.float32)
+                    for closing_label, closing_axis in topdown_closing_variants:
+                        grasp_pose = _pose_from_approach_and_closing(
+                            tcp_p,
+                            np.asarray([0.0, 0.0, -1.0], dtype=np.float32),
+                            closing_axis,
+                        )
+                        if grasp_pose is None:
+                            continue
+                        label = (
+                            "grasp_direct_triangle_topdown_apex"
+                            f"_down{int(round(float(apex_down) * 1000.0))}mm"
+                            f"_width{int(round(float(width_offset) * 1000.0)):+d}mm"
+                            f"_approach{int(round(float(approach_offset) * 1000.0)):+d}mm"
+                            f"_up{int(round(float(tcp_up) * 1000.0))}mm"
+                            f"_{closing_label}"
+                        )
+                        append_candidate(
+                            label,
+                            grasp_pose,
+                            {
+                                "grasp_axis_shift_m": float(width_offset),
+                                "grasp_z_lift_m": float(tcp_up),
+                                "jimu_triangle_topdown_apex_grasp": True,
+                                "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                "jimu_triangle_approach_offset_m": float(approach_offset),
+                                "jimu_triangle_tcp_up_offset_m": float(tcp_up),
+                                "jimu_triangle_topdown_closing_variant": str(closing_label),
+                            },
+                        )
+    if candidates:
+        candidates.sort(
+            key=lambda item: (
+                0 if bool(item.get("jimu_triangle_topdown_apex_grasp", False)) else 1,
+                str(item.get("label", "")),
+            )
+        )
+        print(
+            f"[direct_grasp] {source_name}: added {len(candidates)} triangle-specific candidate(s); "
+            f"priority labels: {', '.join(str(c.get('label', '?')) for c in candidates[:8])}"
+        )
+    return candidates
+
+
+def _build_jimu_triangle_target_paired_grasp_candidates(
+    demo,
+    args,
+    rule,
+    bridge_mod,
+    scene_capture_cache,
+    place_state_cache,
+    T_world_obj_current: np.ndarray,
+    object_dims: np.ndarray | None,
+    source_name: str | None,
+) -> list[dict]:
+    if not _is_jimu_triangle_source(args, source_name):
+        return []
+    if rule is None or bridge_mod is None or scene_capture_cache is None or place_state_cache is None:
+        return []
+    try:
+        dims = np.asarray(object_dims, dtype=np.float32).reshape(3)
+    except Exception:
+        dims = np.asarray([0.074, 0.0065, 0.135], dtype=np.float32)
+    if not np.all(np.isfinite(dims)):
+        dims = np.asarray([0.074, 0.0065, 0.135], dtype=np.float32)
+
+    thickness_idx = int(np.argmin(dims))
+    height_idx = int(np.argmax(dims))
+    width_candidates = [idx for idx in range(3) if idx not in {thickness_idx, height_idx}]
+    width_idx = int(width_candidates[0] if width_candidates else 0)
+    half = (dims * 0.5).astype(np.float32)
+    triangle_fast_onepass = _jimu_triangle_fast_onepass_enabled(args, source_name)
+    triangle_fast_wide_fallback = _jimu_triangle_fast_wide_fallback_enabled(args, source_name)
+    triangle_fast_v6 = _jimu_triangle_fast_v6_enabled(args, source_name)
+    triangle_fast_v6_gate_in = 0
+    triangle_fast_v6_gate_pass = 0
+    triangle_fast_v6_gate_reject_reasons: Counter = Counter()
+
+    try:
+        place_plans = targeted.build_targeted_place_plan_variants(
+            demo,
+            bridge_mod,
+            scene_capture_cache,
+            rule,
+            place_state_cache,
+            args,
+            T_tcp_obj_override=np.eye(4, dtype=np.float32),
+        )
+    except Exception as exc:
+        print(f"[direct_grasp] {source_name}: triangle target-paired target lookup failed: {exc}")
+        return []
+    if not place_plans:
+        return []
+
+    T_world_obj_current = np.asarray(T_world_obj_current, dtype=np.float32).reshape(4, 4)
+    unique_goals: list[tuple[str | None, np.ndarray]] = []
+    seen_goals: set[tuple[float, ...]] = set()
+    R_local_height_180 = np.eye(4, dtype=np.float32)
+    for axis_idx in range(3):
+        if int(axis_idx) != int(height_idx):
+            R_local_height_180[int(axis_idx), int(axis_idx)] = -1.0
+    for plan in place_plans:
+        T_goal = np.asarray(plan.T_world_obj_desired, dtype=np.float32).reshape(4, 4)
+        plan_label = getattr(plan, "variant_label", None)
+        for suffix, T_goal_variant in (
+            ("height_axis_180", (T_goal @ R_local_height_180).astype(np.float32)),
+            (None, T_goal),
+        ):
+            key = tuple(np.round(T_goal_variant.reshape(-1), 5).tolist())
+            if key in seen_goals:
+                continue
+            seen_goals.add(key)
+            label = plan_label if suffix is None else "+".join([part for part in (str(plan_label or ""), suffix) if part])
+            unique_goals.append((label or None, T_goal_variant))
+
+    scan_width_defaults = [-0.012, 0.012, 0.0, -0.024, 0.024, -0.034, 0.034]
+    width_values = [
+        float(v)
+        for v in _unique_finite_float_list(
+            [*scan_width_defaults, *list(getattr(args, "jimu_triangle_topdown_width_offsets_m", []))],
+        )
+        if abs(float(v)) <= max(float(half[width_idx]) - 0.003, 0.0) + 1e-6
+    ]
+    width_offsets = sorted(
+        width_values,
+        key=lambda v: (
+            min(abs(float(v) - t) for t in scan_width_defaults),
+            abs(float(v)),
+        ),
+    )[:7] or [0.0]
+    scan_apex_defaults = [0.100, 0.080, 0.065, 0.050, 0.035, 0.020]
+    apex_values = [
+        float(v)
+        for v in _unique_finite_float_list(
+            [*scan_apex_defaults, *list(getattr(args, "jimu_triangle_topdown_apex_down_offsets_m", []))],
+            min_value=0.0,
+        )
+        if float(v) <= max(float(dims[height_idx]) - 0.008, 0.010)
+    ]
+    apex_down_offsets = sorted(
+        apex_values,
+        key=lambda v: (
+            min(abs(float(v) - t) for t in scan_apex_defaults),
+            -float(v),
+        ),
+    )[:6] or [0.100]
+    scan_tcp_up_defaults = [0.015, 0.030, 0.045, 0.060, 0.080]
+    tcp_up_offsets = _unique_finite_float_list(
+        [*scan_tcp_up_defaults, *list(getattr(args, "jimu_triangle_topdown_tcp_up_offsets_m", []))],
+        min_value=0.0,
+    )
+    tcp_up_offsets = sorted(
+        tcp_up_offsets,
+        key=lambda v: (
+            min(abs(float(v) - t) for t in scan_tcp_up_defaults),
+            float(v),
+        ),
+    )[:6] or [0.015]
+    approach_offsets = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_topdown_approach_offsets_m", [0.008, 0.0, -0.008]),
+    )
+    approach_offsets = sorted(
+        approach_offsets,
+        key=lambda v: (
+            min(abs(float(v) - t) for t in (0.0, 0.008, -0.008)),
+            abs(float(v)),
+        ),
+    )[:3] or [0.0, 0.008]
+    side_width_offsets = [
+        float(v)
+        for v in _unique_finite_float_list(
+            getattr(args, "jimu_triangle_side_grasp_width_offsets_m", [0.0, -0.012, 0.012]),
+        )
+        if abs(float(v)) <= max(float(half[width_idx]) - 0.004, 0.0) + 1e-6
+    ][:3] or [0.0]
+    side_apex_down_offsets = [
+        float(v)
+        for v in _unique_finite_float_list(
+            getattr(args, "jimu_triangle_side_place_apex_down_offsets_m", [0.075, 0.090, 0.105, 0.060, 0.045, 0.115]),
+            min_value=0.0,
+        )
+        if float(v) <= max(float(dims[height_idx]) - 0.010, 0.010)
+    ][:6] or [0.075]
+    side_standoffs = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_side_grasp_offsets_m", [0.012, 0.018, 0.024]),
+        min_value=0.0,
+    )[:3] or [0.012]
+    apex_horizontal_enabled = bool(getattr(args, "jimu_triangle_apex_horizontal_grasp_enabled", True))
+    apex_horizontal_down_offsets = [
+        float(v)
+        for v in _unique_finite_float_list(
+            getattr(args, "jimu_triangle_apex_horizontal_grasp_down_offsets_m", [0.010, 0.020, 0.030]),
+            min_value=0.0,
+        )
+        if float(v) <= max(float(dims[height_idx]) - 0.010, 0.010)
+    ][:4] or [0.020]
+    apex_horizontal_standoffs = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_apex_horizontal_grasp_standoffs_m", [0.0035]),
+        min_value=0.0,
+    )[:2] or [0.0035]
+    apex_horizontal_width_compensations = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_apex_horizontal_grasp_width_compensations_m", [0.016, 0.014, 0.018]),
+        min_value=0.0,
+    )[:4] or [0.016]
+    outside_path_tcp_insets = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_outside_path_tcp_insets_m", [0.016, 0.024, 0.032, 0.008]),
+        min_value=0.0,
+    )
+    outside_path_tcp_insets = [
+        float(v)
+        for v in outside_path_tcp_insets
+        if float(v) <= 0.035 + 1e-6
+    ][:4] or [0.024]
+    outside_path_tcp_up_offsets = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_outside_path_tcp_up_offsets_m", [0.015, 0.030, 0.045]),
+        min_value=0.0,
+    )[:3] or [0.015]
+    oblique_release_tilt_degs = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_oblique_release_tilt_degs", [15.0, 20.0, 30.0, 35.0, 45.0, 50.0]),
+        min_value=0.0,
+    )[:6] or [20.0, 35.0, 50.0]
+    oblique_release_standoffs = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_oblique_release_standoffs_m", [0.015, 0.020, 0.030, 0.035, 0.050]),
+        min_value=0.0,
+    )[:5] or [0.020, 0.035, 0.050]
+    if triangle_fast_onepass:
+        def prioritize_values(values: list[float], priorities: list[float], limit: int) -> list[float]:
+            values_in = [float(v) for v in list(values or [])]
+            selected: list[float] = []
+            for target_value in priorities:
+                for value in values_in:
+                    if abs(float(value) - float(target_value)) <= 1e-6 and all(
+                        abs(float(value) - existing) > 1e-6 for existing in selected
+                    ):
+                        selected.append(float(value))
+                        break
+            for value in values_in:
+                if all(abs(float(value) - existing) > 1e-6 for existing in selected):
+                    selected.append(float(value))
+                if len(selected) >= int(limit):
+                    break
+            return selected[: int(limit)]
+
+        if triangle_fast_wide_fallback:
+            width_offsets = width_offsets[:3] or [0.0]
+            apex_down_offsets = apex_down_offsets[:4] or [0.100]
+            tcp_up_offsets = tcp_up_offsets[:3] or [0.015]
+            approach_offsets = approach_offsets[:2] or [0.0]
+            side_width_offsets = side_width_offsets[:2] or [0.0]
+        else:
+            width_offsets = prioritize_values(width_offsets, [0.0, -0.012, 0.012], 1) or [0.0]
+            apex_down_offsets = prioritize_values(apex_down_offsets, [0.100, 0.080], 2) or [0.100]
+            tcp_up_offsets = prioritize_values(tcp_up_offsets, [0.015, 0.030], 2) or [0.015]
+            approach_offsets = prioritize_values(approach_offsets, [0.0], 1) or [0.0]
+            side_width_offsets = prioritize_values(side_width_offsets, [0.0, -0.012, 0.012], 1) or [0.0]
+        side_apex_down_offsets = prioritize_values(
+            side_apex_down_offsets,
+            [0.105, 0.115, 0.090, 0.075, 0.060, 0.045],
+            5,
+        ) or [0.105, 0.115, 0.090]
+        side_standoffs = prioritize_values(side_standoffs, [0.016, 0.024, 0.032, 0.040], 3) or [0.016, 0.024]
+        apex_horizontal_down_offsets = apex_horizontal_down_offsets[:2] or [0.020]
+        apex_horizontal_standoffs = apex_horizontal_standoffs[:1] or [0.0035]
+        apex_horizontal_width_compensations = apex_horizontal_width_compensations[:2] or [0.016]
+        outside_path_tcp_insets = outside_path_tcp_insets[:2] or [0.024]
+        outside_path_tcp_up_offsets = outside_path_tcp_up_offsets[:2] or [0.015]
+        oblique_limit = 3 if triangle_fast_wide_fallback else 1
+        oblique_release_tilt_degs = prioritize_values(oblique_release_tilt_degs, [20.0, 15.0, 30.0], oblique_limit) or [20.0]
+        oblique_release_standoffs = prioritize_values(oblique_release_standoffs, [0.020, 0.015, 0.030], oblique_limit) or [0.020]
+        if not triangle_fast_wide_fallback:
+            apex_horizontal_enabled = False
+            outside_path_tcp_insets = []
+
+    world_up = np.asarray([0.0, 0.0, 1.0], dtype=np.float32)
+    candidates: list[dict] = []
+    seen: set[tuple[float, ...]] = set()
+    current_center = T_world_obj_current[:3, 3].astype(np.float32)
+    base_p = _get_robot_base_world_transform(demo)[:3, 3].astype(np.float32)
+    source_approach_offset_axis = base_p - current_center
+    source_approach_offset_axis[2] = 0.0
+    source_approach_offset_axis = _normalize(source_approach_offset_axis)
+    if source_approach_offset_axis is None:
+        source_approach_offset_axis = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+
+    def local_point(width_offset: float, thickness_offset: float, apex_down: float) -> np.ndarray:
+        p = np.zeros(3, dtype=np.float32)
+        p[width_idx] = float(width_offset)
+        p[thickness_idx] = float(thickness_offset)
+        p[height_idx] = float(half[height_idx] - float(apex_down))
+        return p
+
+    def append_from_release(
+        label: str,
+        T_world_obj_goal: np.ndarray,
+        T_world_tcp_release: np.ndarray,
+        extra: dict,
+        T_world_tcp_grasp_override: np.ndarray | None = None,
+    ) -> None:
+        nonlocal triangle_fast_v6_gate_in, triangle_fast_v6_gate_pass
+        T_world_tcp_release = np.asarray(T_world_tcp_release, dtype=np.float32).reshape(4, 4)
+        if T_world_tcp_grasp_override is None:
+            T_world_tcp_grasp = (
+                T_world_obj_current
+                @ np.linalg.inv(T_world_obj_goal)
+                @ T_world_tcp_release
+            ).astype(np.float32)
+        else:
+            T_world_tcp_grasp = np.asarray(T_world_tcp_grasp_override, dtype=np.float32).reshape(4, 4)
+        grasp_pose = _pose_from_world_matrix(T_world_tcp_grasp)
+        pregrasp_pose = demo.build_pregrasp_pose(grasp_pose)
+        grasp_pose_checked, pregrasp_pose_checked, grasp_tcp_raise = targeted.base.enforce_min_grasp_tcp_z(
+            grasp_pose,
+            pregrasp_pose,
+            args.min_grasp_tcp_z,
+        )
+        if float(grasp_tcp_raise) > 1e-6:
+            T_world_tcp_grasp = _pose_to_matrix_from_pose_obj(grasp_pose_checked).astype(np.float32)
+        T_tcp_obj_grasp = (np.linalg.inv(T_world_tcp_grasp) @ T_world_obj_current).astype(np.float32)
+        T_tcp_obj_release = (np.linalg.inv(T_world_tcp_release) @ T_world_obj_goal).astype(np.float32)
+        relation_pos_delta = float(np.linalg.norm(T_tcp_obj_grasp[:3, 3] - T_tcp_obj_release[:3, 3]))
+        relation_rot_delta = _rotation_delta_deg_from_matrices(T_tcp_obj_grasp[:3, :3], T_tcp_obj_release[:3, :3])
+        if bool(extra.get("jimu_triangle_decoupled_target_relation", False)) and not bool(
+            getattr(args, "jimu_triangle_allow_decoupled_attach_relation", False)
+        ):
+            if relation_pos_delta > 0.002 or relation_rot_delta > 3.0:
+                return
+        extra = dict(extra)
+        if triangle_fast_v6:
+            triangle_fast_v6_gate_in += 1
+            metric_candidate = dict(extra)
+            metric_candidate["label"] = label
+            geometry_metric = _jimu_triangle_fast_candidate_geometry_metric(
+                args,
+                T_world_obj_current,
+                T_world_tcp_grasp,
+                dims,
+                metric_candidate,
+            )
+            reasons = list(geometry_metric.get("failure_reasons") or [geometry_metric.get("reason", "UNKNOWN")])
+            hard_reject_reasons = {
+                "TRIANGLE_APEX_TOO_NARROW",
+                "TRIANGLE_CONTACT_OUTSIDE_SILHOUETTE",
+            }
+            if _jimu_triangle_fast_v6_primary_first_enabled(args, source_name) and any(
+                str(reason) in hard_reject_reasons for reason in reasons
+            ):
+                reasons = list(geometry_metric.get("failure_reasons") or [geometry_metric.get("reason", "UNKNOWN")])
+                triangle_fast_v6_gate_reject_reasons.update(str(reason) for reason in reasons if str(reason))
+                return
+            triangle_fast_v6_gate_pass += 1
+            extra["jimu_triangle_fast_v6_geometry_metric"] = dict(geometry_metric)
+            extra["jimu_available_contact_half_width_mm"] = float(
+                geometry_metric.get("available_contact_half_width_mm", 0.0) or 0.0
+            )
+            extra["jimu_min_contact_half_width_mm"] = float(
+                geometry_metric.get("min_contact_half_width_mm", 0.0) or 0.0
+            )
+        T_tcp_obj = T_tcp_obj_grasp
+        key = (
+            tuple(np.round(T_world_tcp_grasp.reshape(-1), 5).tolist()),
+            tuple(np.round(T_tcp_obj.reshape(-1), 5).tolist()),
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        item = {
+            "label": label,
+            "pose": grasp_pose_checked,
+            "pregrasp_pose": pregrasp_pose_checked,
+            "T_tcp_obj": T_tcp_obj,
+            "grasp_axis_shift_m": float(extra.get("triangle_width_offset_m", 0.0) or 0.0),
+            "grasp_z_lift_m": 0.0,
+            "grasp_approach_roll_deg": 0.0,
+            "place_first": True,
+            "jimu_triangle_target_paired_grasp": True,
+            "jimu_triangle_target_release_pose": _pose_from_world_matrix(T_world_tcp_release),
+            "jimu_triangle_grasp_tcp_raise_m": float(grasp_tcp_raise),
+            "jimu_triangle_grasp_release_relation_delta_m": relation_pos_delta,
+            "jimu_triangle_grasp_release_relation_delta_deg": relation_rot_delta,
+        }
+        item.update(extra)
+        candidates.append(item)
+
+    def append_from_source_grasp(
+        label: str,
+        T_world_obj_goal: np.ndarray,
+        T_world_tcp_grasp: np.ndarray,
+        extra: dict,
+    ) -> None:
+        T_world_tcp_grasp = np.asarray(T_world_tcp_grasp, dtype=np.float32).reshape(4, 4)
+        T_tcp_obj = (np.linalg.inv(T_world_tcp_grasp) @ T_world_obj_current).astype(np.float32)
+        T_world_tcp_release = (np.asarray(T_world_obj_goal, dtype=np.float32).reshape(4, 4) @ np.linalg.inv(T_tcp_obj)).astype(np.float32)
+        append_from_release(
+            label,
+            T_world_obj_goal,
+            T_world_tcp_release,
+            extra,
+            T_world_tcp_grasp_override=T_world_tcp_grasp,
+        )
+
+    def reachability_release_axis_variants(outside_axis: np.ndarray) -> list[tuple[str, np.ndarray, str, np.ndarray]]:
+        outside = _normalize(np.asarray(outside_axis, dtype=np.float32).reshape(3))
+        if outside is None:
+            return []
+        tangent = _normalize(np.cross(world_up, outside))
+        if tangent is None:
+            return []
+        basis = (
+            np.asarray(outside, dtype=np.float32).reshape(3),
+            np.asarray(tangent, dtype=np.float32).reshape(3),
+            np.asarray(world_up, dtype=np.float32).reshape(3),
+        )
+        approach_specs = [
+            ("out_tneg_down", (1.0, -1.0, -1.0)),
+            ("out_tneg_flat", (1.0, -1.0, 0.0)),
+            ("out_tneg_up", (1.0, -1.0, 1.0)),
+            ("out_down", (1.0, 0.0, -1.0)),
+            ("out_tpos_down", (1.0, 1.0, -1.0)),
+            ("out_tpos_flat", (1.0, 1.0, 0.0)),
+            ("out_tpos_up", (1.0, 1.0, 1.0)),
+        ]
+        closing_specs = [
+            ("c_tneg", (0.0, -1.0, 0.0)),
+            ("c_tpos", (0.0, 1.0, 0.0)),
+            ("c_outneg_tneg", (-1.0, -1.0, 0.0)),
+            ("c_outpos_tpos", (1.0, 1.0, 0.0)),
+            ("c_outneg_tpos", (-1.0, 1.0, 0.0)),
+            ("c_outpos_tneg", (1.0, -1.0, 0.0)),
+            ("c_outneg_down", (-1.0, 0.0, -1.0)),
+            ("c_outpos_up", (1.0, 0.0, 1.0)),
+        ]
+
+        def from_basis(coeffs: tuple[float, float, float]) -> np.ndarray | None:
+            vec = (
+                basis[0] * float(coeffs[0])
+                + basis[1] * float(coeffs[1])
+                + basis[2] * float(coeffs[2])
+            ).astype(np.float32)
+            return _normalize(vec)
+
+        variants: list[tuple[str, np.ndarray, str, np.ndarray]] = []
+        seen_axes: set[tuple] = set()
+        for approach_label, approach_coeffs in approach_specs:
+            approach_axis = from_basis(approach_coeffs)
+            if approach_axis is None:
+                continue
+            for closing_label, closing_coeffs in closing_specs:
+                closing_axis = from_basis(closing_coeffs)
+                if closing_axis is None:
+                    continue
+                if abs(float(np.dot(approach_axis, closing_axis))) > 0.20:
+                    continue
+                key = (
+                    tuple(np.round(approach_axis.astype(float), 4).tolist()),
+                    tuple(np.round(closing_axis.astype(float), 4).tolist()),
+                )
+                if key in seen_axes:
+                    continue
+                seen_axes.add(key)
+                variants.append((approach_label, approach_axis, closing_label, closing_axis))
+        return variants
+
+    for plan_label, T_world_obj_goal in unique_goals:
+        goal_axes = np.asarray(T_world_obj_goal[:3, :3], dtype=np.float32)
+        width_axis = _normalize(goal_axes[:, width_idx])
+        thickness_axis = _normalize(goal_axes[:, thickness_idx])
+        height_axis = _normalize(goal_axes[:, height_idx])
+        if width_axis is None or thickness_axis is None or height_axis is None:
+            continue
+        if float(np.dot(height_axis, world_up)) < 0.0:
+            height_axis = -height_axis
+        target_approach_offset_axis = (
+            T_world_obj_goal[:3, :3] @ T_world_obj_current[:3, :3].T @ source_approach_offset_axis
+        ).astype(np.float32)
+        target_approach_offset_axis[2] = 0.0
+        target_approach_offset_axis = _normalize(target_approach_offset_axis)
+        if target_approach_offset_axis is None:
+            target_approach_offset_axis = width_axis
+        flat_face_tcp_up_offsets = _unique_finite_float_list([0.035, 0.050, 0.065, 0.080], min_value=0.0)
+        outside_direction = _jimu_triangle_second_layer_outside_direction_world(source_name)
+        if outside_direction is not None:
+            outside_direction = _normalize(np.asarray(outside_direction, dtype=np.float32).reshape(3))
+        if outside_direction is not None:
+            reachability_axis_variants = (
+                reachability_release_axis_variants(outside_direction)
+                if triangle_fast_wide_fallback
+                else []
+            )
+            reachability_width_offsets = [v for v in side_width_offsets if abs(float(v)) <= 1e-6]
+            if not reachability_width_offsets:
+                reachability_width_offsets = list(side_width_offsets[:1])
+            for apex_down in side_apex_down_offsets[:4]:
+                for width_offset in reachability_width_offsets[:1]:
+                    contact_world = (
+                        T_world_obj_goal[:3, :3] @ local_point(float(width_offset), 0.0, float(apex_down))
+                        + T_world_obj_goal[:3, 3]
+                    ).astype(np.float32)
+                    for standoff in side_standoffs[:3]:
+                        tcp_p = (contact_world + height_axis * float(standoff)).astype(np.float32)
+                        for approach_label, release_approach_axis, closing_label, release_closing_axis in reachability_axis_variants:
+                            release_pose = _pose_from_approach_and_closing(
+                                tcp_p,
+                                release_approach_axis,
+                                release_closing_axis,
+                            )
+                            if release_pose is None:
+                                continue
+                            T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                            label_parts = [
+                                str(source_name),
+                                "target_pair_reachability_release",
+                                approach_label,
+                                closing_label,
+                                f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                f"width{int(round(float(width_offset) * 1000.0)):+d}mm",
+                                f"stand{int(round(float(standoff) * 1000.0))}mm",
+                            ]
+                            if plan_label:
+                                label_parts.append(str(plan_label))
+                            append_from_release(
+                                "grasp_direct_" + "_".join(label_parts),
+                                T_world_obj_goal,
+                                T_release,
+                                {
+                                    "jimu_triangle_place_family": "side_push",
+                                    "jimu_triangle_reachability_release": True,
+                                    "triangle_width_offset_m": float(width_offset),
+                                    "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                    "jimu_triangle_side_standoff_m": float(standoff),
+                                    "jimu_triangle_reachability_approach_variant": str(approach_label),
+                                    "jimu_triangle_reachability_closing_variant": str(closing_label),
+                                },
+                            )
+            source_topdown_closing_axis = T_world_obj_current[:3, thickness_idx].astype(np.float32)
+            for apex_down in side_apex_down_offsets:
+                for width_offset in side_width_offsets:
+                    contact_world = (
+                        T_world_obj_goal[:3, :3] @ local_point(float(width_offset), 0.0, float(apex_down))
+                        + T_world_obj_goal[:3, 3]
+                    ).astype(np.float32)
+                    source_contact = (
+                        T_world_obj_current[:3, :3] @ local_point(float(width_offset), 0.0, float(apex_down))
+                        + T_world_obj_current[:3, 3]
+                    ).astype(np.float32)
+                    for tcp_inset in outside_path_tcp_insets:
+                        for tcp_up in outside_path_tcp_up_offsets:
+                            tcp_p = (
+                                contact_world
+                                + world_up * float(tcp_up)
+                            ).astype(np.float32)
+                            for closing_label, closing_axis in (
+                                ("close_thickness", thickness_axis),
+                                ("close_width", width_axis),
+                            ):
+                                release_pose = _pose_from_approach_and_closing(tcp_p, -world_up, closing_axis)
+                                if release_pose is None:
+                                    continue
+                                source_tcp_p = (
+                                    source_contact
+                                    + world_up * float(tcp_up)
+                                ).astype(np.float32)
+                                source_grasp_pose = _pose_from_approach_and_closing(
+                                    source_tcp_p,
+                                    -world_up,
+                                    source_topdown_closing_axis,
+                                )
+                                if source_grasp_pose is None:
+                                    continue
+                                T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                                T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                                label_parts = [
+                                    str(source_name),
+                                    "target_pair_outside_path_compensated",
+                                    f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                    f"width{int(round(float(width_offset) * 1000.0)):+d}mm",
+                                    f"inset{int(round(float(tcp_inset) * 1000.0))}mm",
+                                    f"up{int(round(float(tcp_up) * 1000.0))}mm",
+                                    closing_label,
+                                ]
+                                if plan_label:
+                                    label_parts.append(str(plan_label))
+                                append_from_release(
+                                    "grasp_direct_" + "_".join(label_parts),
+                                    T_world_obj_goal,
+                                    T_release,
+                                    {
+                                        "jimu_triangle_place_family": "side_push",
+                                        "jimu_triangle_outside_path_compensated": True,
+                                        "jimu_triangle_flat_face_release": True,
+                                        "jimu_triangle_side_flat_grasp": True,
+                                        "triangle_width_offset_m": float(width_offset),
+                                        "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                        "jimu_triangle_outside_path_tcp_inset_m": float(tcp_inset),
+                                        "jimu_triangle_tcp_up_offset_m": float(tcp_up),
+                                        "jimu_triangle_topdown_closing_variant": str(closing_label),
+                                    },
+                                )
+                    for tilt_deg in oblique_release_tilt_degs:
+                        tilt_rad = np.deg2rad(float(tilt_deg))
+                        for tilt_sign, tilt_axis in (
+                            (-1.0, -width_axis),
+                            (1.0, width_axis),
+                        ):
+                            release_approach = _normalize(
+                                -np.cos(tilt_rad) * world_up
+                                + np.sin(tilt_rad) * np.asarray(tilt_axis, dtype=np.float32).reshape(3)
+                            )
+                            source_width_axis = _normalize(T_world_obj_current[:3, width_idx].astype(np.float32))
+                            if release_approach is None or source_width_axis is None:
+                                continue
+                            source_approach = _normalize(
+                                -np.cos(tilt_rad) * world_up
+                                + np.sin(tilt_rad) * float(tilt_sign) * source_width_axis
+                            )
+                            if source_approach is None:
+                                continue
+                            for standoff in oblique_release_standoffs:
+                                tcp_p = (
+                                    contact_world
+                                    - release_approach * float(standoff)
+                                ).astype(np.float32)
+                                release_pose = _pose_from_approach_and_closing(
+                                    tcp_p,
+                                    release_approach,
+                                    thickness_axis,
+                                )
+                                if release_pose is None:
+                                    continue
+                                source_tcp_p = (
+                                    source_contact
+                                    - source_approach * float(standoff)
+                                ).astype(np.float32)
+                                source_grasp_pose = _pose_from_approach_and_closing(
+                                    source_tcp_p,
+                                    source_approach,
+                                    source_topdown_closing_axis,
+                                )
+                                if source_grasp_pose is None:
+                                    continue
+                                T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                                T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                                label_parts = [
+                                    str(source_name),
+                                    "target_pair_oblique_topdown_width",
+                                    "pos" if tilt_sign > 0.0 else "neg",
+                                    f"tilt{int(round(float(tilt_deg)))}deg",
+                                    f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                    f"width{int(round(float(width_offset) * 1000.0)):+d}mm",
+                                    f"stand{int(round(float(standoff) * 1000.0))}mm",
+                                    "close_thickness",
+                                ]
+                                if plan_label:
+                                    label_parts.append(str(plan_label))
+                                append_from_release(
+                                    "grasp_direct_" + "_".join(label_parts),
+                                    T_world_obj_goal,
+                                    T_release,
+                                    {
+                                        "jimu_triangle_place_family": "oblique_side",
+                                        "jimu_triangle_oblique_topdown_release": True,
+                                        "jimu_triangle_side_flat_grasp": True,
+                                        "triangle_width_offset_m": float(width_offset),
+                                        "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                        "jimu_triangle_oblique_release_tilt_deg": float(tilt_deg) * float(tilt_sign),
+                                        "jimu_triangle_oblique_release_standoff_m": float(standoff),
+                                        "jimu_triangle_topdown_closing_variant": "close_thickness",
+                                    },
+                                    T_world_tcp_grasp_override=T_source_grasp,
+                                )
+        if apex_horizontal_enabled:
+            source_width_axis = _normalize(T_world_obj_current[:3, width_idx].astype(np.float32))
+            source_thickness_axis = _normalize(T_world_obj_current[:3, thickness_idx].astype(np.float32))
+            source_height_axis = _normalize(T_world_obj_current[:3, height_idx].astype(np.float32))
+            if source_height_axis is not None and float(source_height_axis[2]) < 0.0:
+                source_height_axis = -source_height_axis
+            if source_width_axis is not None and source_thickness_axis is not None and source_height_axis is not None:
+                source_horizontal_approaches: list[tuple[str, np.ndarray]] = []
+                seen_source_approaches: set[tuple] = set()
+
+                def add_source_approach(label_text: str, axis_value: np.ndarray) -> None:
+                    axis = np.asarray(axis_value, dtype=np.float32).reshape(3).copy()
+                    axis = axis - float(np.dot(axis, source_thickness_axis)) * source_thickness_axis
+                    if abs(float(axis[2])) > 0.25:
+                        axis[2] = 0.0
+                    axis = _normalize(axis)
+                    if axis is None:
+                        return
+                    key = tuple(np.round(axis.astype(float), 4).tolist())
+                    if key in seen_source_approaches:
+                        return
+                    seen_source_approaches.add(key)
+                    source_horizontal_approaches.append((label_text, axis))
+
+                add_source_approach("source_width_neg", -source_width_axis)
+                add_source_approach("source_width_pos", source_width_axis)
+                for direction_label, direction in _horizontal_direction_variants(
+                    demo,
+                    current_center,
+                    T_world_obj_current=T_world_obj_current,
+                ):
+                    add_source_approach(f"source_{direction_label}", direction)
+
+                source_driven_standoffs = _unique_finite_float_list(
+                    getattr(args, "jimu_triangle_apex_horizontal_source_standoffs_m", [0.0035, 0.006, 0.010]),
+                    min_value=0.0,
+                )[:4] or [0.0035]
+                for apex_down in apex_horizontal_down_offsets:
+                    contact_local = local_point(0.0, 0.0, float(apex_down))
+                    available_half_width = float(half[width_idx]) * max(
+                        0.0,
+                        float(apex_down) / max(float(dims[height_idx]), 1e-6),
+                    )
+                    if available_half_width <= 1e-6:
+                        continue
+                    contact_world = (
+                        T_world_obj_goal[:3, :3] @ contact_local
+                        + T_world_obj_goal[:3, 3]
+                    ).astype(np.float32)
+                    source_contact = (
+                        T_world_obj_current[:3, :3] @ contact_local
+                        + T_world_obj_current[:3, 3]
+                    ).astype(np.float32)
+                    for approach_label, release_approach_axis, source_approach_axis in (
+                        ("width_neg", -width_axis, -source_width_axis),
+                        ("width_pos", width_axis, source_width_axis),
+                    ):
+                        for standoff in apex_horizontal_standoffs:
+                            for width_compensation in apex_horizontal_width_compensations:
+                                tcp_p = (
+                                    contact_world
+                                    + np.asarray(release_approach_axis, dtype=np.float32).reshape(3)
+                                    * float(float(standoff) - float(width_compensation))
+                                ).astype(np.float32)
+                                source_tcp_p = (
+                                    source_contact
+                                    + np.asarray(source_approach_axis, dtype=np.float32).reshape(3)
+                                    * float(float(standoff) - float(width_compensation))
+                                ).astype(np.float32)
+                                for closing_label, release_closing_axis, source_closing_axis in (
+                                    ("close_thickness", thickness_axis, source_thickness_axis),
+                                    ("close_thickness_flip", -thickness_axis, -source_thickness_axis),
+                                ):
+                                    release_pose = _pose_from_approach_and_closing(
+                                        tcp_p,
+                                        release_approach_axis,
+                                        release_closing_axis,
+                                    )
+                                    if release_pose is None:
+                                        continue
+                                    source_grasp_pose = _pose_from_approach_and_closing(
+                                        source_tcp_p,
+                                        source_approach_axis,
+                                        source_closing_axis,
+                                    )
+                                    if source_grasp_pose is None:
+                                        continue
+                                    T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                                    T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                                    label_parts = [
+                                        str(source_name),
+                                        "target_pair_apex_horizontal_pinch",
+                                        approach_label,
+                                        f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                        f"stand{int(round(float(standoff) * 1000.0))}mm",
+                                        f"comp{int(round(float(width_compensation) * 1000.0))}mm",
+                                        closing_label,
+                                    ]
+                                    if plan_label:
+                                        label_parts.append(str(plan_label))
+                                    append_from_release(
+                                        "grasp_direct_" + "_".join(label_parts),
+                                        T_world_obj_goal,
+                                        T_release,
+                                        {
+                                            "jimu_triangle_place_family": "side_push",
+                                            "jimu_triangle_flat_face_release": True,
+                                            "jimu_triangle_side_flat_grasp": True,
+                                            "jimu_triangle_apex_horizontal_pinch": True,
+                                            "triangle_width_offset_m": 0.0,
+                                            "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                            "jimu_triangle_side_standoff_m": float(standoff),
+                                            "jimu_triangle_apex_horizontal_width_compensation_m": float(width_compensation),
+                                            "jimu_triangle_side_approach_variant": str(approach_label),
+                                            "jimu_triangle_side_closing_variant": closing_label,
+                                            "jimu_triangle_available_half_width_m": float(available_half_width),
+                                            "jimu_triangle_expected_contact_local_m": [float(v) for v in contact_local.tolist()],
+                                            "jimu_triangle_decoupled_target_relation": True,
+                                        },
+                                        T_world_tcp_grasp_override=T_source_grasp,
+                                    )
+                    for approach_label, source_approach_axis in source_horizontal_approaches:
+                        release_approach_axis = _normalize(
+                            T_world_obj_goal[:3, :3]
+                            @ T_world_obj_current[:3, :3].T
+                            @ np.asarray(source_approach_axis, dtype=np.float32).reshape(3)
+                        )
+                        if release_approach_axis is None:
+                            continue
+                        for standoff in source_driven_standoffs:
+                            source_tcp_p = (
+                                source_contact
+                                + np.asarray(source_approach_axis, dtype=np.float32).reshape(3) * float(standoff)
+                            ).astype(np.float32)
+                            source_grasp_pose = _pose_from_approach_and_closing(
+                                source_tcp_p,
+                                source_approach_axis,
+                                source_thickness_axis,
+                            )
+                            if source_grasp_pose is None:
+                                continue
+                            T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                            label_parts = [
+                                str(source_name),
+                                "target_pair_apex_horizontal_source_driven",
+                                approach_label,
+                                f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                f"stand{int(round(float(standoff) * 1000.0))}mm",
+                                "close_thickness",
+                            ]
+                            if plan_label:
+                                label_parts.append(str(plan_label))
+                            append_from_source_grasp(
+                                "grasp_direct_" + "_".join(label_parts),
+                                T_world_obj_goal,
+                                T_source_grasp,
+                                {
+                                    "jimu_triangle_place_family": "side_push",
+                                    "jimu_triangle_flat_face_release": True,
+                                    "jimu_triangle_side_flat_grasp": True,
+                                    "jimu_triangle_apex_horizontal_pinch": True,
+                                    "jimu_triangle_apex_horizontal_source_driven": True,
+                                    "triangle_width_offset_m": 0.0,
+                                    "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                    "jimu_triangle_side_standoff_m": float(standoff),
+                                    "jimu_triangle_side_approach_variant": str(approach_label),
+                                    "jimu_triangle_side_closing_variant": "close_thickness",
+                                    "jimu_triangle_available_half_width_m": float(available_half_width),
+                                    "jimu_triangle_expected_contact_local_m": [float(v) for v in contact_local.tolist()],
+                                    "jimu_triangle_release_approach_axis": [float(v) for v in release_approach_axis.tolist()],
+                                },
+                            )
+                    edge_source_approaches: list[tuple[str, np.ndarray]] = []
+                    seen_edge_source_approaches: set[tuple] = set()
+
+                    def add_edge_source_approach(label_text: str, axis_value: np.ndarray) -> None:
+                        axis = np.asarray(axis_value, dtype=np.float32).reshape(3).copy()
+                        axis = axis - float(np.dot(axis, source_width_axis)) * source_width_axis
+                        if abs(float(axis[2])) > 0.35:
+                            axis[2] = 0.0
+                        axis = _normalize(axis)
+                        if axis is None:
+                            return
+                        key = tuple(np.round(axis.astype(float), 4).tolist())
+                        if key in seen_edge_source_approaches:
+                            return
+                        seen_edge_source_approaches.add(key)
+                        edge_source_approaches.append((label_text, axis))
+
+                    add_edge_source_approach("source_thickness_pos", source_thickness_axis)
+                    add_edge_source_approach("source_thickness_neg", -source_thickness_axis)
+                    for direction_label, direction in _horizontal_direction_variants(
+                        demo,
+                        current_center,
+                        T_world_obj_current=T_world_obj_current,
+                    ):
+                        add_edge_source_approach(f"source_{direction_label}", direction)
+
+                    pad_half_size = float(max(getattr(args, "jimu_triangle_pad_half_size_m", 0.0030), 0.0))
+                    edge_standoffs = _unique_finite_float_list(
+                        getattr(args, "jimu_triangle_apex_horizontal_source_standoffs_m", [0.0035, 0.006, 0.010]),
+                        min_value=0.0,
+                    )[:3] or [0.0035]
+                    for approach_label, source_approach_axis in edge_source_approaches:
+                        release_approach_axis = _normalize(
+                            T_world_obj_goal[:3, :3]
+                            @ T_world_obj_current[:3, :3].T
+                            @ np.asarray(source_approach_axis, dtype=np.float32).reshape(3)
+                        )
+                        if release_approach_axis is None:
+                            continue
+                        for standoff in edge_standoffs:
+                            source_tcp_p = (
+                                source_contact
+                                + np.asarray(source_approach_axis, dtype=np.float32).reshape(3) * float(standoff)
+                            ).astype(np.float32)
+                            for closing_label, source_closing_axis in (
+                                ("close_width", source_width_axis),
+                                ("close_width_flip", -source_width_axis),
+                            ):
+                                source_grasp_pose = _pose_from_approach_and_closing(
+                                    source_tcp_p,
+                                    source_approach_axis,
+                                    source_closing_axis,
+                                )
+                                if source_grasp_pose is None:
+                                    continue
+                                T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                                label_parts = [
+                                    str(source_name),
+                                    "target_pair_apex_edge_source_driven",
+                                    approach_label,
+                                    f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                    f"stand{int(round(float(standoff) * 1000.0))}mm",
+                                    closing_label,
+                                ]
+                                if plan_label:
+                                    label_parts.append(str(plan_label))
+                                append_from_source_grasp(
+                                    "grasp_direct_" + "_".join(label_parts),
+                                    T_world_obj_goal,
+                                    T_source_grasp,
+                                    {
+                                        "jimu_triangle_place_family": "side_push",
+                                        "jimu_triangle_flat_face_release": True,
+                                        "jimu_triangle_side_flat_grasp": True,
+                                        "jimu_triangle_apex_horizontal_pinch": True,
+                                        "jimu_triangle_apex_edge_pinch": True,
+                                        "jimu_triangle_apex_horizontal_source_driven": True,
+                                        "triangle_width_offset_m": 0.0,
+                                        "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                        "jimu_triangle_side_standoff_m": float(standoff),
+                                        "jimu_triangle_side_approach_variant": str(approach_label),
+                                        "jimu_triangle_side_closing_variant": str(closing_label),
+                                        "jimu_triangle_available_half_width_m": float(available_half_width),
+                                        "jimu_triangle_expected_contact_local_m": [float(v) for v in contact_local.tolist()],
+                                        "jimu_triangle_expected_pad_gap_m": float(
+                                            max(2.0 * (float(available_half_width) + pad_half_size), 0.0)
+                                        ),
+                                        "jimu_triangle_release_approach_axis": [float(v) for v in release_approach_axis.tolist()],
+                                    },
+                                )
+        for apex_down in apex_down_offsets:
+            for width_offset in width_offsets:
+                contact_world = (
+                    T_world_obj_goal[:3, :3] @ local_point(float(width_offset), 0.0, float(apex_down))
+                    + T_world_obj_goal[:3, 3]
+                ).astype(np.float32)
+                for approach_offset in approach_offsets:
+                    shifted_contact = (
+                        contact_world + target_approach_offset_axis * float(approach_offset)
+                    ).astype(np.float32)
+                    for tcp_up in tcp_up_offsets:
+                        tcp_p = (shifted_contact + world_up * float(tcp_up)).astype(np.float32)
+                        for closing_label, closing_axis in (
+                            ("close_thickness", thickness_axis),
+                            ("close_thickness_flip", -thickness_axis),
+                        ):
+                            release_pose = _pose_from_approach_and_closing(tcp_p, -world_up, closing_axis)
+                            if release_pose is None:
+                                continue
+                            T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                            source_contact = (
+                                T_world_obj_current[:3, :3] @ local_point(float(width_offset), 0.0, float(apex_down))
+                                + T_world_obj_current[:3, 3]
+                                + source_approach_offset_axis * float(approach_offset)
+                            ).astype(np.float32)
+                            source_tcp_p = (source_contact + world_up * float(tcp_up)).astype(np.float32)
+                            source_closing_axis = T_world_obj_current[:3, thickness_idx].astype(np.float32)
+                            if "flip" in closing_label:
+                                source_closing_axis = -source_closing_axis
+                            source_grasp_pose = _pose_from_approach_and_closing(source_tcp_p, -world_up, source_closing_axis)
+                            if source_grasp_pose is None:
+                                continue
+                            T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                            label_parts = [
+                                str(source_name),
+                                "target_pair_topdown",
+                                f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                f"width{int(round(float(width_offset) * 1000.0)):+d}mm",
+                                f"approach{int(round(float(approach_offset) * 1000.0)):+d}mm",
+                                f"up{int(round(float(tcp_up) * 1000.0))}mm",
+                                closing_label,
+                            ]
+                            if plan_label:
+                                label_parts.append(str(plan_label))
+                            append_from_release(
+                                "grasp_direct_" + "_".join(label_parts),
+                                T_world_obj_goal,
+                                T_release,
+                                {
+                                    "jimu_triangle_place_family": "topdown",
+                                    "jimu_triangle_topdown_apex_grasp": True,
+                                    "triangle_width_offset_m": float(width_offset),
+                                    "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                    "jimu_triangle_approach_offset_m": float(approach_offset),
+                                    "jimu_triangle_tcp_up_offset_m": float(tcp_up),
+                                    "jimu_triangle_topdown_closing_variant": str(closing_label),
+                                    "jimu_triangle_decoupled_target_relation": True,
+                                },
+                                T_world_tcp_grasp_override=T_source_grasp,
+                            )
+                            if (
+                                False
+                                and
+                                abs(float(width_offset)) <= 1e-6
+                                and abs(float(approach_offset)) <= 1e-6
+                                and float(apex_down) >= 0.065
+                                and float(tcp_up) <= 0.030
+                            ):
+                                source_width_axis = _normalize(T_world_obj_current[:3, width_idx].astype(np.float32))
+                                source_thickness_axis = T_world_obj_current[:3, thickness_idx].astype(np.float32)
+                                source_thickness_axis[2] = 0.0
+                                source_thickness_axis = _normalize(source_thickness_axis)
+                                if source_width_axis is not None and source_thickness_axis is not None:
+                                    for source_side_label, source_side_axis in (
+                                        ("source_face_pos", source_thickness_axis),
+                                        ("source_face_neg", -source_thickness_axis),
+                                    ):
+                                        for source_standoff in side_standoffs:
+                                            source_side_tcp_p = (
+                                                source_contact
+                                                - np.asarray(source_side_axis, dtype=np.float32).reshape(3) * float(source_standoff)
+                                            ).astype(np.float32)
+                                            source_side_grasp_pose = _pose_from_approach_and_closing(
+                                                source_side_tcp_p,
+                                                source_side_axis,
+                                                source_width_axis,
+                                            )
+                                            if source_side_grasp_pose is None:
+                                                continue
+                                            T_source_side_grasp = _pose_to_matrix_from_pose_obj(source_side_grasp_pose).astype(np.float32)
+                                            side_label_parts = [
+                                                str(source_name),
+                                                "target_pair_source_side_grasp",
+                                                source_side_label,
+                                                f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                                f"stand{int(round(float(source_standoff) * 1000.0))}mm",
+                                                f"release_up{int(round(float(tcp_up) * 1000.0))}mm",
+                                                closing_label,
+                                            ]
+                                            if plan_label:
+                                                side_label_parts.append(str(plan_label))
+                                            append_from_release(
+                                                "grasp_direct_" + "_".join(side_label_parts),
+                                                T_world_obj_goal,
+                                                T_release,
+                                                {
+                                                    "jimu_triangle_place_family": "side_push",
+                                                    "jimu_triangle_source_side_grasp": True,
+                                                    "jimu_triangle_side_flat_grasp": True,
+                                                    "jimu_triangle_topdown_apex_grasp": False,
+                                                    "triangle_width_offset_m": float(width_offset),
+                                                    "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                                    "jimu_triangle_side_standoff_m": float(source_standoff),
+                                                    "jimu_triangle_tcp_up_offset_m": float(tcp_up),
+                                                    "jimu_triangle_topdown_closing_variant": str(closing_label),
+                                                    "jimu_triangle_decoupled_target_relation": True,
+                                                },
+                                                T_world_tcp_grasp_override=T_source_side_grasp,
+                                            )
+        for apex_down in side_apex_down_offsets:
+            for width_offset in side_width_offsets:
+                contact_world = (
+                    T_world_obj_goal[:3, :3] @ local_point(float(width_offset), 0.0, float(apex_down))
+                    + T_world_obj_goal[:3, 3]
+                ).astype(np.float32)
+                source_contact = (
+                    T_world_obj_current[:3, :3] @ local_point(float(width_offset), 0.0, float(apex_down))
+                    + T_world_obj_current[:3, 3]
+                ).astype(np.float32)
+                for standoff in side_standoffs:
+                    source_height_axis = _normalize(T_world_obj_current[:3, height_idx].astype(np.float32))
+                    approach_variants = [
+                        ("height_neg", -height_axis, -source_height_axis if source_height_axis is not None else None),
+                        ("width_neg", -width_axis, -T_world_obj_current[:3, width_idx].astype(np.float32)),
+                        ("width_pos", width_axis, T_world_obj_current[:3, width_idx].astype(np.float32)),
+                    ]
+                    for oblique_sign, width_dir in (
+                        (-1.0, -width_axis),
+                        (1.0, width_axis),
+                    ):
+                        if source_height_axis is None:
+                            continue
+                        release_axis = _normalize(-height_axis + 0.35 * np.asarray(width_dir, dtype=np.float32).reshape(3))
+                        source_axis = _normalize(
+                            -source_height_axis
+                            + 0.35 * float(oblique_sign) * T_world_obj_current[:3, width_idx].astype(np.float32)
+                        )
+                        if release_axis is None or source_axis is None:
+                            continue
+                        approach_variants.append(
+                            (
+                                "height_oblique_width_neg" if oblique_sign < 0.0 else "height_oblique_width_pos",
+                                release_axis,
+                                source_axis,
+                            )
+                        )
+                    for approach_label, release_approach_axis, source_approach_axis in approach_variants:
+                        if source_approach_axis is None:
+                            continue
+                        tcp_p = (contact_world - np.asarray(release_approach_axis, dtype=np.float32).reshape(3) * float(standoff)).astype(np.float32)
+                        source_tcp_p = (
+                            source_contact
+                            - np.asarray(source_approach_axis, dtype=np.float32).reshape(3) * float(standoff)
+                        ).astype(np.float32)
+                        source_closing_base = T_world_obj_current[:3, thickness_idx].astype(np.float32)
+                        for closing_label, release_closing_axis, source_closing_axis in (
+                            ("close_thickness", thickness_axis, source_closing_base),
+                            ("close_thickness_flip", -thickness_axis, -source_closing_base),
+                        ):
+                            release_pose = _pose_from_approach_and_closing(
+                                tcp_p,
+                                release_approach_axis,
+                                release_closing_axis,
+                            )
+                            if release_pose is None:
+                                continue
+                            source_grasp_pose = _pose_from_approach_and_closing(
+                                source_tcp_p,
+                                source_approach_axis,
+                                source_closing_axis,
+                            )
+                            if source_grasp_pose is None:
+                                continue
+                            T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                            T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                            label_parts = [
+                                str(source_name),
+                                "target_pair_flat_face_side",
+                                approach_label,
+                                f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                f"width{int(round(float(width_offset) * 1000.0)):+d}mm",
+                                f"stand{int(round(float(standoff) * 1000.0))}mm",
+                                closing_label,
+                            ]
+                            if plan_label:
+                                label_parts.append(str(plan_label))
+                            append_from_release(
+                                "grasp_direct_" + "_".join(label_parts),
+                                T_world_obj_goal,
+                                T_release,
+                                {
+                                    "jimu_triangle_place_family": "side_push",
+                                    "jimu_triangle_flat_face_release": True,
+                                    "jimu_triangle_side_flat_grasp": True,
+                                    "triangle_width_offset_m": float(width_offset),
+                                    "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                    "jimu_triangle_side_standoff_m": float(standoff),
+                                    "jimu_triangle_side_approach_variant": str(approach_label),
+                                    "jimu_triangle_side_closing_variant": closing_label,
+                                    "jimu_triangle_decoupled_target_relation": True,
+                                },
+                                T_world_tcp_grasp_override=T_source_grasp,
+                            )
+                for tcp_up in flat_face_tcp_up_offsets:
+                    tcp_p = (contact_world + world_up * float(tcp_up)).astype(np.float32)
+                    release_pose = _pose_from_approach_and_closing(tcp_p, -world_up, thickness_axis)
+                    if release_pose is None:
+                        continue
+                    source_tcp_p = (source_contact + world_up * float(tcp_up)).astype(np.float32)
+                    source_grasp_pose = _pose_from_approach_and_closing(
+                        source_tcp_p,
+                        -world_up,
+                        T_world_obj_current[:3, thickness_idx].astype(np.float32),
+                    )
+                    if source_grasp_pose is None:
+                        continue
+                    T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                    T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                    label_parts = [
+                        str(source_name),
+                        "target_pair_flat_face_topdown",
+                        f"down{int(round(float(apex_down) * 1000.0))}mm",
+                        f"width{int(round(float(width_offset) * 1000.0)):+d}mm",
+                        f"up{int(round(float(tcp_up) * 1000.0))}mm",
+                        "close_thickness",
+                    ]
+                    if plan_label:
+                        label_parts.append(str(plan_label))
+                    append_from_release(
+                        "grasp_direct_" + "_".join(label_parts),
+                        T_world_obj_goal,
+                        T_release,
+                        {
+                            "jimu_triangle_place_family": "topdown",
+                            "jimu_triangle_flat_face_release": True,
+                            "jimu_triangle_topdown_apex_grasp": False,
+                            "triangle_width_offset_m": float(width_offset),
+                            "jimu_triangle_apex_down_offset_m": float(apex_down),
+                            "jimu_triangle_tcp_up_offset_m": float(tcp_up),
+                            "jimu_triangle_topdown_closing_variant": "close_thickness",
+                            "jimu_triangle_decoupled_target_relation": True,
+                        },
+                        T_world_tcp_grasp_override=T_source_grasp,
+                    )
+        for normal_sign in ((-1.0, 1.0) if triangle_fast_wide_fallback else ()):
+            outward_axis = thickness_axis * float(normal_sign)
+            approach_axis = -outward_axis
+            thickness_offset = float(normal_sign) * float(half[thickness_idx])
+            for apex_down in side_apex_down_offsets:
+                for width_offset in side_width_offsets:
+                    contact_world = (
+                        T_world_obj_goal[:3, :3] @ local_point(float(width_offset), thickness_offset, float(apex_down))
+                        + T_world_obj_goal[:3, 3]
+                    ).astype(np.float32)
+                    for standoff in side_standoffs:
+                        tcp_p = (contact_world + outward_axis * float(standoff)).astype(np.float32)
+                        for closing_label, closing_axis in (
+                            ("close_height", height_axis),
+                            ("close_width", width_axis),
+                        ):
+                            release_pose = _pose_from_approach_and_closing(tcp_p, approach_axis, closing_axis)
+                            if release_pose is None:
+                                continue
+                            T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                            source_contact = (
+                                T_world_obj_current[:3, :3] @ local_point(float(width_offset), 0.0, float(apex_down))
+                                + T_world_obj_current[:3, 3]
+                                + source_approach_offset_axis * 0.008
+                            ).astype(np.float32)
+                            source_tcp_p = (source_contact + world_up * float(tcp_up_offsets[0])).astype(np.float32)
+                            source_closing_axis = T_world_obj_current[:3, thickness_idx].astype(np.float32)
+                            source_grasp_pose = _pose_from_approach_and_closing(source_tcp_p, -world_up, source_closing_axis)
+                            if source_grasp_pose is None:
+                                continue
+                            T_source_grasp = _pose_to_matrix_from_pose_obj(source_grasp_pose).astype(np.float32)
+                            label_parts = [
+                                str(source_name),
+                                "target_pair_side",
+                                "face_pos" if normal_sign > 0.0 else "face_neg",
+                                f"down{int(round(float(apex_down) * 1000.0))}mm",
+                                f"width{int(round(float(width_offset) * 1000.0)):+d}mm",
+                                f"stand{int(round(float(standoff) * 1000.0))}mm",
+                                closing_label,
+                            ]
+                            if plan_label:
+                                label_parts.append(str(plan_label))
+                            append_from_release(
+                                "grasp_direct_" + "_".join(label_parts),
+                                T_world_obj_goal,
+                                T_release,
+                                {
+                                    "jimu_triangle_place_family": "oblique_side",
+                                    "jimu_triangle_side_flat_grasp": True,
+                                    "triangle_width_offset_m": float(width_offset),
+                                    "jimu_triangle_apex_down_offset_m": float(apex_down),
+                                    "jimu_triangle_side_standoff_m": float(standoff),
+                                    "jimu_triangle_side_face_sign": float(normal_sign),
+                                    "jimu_triangle_side_closing_variant": str(closing_label),
+                                    "jimu_triangle_decoupled_target_relation": True,
+                                },
+                                T_world_tcp_grasp_override=T_source_grasp,
+                            )
+
+    if candidates:
+        if triangle_fast_v6:
+            summary = {
+                "source_name": str(source_name or ""),
+                "input_count": int(triangle_fast_v6_gate_in),
+                "passed_count": int(triangle_fast_v6_gate_pass),
+                "rejected_count": int(sum(triangle_fast_v6_gate_reject_reasons.values())),
+                "reject_reasons": dict(triangle_fast_v6_gate_reject_reasons),
+            }
+            existing = getattr(args, "_triangle_fast_v6_geometry_gate_summaries", None)
+            if not isinstance(existing, list):
+                existing = []
+                setattr(args, "_triangle_fast_v6_geometry_gate_summaries", existing)
+            existing.append(summary)
+            print(
+                f"[triangle-fast-v6] {source_name}: geometry gate "
+                f"{triangle_fast_v6_gate_pass}/{triangle_fast_v6_gate_in} passed; "
+                f"rejects={dict(triangle_fast_v6_gate_reject_reasons)}"
+            )
+
+        def _triangle_target_paired_order(item: dict) -> tuple:
+            apex_down = float(item.get("jimu_triangle_apex_down_offset_m", 0.0) or 0.0)
+            tcp_up = float(item.get("jimu_triangle_tcp_up_offset_m", 0.0) or 0.0)
+            width_offset = float(item.get("triangle_width_offset_m", 0.0) or 0.0)
+            family = str(item.get("jimu_triangle_place_family", "") or "").lower()
+            label_l = str(item.get("label", "") or "").lower()
+            proven_side_push_topdown_relation = (
+                bool(item.get("jimu_triangle_topdown_apex_grasp", False))
+                and apex_down >= 0.075
+                and (tcp_up <= 0.030 or tcp_up == 0.0)
+            )
+            true_horizontal_side_release = (
+                family == "side_push"
+                and bool(item.get("jimu_triangle_flat_face_release", False))
+                and bool(item.get("jimu_triangle_side_flat_grasp", False))
+                and bool(item.get("jimu_triangle_side_approach_variant", False))
+            )
+            if true_horizontal_side_release and not bool(item.get("jimu_triangle_apex_horizontal_pinch", False)):
+                family_rank = 0
+            elif bool(item.get("jimu_triangle_reachability_release", False)):
+                family_rank = 1
+            elif true_horizontal_side_release and bool(item.get("jimu_triangle_apex_horizontal_pinch", False)):
+                family_rank = 2
+            elif family == "oblique_side":
+                family_rank = 3
+            elif family == "side_push" and bool(item.get("jimu_triangle_flat_face_release", False)):
+                family_rank = 4
+            elif bool(item.get("jimu_triangle_outside_path_compensated", False)):
+                family_rank = 5
+            elif proven_side_push_topdown_relation:
+                family_rank = 6
+            elif family == "side_push" and bool(item.get("jimu_triangle_source_side_grasp", False)):
+                family_rank = 7
+            elif family == "topdown":
+                family_rank = 8
+            elif bool(item.get("jimu_triangle_flat_face_release", False)):
+                family_rank = 4
+            elif bool(item.get("jimu_triangle_side_flat_grasp", False)):
+                family_rank = 7
+            elif bool(item.get("jimu_triangle_topdown_apex_grasp", False)):
+                family_rank = 8
+            else:
+                family_rank = 9
+            closing_rank = 1 if "close_width" in label_l else 0
+            if "height_oblique" in label_l:
+                approach_rank = 4
+            elif "height_neg" in label_l:
+                approach_rank = 0
+            elif "width_neg" in label_l:
+                approach_rank = 1
+            elif "width_pos" in label_l:
+                approach_rank = 2
+            else:
+                approach_rank = 3
+            apex_priority_mm = [105, 115, 75, 90, 60, 45, 30, 20, 10]
+            apex_mm = int(round(apex_down * 1000.0))
+            try:
+                apex_rank = apex_priority_mm.index(apex_mm)
+            except ValueError:
+                apex_rank = len(apex_priority_mm)
+            return (
+                family_rank,
+                closing_rank,
+                approach_rank,
+                min(
+                    abs(float(item.get("jimu_triangle_outside_path_tcp_inset_m", 0.024) or 0.024) - 0.024),
+                    abs(float(item.get("jimu_triangle_outside_path_tcp_inset_m", 0.024) or 0.024) - 0.016),
+                    abs(float(item.get("jimu_triangle_outside_path_tcp_inset_m", 0.024) or 0.024) - 0.032),
+                ),
+                apex_rank,
+                min(abs(apex_mm - value) for value in apex_priority_mm),
+                min(abs(tcp_up - 0.015), abs(tcp_up - 0.030), abs(tcp_up - 0.045)),
+                abs(width_offset),
+                str(item.get("label", "")),
+            )
+
+        def _triangle_target_bucket(item: dict) -> str:
+            family = str(item.get("jimu_triangle_place_family", "") or "").lower()
+            apex_down = float(item.get("jimu_triangle_apex_down_offset_m", 0.0) or 0.0)
+            proven_side_push_topdown_relation = (
+                bool(item.get("jimu_triangle_topdown_apex_grasp", False))
+                and apex_down >= 0.075
+            )
+            if (
+                family == "side_push"
+                and bool(item.get("jimu_triangle_flat_face_release", False))
+                and bool(item.get("jimu_triangle_side_flat_grasp", False))
+                and bool(item.get("jimu_triangle_side_approach_variant", False))
+            ):
+                if bool(item.get("jimu_triangle_apex_horizontal_pinch", False)):
+                    return "apex_horizontal_release"
+                return "horizontal_side_release"
+            if bool(item.get("jimu_triangle_reachability_release", False)):
+                return "reachability_release"
+            if family == "oblique_side":
+                return "oblique_side_release"
+            if family == "side_push":
+                return "side_push_other"
+            if family == "topdown" or proven_side_push_topdown_relation or bool(item.get("jimu_triangle_topdown_apex_grasp", False)):
+                return "topdown_release"
+            return "other"
+
+        candidates.sort(key=_triangle_target_paired_order)
+        before_limit = len(candidates)
+        try:
+            target_paired_limit = int(getattr(args, "jimu_triangle_target_paired_candidate_limit", 320) or 0)
+        except Exception:
+            target_paired_limit = 320
+        if _jimu_triangle_fast_onepass_enabled(args, source_name):
+            target_paired_limit = min(max(int(target_paired_limit or 96), 1), 96)
+        if target_paired_limit > 0 and len(candidates) > target_paired_limit:
+            buckets: dict[str, list[dict]] = {
+                "horizontal_side_release": [],
+                "reachability_release": [],
+                "apex_horizontal_release": [],
+                "oblique_side_release": [],
+                "side_push_other": [],
+                "topdown_release": [],
+                "other": [],
+            }
+            for item in candidates:
+                buckets.setdefault(_triangle_target_bucket(item), []).append(item)
+            first_wave_slots = min(target_paired_limit, int(getattr(args, "fast_chain_relation_ik_slots", 64) or 64))
+            first_wave_targets = {
+                "horizontal_side_release": max(12, int(round(first_wave_slots * 0.25))),
+                "reachability_release": max(8, int(round(first_wave_slots * 0.15))),
+                "apex_horizontal_release": max(6, int(round(first_wave_slots * 0.10))),
+                "oblique_side_release": max(10, int(round(first_wave_slots * 0.20))),
+                "side_push_other": max(4, int(round(first_wave_slots * 0.10))),
+                "topdown_release": max(8, int(round(first_wave_slots * 0.20))),
+            }
+            selected: list[dict] = []
+            seen_ids: set[int] = set()
+
+            apex_priority_mm = [105, 115, 90, 75, 60, 45, 30, 20, 10]
+
+            def _bucket_apex_key(item: dict) -> tuple:
+                try:
+                    apex_mm = int(round(float(item.get("jimu_triangle_apex_down_offset_m", 0.0) or 0.0) * 1000.0))
+                except Exception:
+                    apex_mm = 0
+                try:
+                    rank = apex_priority_mm.index(apex_mm)
+                except ValueError:
+                    rank = len(apex_priority_mm)
+                return (rank, apex_mm)
+
+            def take(bucket_name: str, count: int) -> None:
+                count = max(int(count), 0)
+                if count <= 0:
+                    return
+                bucket_items = list(buckets.get(bucket_name, []) or [])
+                if not bucket_items:
+                    return
+                grouped: dict[tuple, list[dict]] = {}
+                for item in bucket_items:
+                    grouped.setdefault(_bucket_apex_key(item), []).append(item)
+                apex_keys = sorted(grouped.keys())
+                while len(selected) < target_paired_limit and count > 0 and apex_keys:
+                    progressed = False
+                    for apex_key in list(apex_keys):
+                        values = grouped.get(apex_key, [])
+                        while values:
+                            item = values.pop(0)
+                            ident = id(item)
+                            if ident in seen_ids:
+                                continue
+                            seen_ids.add(ident)
+                            selected.append(item)
+                            count -= 1
+                            progressed = True
+                            break
+                        if not values and apex_key in apex_keys:
+                            apex_keys.remove(apex_key)
+                        if count <= 0 or len(selected) >= target_paired_limit:
+                            break
+                    if not progressed:
+                        break
+
+            for bucket_name in (
+                "horizontal_side_release",
+                "reachability_release",
+                "apex_horizontal_release",
+                "oblique_side_release",
+                "side_push_other",
+                "topdown_release",
+            ):
+                take(bucket_name, first_wave_targets.get(bucket_name, 0))
+            for item in candidates:
+                if len(selected) >= target_paired_limit:
+                    break
+                ident = id(item)
+                if ident in seen_ids:
+                    continue
+                seen_ids.add(ident)
+                selected.append(item)
+            candidates = selected[:target_paired_limit]
+            print(
+                f"[direct_grasp] {source_name}: target-paired triangle family quota "
+                f"limit={target_paired_limit}, first_wave={first_wave_slots}, "
+                f"bucket_counts={{"
+                + ", ".join(f"{key}: {len(value)}" for key, value in buckets.items())
+                + "}}"
+            )
+        print(
+            f"[direct_grasp] {source_name}: target-paired triangle generated {before_limit} candidate(s), "
+            f"kept {len(candidates)} after priority cap "
+            f"from {len(unique_goals)} target pose(s); priority labels: "
+            + ", ".join(str(c.get("label", "?")) for c in candidates[:10])
+        )
+    return candidates
+
+
 def _fixed_tabletop_horizontal_long_axis(
     args,
     T_world_obj: np.ndarray,
@@ -10981,7 +17324,9 @@ def _fixed_tabletop_release_tilt_degs(args, source_name: str | None) -> list[flo
     values = getattr(args, "fixed_tabletop_release_tilt_deg", None)
     if values is None:
         source = str(source_name or "").strip().lower()
-        if _is_jimu_wall_source_name(source):
+        if _is_jimu_triangle_source(args, source):
+            values = [0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0, -60.0, 60.0]
+        elif _is_jimu_wall_source_name(source):
             values = [0.0]
         elif source == "lvmukuai":
             # Keep this as one clean 16-slot relation ladder.  lvmukuai
@@ -11529,6 +17874,39 @@ def build_hover_pose(release_pose, place_mode: str, args, rule, *, candidate_pre
         return _lift_pose_world_z(release_pose, hover_height)
 
 
+def _jimu_triangle_second_layer_outside_direction_world(source_name: str | None) -> np.ndarray | None:
+    name = str(curobo_wrapper.normalize_object_name(source_name) or "").lower()
+    direction: np.ndarray | None = None
+    if name.endswith("right_second_wall") or name == "right_second_wall":
+        direction = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    elif name.endswith("left_second_wall") or name == "left_second_wall":
+        direction = np.asarray([-1.0, 0.0, 0.0], dtype=np.float32)
+    elif name.endswith("front_second_wall") or name == "front_second_wall":
+        direction = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    elif name.endswith("back_second_wall") or name == "back_second_wall":
+        direction = np.asarray([0.0, -1.0, 0.0], dtype=np.float32)
+    if direction is None:
+        return None
+    return direction
+
+
+def _jimu_simple_four_wall_outside_direction_world(source_name: str | None, args=None) -> np.ndarray | None:
+    preset = str(getattr(args, "jimu_structure_preset", "four_wall") if args is not None else "four_wall")
+    if preset.strip().lower() not in {"four_wall", "default", "first_layer", "two_layer"}:
+        return None
+    name = str(curobo_wrapper.normalize_object_name(source_name) or "").lower()
+    direction: np.ndarray | None = None
+    if name == "right_wall":
+        direction = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    elif name == "left_wall":
+        direction = np.asarray([-1.0, 0.0, 0.0], dtype=np.float32)
+    elif name == "front_wall":
+        direction = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+    elif name == "back_wall":
+        direction = np.asarray([0.0, -1.0, 0.0], dtype=np.float32)
+    return direction
+
+
 def _jimu_wall_horizontal_approach_directions_world(source_name: str | None, place_plan_candidate, args) -> list[np.ndarray]:
     mode = str(
         getattr(
@@ -11541,7 +17919,10 @@ def _jimu_wall_horizontal_approach_directions_world(source_name: str | None, pla
     if mode in {"topdown", "vertical", "default", "none"}:
         return []
     normalized = curobo_wrapper.normalize_object_name(source_name)
-    if normalized is None or "_wall_ext_" not in normalized:
+    is_triangle_second_layer = _is_jimu_triangle_source(args, normalized) and str(normalized or "").endswith("_second_wall")
+    simple_four_wall_direction = _jimu_simple_four_wall_outside_direction_world(normalized, args)
+    is_simple_four_wall = simple_four_wall_direction is not None
+    if normalized is None or ("_wall_ext_" not in normalized and not is_triangle_second_layer and not is_simple_four_wall):
         return []
     T_world_obj = getattr(place_plan_candidate, "T_world_obj_desired", None)
     if T_world_obj is None:
@@ -11553,6 +17934,13 @@ def _jimu_wall_horizontal_approach_directions_world(source_name: str | None, pla
         direction = _normalize(direction)
         if direction is None:
             return []
+        if not is_triangle_second_layer:
+            if is_simple_four_wall:
+                return [np.asarray(simple_four_wall_direction, dtype=np.float32).reshape(3)]
+            return [direction.astype(np.float32)]
+        outside_direction = _jimu_triangle_second_layer_outside_direction_world(normalized)
+        if outside_direction is not None:
+            return [outside_direction.astype(np.float32)]
         return [direction.astype(np.float32)]
     except Exception:
         return []
@@ -11610,11 +17998,22 @@ def _jimu_exterior_wall_hover_pose(release_pose, place_plan_candidate, args, sou
     return hover_pose, direction.astype(np.float32), distance
 
 
+def _jimu_triangle_outside_to_inside_preplace_valid(source_name: str | None, release_p: np.ndarray, pre_place_p: np.ndarray) -> bool:
+    outside_direction = _jimu_triangle_second_layer_outside_direction_world(source_name)
+    if outside_direction is None:
+        return True
+    delta = np.asarray(pre_place_p, dtype=np.float32).reshape(3) - np.asarray(release_p, dtype=np.float32).reshape(3)
+    delta[2] = 0.0
+    return float(np.dot(delta, outside_direction.astype(np.float32))) > 0.0005
+
+
 def _jimu_exterior_wall_hover_variants(release_pose, place_plan_candidate, args, source_name: str | None):
     normalized = curobo_wrapper.normalize_object_name(source_name)
     if normalized is None or "wall" not in normalized:
         return []
-    is_exterior = "_wall_ext_" in normalized
+    is_triangle_second_layer = _is_jimu_triangle_source(args, normalized) and str(normalized or "").endswith("_second_wall")
+    is_simple_four_wall = _jimu_simple_four_wall_outside_direction_world(normalized, args) is not None
+    is_exterior = "_wall_ext_" in normalized or is_triangle_second_layer or is_simple_four_wall
     is_shared = "_wall_shared_" in normalized
     is_cap_wall = is_exterior and ("_left_l" in normalized or "_right_l" in normalized)
     force_topdown = bool(getattr(args, "jimu_force_topdown_wall_approach", False))
@@ -11631,25 +18030,64 @@ def _jimu_exterior_wall_hover_variants(release_pose, place_plan_candidate, args,
         mode = "topdown"
     distance = _jimu_wall_outside_approach_distances_m(args)[0]
     outside_distances = _jimu_wall_outside_approach_distances_m(args)
+    if is_triangle_second_layer:
+        triangle_distances = _unique_finite_float_list(
+            getattr(args, "jimu_triangle_place_side_distances_m", [0.001, 0.002, 0.003, 0.005, 0.010]),
+            min_value=0.0005,
+        )
+        if triangle_distances:
+            outside_distances = triangle_distances
+            distance = float(outside_distances[0])
+        triangle_oblique_z_offsets = _unique_finite_float_list(
+            getattr(args, "jimu_triangle_place_oblique_z_offsets_m", [0.025, 0.040]),
+            min_value=0.0,
+        )
+    else:
+        triangle_oblique_z_offsets = []
 
     release_p = _get_pose_position(release_pose)
     variants = []
 
     def add_topdown() -> None:
         direction = np.asarray([0.0, 0.0, 1.0], dtype=np.float32)
-        pose = targeted.base.make_pose_with_position(release_pose, (release_p + direction * distance).astype(np.float32))
-        approach_mode = "shared_topdown" if is_shared else "exterior_topdown"
-        variants.append((f"topdown_approach_{int(round(distance * 1000.0))}mm", pose, direction, distance, approach_mode))
+        topdown_distances = [distance]
+        if is_triangle_second_layer:
+            configured = _unique_finite_float_list(
+                getattr(args, "jimu_triangle_place_topdown_heights_m", [0.010, 0.005, 0.003, 0.001]),
+                min_value=0.0005,
+            )
+            topdown_distances = configured or [0.010, 0.005, 0.003, 0.001]
+        for topdown_distance in topdown_distances:
+            pose = targeted.base.make_pose_with_position(
+                release_pose,
+                (release_p + direction * float(topdown_distance)).astype(np.float32),
+            )
+            approach_mode = "shared_topdown" if is_shared else "exterior_topdown"
+            variants.append(
+                (
+                    f"topdown_approach_{int(round(float(topdown_distance) * 1000.0))}mm",
+                    pose,
+                    direction,
+                    float(topdown_distance),
+                    approach_mode,
+                )
+            )
 
     def add_outside() -> None:
         directions = _jimu_wall_horizontal_approach_directions_world(source_name, place_plan_candidate, args)
         side_match = re.search(r"_wall_ext_.*_(left|right|front|back)_l\d+$", str(normalized or ""))
-        side = side_match.group(1) if side_match else "unknown"
+        side = side_match.group(1) if side_match else str(normalized or "unknown").replace("_second_wall", "")
         for direction_index, direction in enumerate(directions):
             for outside_distance in outside_distances:
                 pre_place_p = (
                     release_p + np.asarray(direction, dtype=np.float32).reshape(3) * float(outside_distance)
                 ).astype(np.float32)
+                if is_triangle_second_layer and not _jimu_triangle_outside_to_inside_preplace_valid(
+                    normalized,
+                    release_p,
+                    pre_place_p,
+                ):
+                    continue
                 if direction_index == 0 and bool(getattr(args, "jimu_log_sidepush_direction", False)):
                     print(
                         "[jimu-sidepush] "
@@ -11674,8 +18112,27 @@ def _jimu_exterior_wall_hover_variants(release_pose, place_plan_candidate, args,
                         approach_mode,
                     )
                 )
+                if is_triangle_second_layer:
+                    for z_offset in triangle_oblique_z_offsets:
+                        if float(z_offset) <= 1e-6:
+                            continue
+                        oblique_p = (pre_place_p + np.asarray([0.0, 0.0, float(z_offset)], dtype=np.float32)).astype(np.float32)
+                        oblique_pose = targeted.base.make_pose_with_position(release_pose, oblique_p)
+                        variants.append(
+                            (
+                                f"outside_oblique{direction_label}_{int(round(float(outside_distance) * 1000.0))}mm_up{int(round(float(z_offset) * 1000.0))}mm",
+                                oblique_pose,
+                                np.asarray(direction, dtype=np.float32).reshape(3),
+                                float(outside_distance),
+                                "triangle_oblique_outside",
+                            )
+                        )
 
-    if mode in {"topdown", "vertical"}:
+    if is_triangle_second_layer and not force_topdown and mode not in {"topdown", "vertical"}:
+        if is_exterior:
+            add_outside()
+        add_topdown()
+    elif mode in {"topdown", "vertical"}:
         add_topdown()
     elif mode in {"outside", "outward"}:
         if is_exterior:
@@ -11708,6 +18165,22 @@ def _final_contact_disabled_world_links(planner, place_mode: str) -> list[str]:
 
 
 def _cache_attached_spheres_for_contact(planner) -> None:
+    native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    if (
+        _jimu_full_roof_robust_reliable_v12_enabled(native_args)
+        and _native_stage_asset_family(native_args) == "triangle"
+    ):
+        _bump_profile_counter("v12_attached_object_sphere_cache_suppressed")
+        _write_native_stage_checkpoint(
+            native_args,
+            "attached_object_sphere_cache_suppressed",
+            phase="skip",
+            world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+            motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+            reason="v12_keeps_triangle_attached_object_spheres_unchanged",
+        )
+        planner._contact_mode_attached_sphere_tensor = None
+        return
     try:
         planner._contact_mode_attached_sphere_tensor = (
             planner.motion_gen.robot_cfg.kinematics.kinematics_config.get_link_spheres("attached_object")
@@ -11718,6 +18191,22 @@ def _cache_attached_spheres_for_contact(planner) -> None:
 
 
 def _restore_attached_spheres_after_contact(planner) -> None:
+    native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
+    if (
+        _jimu_full_roof_robust_reliable_v12_enabled(native_args)
+        and _native_stage_asset_family(native_args) == "triangle"
+    ):
+        _bump_profile_counter("v12_attached_object_sphere_restore_suppressed")
+        _write_native_stage_checkpoint(
+            native_args,
+            "attached_object_sphere_restore_suppressed",
+            phase="skip",
+            world_revision=int(getattr(planner, "_jimu_world_revision", 0) or 0),
+            motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+            reason="v12_keeps_triangle_attached_object_spheres_unchanged",
+        )
+        planner._contact_mode_attached_sphere_tensor = None
+        return
     sphere_tensor = getattr(planner, "_contact_mode_attached_sphere_tensor", None)
     if sphere_tensor is None:
         return
@@ -11797,6 +18286,414 @@ def _vertical_lift_retreat_pose(demo, lift_m: float):
     p = targeted.base.flatten_np(demo.tcp.pose.p)[:3].astype(np.float32)
     p[2] += lift_m
     return targeted.base.make_pose_with_position(demo.tcp.pose, p.astype(np.float32))
+
+
+def _pose_with_world_offset(pose, offset_m) -> object:
+    p = _get_pose_position(pose).astype(np.float32)
+    offset = np.asarray(offset_m, dtype=np.float32).reshape(3)
+    return targeted.base.make_pose_with_position(pose, (p + offset).astype(np.float32))
+
+
+def _jimu_triangle_strict_post_place_clearance_enabled(args, source_name: str | None) -> bool:
+    return bool(getattr(args, "jimu_triangle_strict_post_place_clearance", True)) and _is_jimu_triangle_source(
+        args,
+        source_name,
+    )
+
+
+def _jimu_triangle_robust_v3_enabled(args, source_name: str | None) -> bool:
+    return bool(getattr(args, "jimu_triangle_robust_v3", True)) and _is_jimu_triangle_source(args, source_name)
+
+
+def _jimu_triangle_robust_v4_enabled(args, source_name: str | None) -> bool:
+    return (
+        bool(getattr(args, "jimu_triangle_robust_v4", True))
+        and _jimu_triangle_robust_v3_enabled(args, source_name)
+    )
+
+
+def _jimu_triangle_fast_onepass_enabled(args, source_name: str | None) -> bool:
+    return bool(getattr(args, "jimu_triangle_fast_onepass", True)) and _is_jimu_triangle_source(args, source_name)
+
+
+def _jimu_triangle_fast_v6_enabled(args, source_name: str | None) -> bool:
+    return (
+        _jimu_triangle_fast_onepass_enabled(args, source_name)
+        and bool(getattr(args, "jimu_triangle_fast_v6", True))
+        and not bool(getattr(args, "jimu_triangle_diagnostic_broad_scan", False))
+    )
+
+
+def _jimu_triangle_fast_v6_primary_first_enabled(args, source_name: str | None) -> bool:
+    return _jimu_triangle_fast_v6_enabled(args, source_name) and bool(
+        getattr(args, "jimu_triangle_fast_primary_only_first_pass", True)
+    )
+
+
+def _jimu_triangle_fast_v6_relation_slot_cap(args, source_name: str | None, relation_slots: int) -> int:
+    slots = max(int(relation_slots or 0), 0)
+    if not _jimu_triangle_fast_v6_enabled(args, source_name):
+        return slots
+    if not _jimu_triangle_fast_v6_primary_first_enabled(args, source_name):
+        return slots
+    if _jimu_triangle_fast_wide_fallback_enabled(args, source_name):
+        return slots
+    try:
+        cap = int(getattr(args, "jimu_triangle_fast_v6_relation_slots", 48) or 48)
+    except Exception:
+        cap = 48
+    return min(slots, max(cap, 1))
+
+
+def _jimu_triangle_fast_wide_fallback_enabled(args, source_name: str | None) -> bool:
+    if not _jimu_triangle_fast_onepass_enabled(args, source_name):
+        return True
+    return bool(getattr(args, "jimu_triangle_fast_wide_fallback_families", False)) or bool(
+        getattr(args, "jimu_triangle_diagnostic_broad_scan", False)
+    )
+
+
+def _jimu_triangle_robust_complete_chain_limit(args, source_name: str | None, fallback: int = 1) -> int:
+    base = max(int(fallback or 1), 1)
+    if _jimu_triangle_fast_onepass_enabled(args, source_name):
+        return 1
+    if not _jimu_triangle_robust_v3_enabled(args, source_name):
+        return base
+    configured = int(getattr(args, "jimu_triangle_robust_complete_chains", 3) or 3)
+    if _jimu_triangle_robust_v4_enabled(args, source_name):
+        return max(configured, 1)
+    return max(base, configured, 1)
+
+
+def _jimu_triangle_robust_adaptive_chain_cap(args, source_name: str | None, base_limit: int) -> int:
+    base = max(int(base_limit or 1), 1)
+    if _jimu_triangle_fast_onepass_enabled(args, source_name):
+        return base
+    if not _jimu_triangle_robust_v4_enabled(args, source_name):
+        return base
+    configured = int(getattr(args, "jimu_triangle_robust_adaptive_chain_cap", 5) or 5)
+    return max(base, configured, 1)
+
+
+def _jimu_triangle_post_place_outside_direction(args, place_choice: dict | None) -> np.ndarray | None:
+    if isinstance(place_choice, dict):
+        raw = place_choice.get("jimu_approach_direction_world")
+        if raw is not None:
+            try:
+                vec = np.asarray(raw, dtype=np.float32).reshape(3)
+                vec[2] = 0.0
+                vec = _normalize(vec)
+                if vec is not None:
+                    return vec.astype(np.float32)
+            except Exception:
+                pass
+    return _jimu_triangle_second_layer_outside_direction_world(_current_source_object_name(args))
+
+
+def _jimu_triangle_post_place_clearance_specs(demo, args, place_choice: dict | None, current_pose) -> list[dict]:
+    specs: list[dict] = []
+    release_p = _get_pose_position(current_pose).astype(np.float32)
+    outside_dir = _jimu_triangle_post_place_outside_direction(args, place_choice)
+    side_retreats = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_post_place_clearance_side_retreats_m", [0.015, 0.025, 0.040]),
+        min_value=0.001,
+    ) or [0.015, 0.025, 0.040]
+    side_lifts = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_post_place_clearance_lifts_m", [0.060, 0.090]),
+        min_value=0.001,
+    ) or [0.060, 0.090]
+    topdown_lifts = _unique_finite_float_list(
+        getattr(args, "jimu_triangle_post_place_clearance_topdown_lifts_m", [0.060, 0.080, 0.100]),
+        min_value=0.001,
+    ) or [0.060, 0.080, 0.100]
+    family = _jimu_triangle_place_family_from_candidate(place_choice or {})
+    if outside_dir is not None:
+        for retreat_m in side_retreats:
+            retreat_p = release_p + outside_dir.astype(np.float32) * float(retreat_m)
+            retreat_pose = targeted.base.make_pose_with_position(current_pose, retreat_p.astype(np.float32))
+            for lift_m in side_lifts:
+                lift_pose = _pose_with_world_offset(retreat_pose, [0.0, 0.0, float(lift_m)])
+                specs.append(
+                    {
+                        "label": f"outside_retreat_{int(round(retreat_m * 1000.0))}mm_lift_{int(round(lift_m * 1000.0))}mm",
+                        "family": "outside_then_lift",
+                        "poses": [retreat_pose, lift_pose],
+                    }
+                )
+    if family in {"topdown", "oblique_side", "unknown"} or not specs:
+        for lift_m in topdown_lifts:
+            specs.append(
+                {
+                    "label": f"pure_lift_{int(round(lift_m * 1000.0))}mm",
+                    "family": "pure_lift",
+                    "poses": [_pose_with_world_offset(current_pose, [0.0, 0.0, float(lift_m)])],
+                }
+            )
+    return specs
+
+
+def _combine_joint_paths(base_path: list[np.ndarray], next_path: list[np.ndarray]) -> list[np.ndarray]:
+    combined = [np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy() for q in list(base_path or [])]
+    incoming = [np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy() for q in list(next_path or [])]
+    if not incoming:
+        return combined
+    if combined and np.allclose(combined[-1], incoming[0], atol=1e-4, rtol=0.0):
+        combined.extend(incoming[1:])
+    else:
+        combined.extend(incoming)
+    return combined
+
+
+def _plan_jimu_triangle_post_place_clearance_path(
+    planner,
+    demo,
+    args,
+    start_q,
+    start_pose,
+    place_choice: dict,
+    placed_object_obstacles: list[dict] | None,
+    *,
+    reverse_place_path: list[np.ndarray] | None = None,
+    label: str = "triangle_post_place_clearance",
+):
+    source_name = _current_source_object_name(args)
+    if not _jimu_triangle_strict_post_place_clearance_enabled(args, source_name):
+        return None, {}
+    start_q = np.asarray(start_q, dtype=np.float32).reshape(-1)[:7]
+    attempts: Counter = Counter()
+    candidate_count = 0
+    reverse_place_path = [
+        np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+        for q in list(reverse_place_path or [])
+    ]
+    if len(reverse_place_path) >= 2:
+        candidate_count += 1
+        q_path = [q.copy() for q in reversed(reverse_place_path)]
+        q_path[0] = start_q.copy()
+        diag = _diagnose_dense_joint_path_collision(
+            demo,
+            start_q,
+            q_path,
+            use_attach=False,
+            max_delta=0.015,
+        )
+        if bool(diag.get("success", False)):
+            pose = place_choice.get("hover_pose") or place_choice.get("pre_place_pose") or start_pose
+            meta = {
+                "status": "Success",
+                "family": "reverse_final_contact",
+                "label": "reverse_final_contact",
+                "candidate_count": candidate_count,
+                "failure_reasons": dict(attempts),
+                "pose": pose,
+            }
+            print(
+                f"[triangle-clearance] {source_name}: selected reverse_final_contact "
+                f"({len(q_path)} waypoint(s))"
+            )
+            return q_path, meta
+        attempts[str(diag.get("status", "REVERSE_COLLISION_FAIL"))] += 1
+        _print_dense_collision_diagnosis(f"{label}_reverse_final_contact", diag)
+
+    specs = _jimu_triangle_post_place_clearance_specs(demo, args, place_choice, start_pose)
+    candidate_count += len(specs)
+    for spec in specs:
+        spec_label = str(spec.get("label", "candidate"))
+        family = str(spec.get("family", "unknown"))
+        q_path_total = [start_q.copy()]
+        q_cursor = start_q.copy()
+        pose_cursor = start_pose
+        failed_reason = None
+        for idx, pose_goal in enumerate(list(spec.get("poses") or [])):
+            targeted.base.sync_demo_arm_qpos(demo, q_cursor)
+            _refresh_curobo_world(
+                planner,
+                demo,
+                args,
+                label=f"{label}_{spec_label}_{idx}",
+                include_active_object=False,
+                include_table=bool(getattr(args, "curobo_table_collision", True)),
+                extra_scene_obstacles=placed_object_obstacles,
+            )
+            q_segment = _plan_constrained_linear_segment(
+                planner,
+                demo,
+                args,
+                q_cursor,
+                pose_cursor,
+                pose_goal,
+                label=f"{label}_{spec_label}_{idx}",
+                validation_pos_tol_m=float(max(getattr(args, "strict_short_linear_waypoint_pos_tol_m", 0.010), 0.0)),
+            )
+            if not q_segment:
+                failed_reason = "PLAN_FAIL"
+                break
+            q_path_total = _combine_joint_paths(q_path_total, q_segment)
+            q_cursor = np.asarray(q_path_total[-1], dtype=np.float32).reshape(-1)[:7]
+            targeted.base.sync_demo_arm_qpos(demo, q_cursor)
+            pose_cursor = demo.tcp.pose
+        if failed_reason is not None:
+            attempts[f"{family}:{failed_reason}"] += 1
+            continue
+        diag = _diagnose_dense_joint_path_collision(
+            demo,
+            start_q,
+            q_path_total,
+            use_attach=False,
+            max_delta=0.015,
+        )
+        if not bool(diag.get("success", False)):
+            attempts[f"{family}:{diag.get('status', 'DENSE_COLLISION_VALIDATE_FAIL')}"] += 1
+            _print_dense_collision_diagnosis(f"{label}_{spec_label}", diag)
+            continue
+        meta = {
+            "status": "Success",
+            "family": family,
+            "label": spec_label,
+            "candidate_count": candidate_count,
+            "failure_reasons": dict(attempts),
+            "pose": pose_cursor,
+        }
+        print(
+            f"[triangle-clearance] {source_name}: selected {spec_label} "
+            f"family={family}, waypoints={len(q_path_total)}, failures={dict(attempts)}"
+        )
+        return q_path_total, meta
+    print(
+        f"[triangle-clearance] {source_name}: no safe empty-gripper clearance; "
+        f"candidates={candidate_count}, failures={dict(attempts)}"
+    )
+    return None, {
+        "status": "TRIANGLE_CLEARANCE_NO_SAFE_EXIT",
+        "family": "",
+        "label": "",
+        "candidate_count": candidate_count,
+        "failure_reasons": dict(attempts),
+        "pose": None,
+    }
+
+
+def _prevalidate_jimu_triangle_post_place_clearance_chain(
+    planner,
+    demo,
+    args,
+    place_choice: dict,
+    q_place_path,
+    *,
+    label: str,
+) -> tuple[bool, list[np.ndarray], dict]:
+    source_name = _current_source_object_name(args)
+    if not _jimu_triangle_strict_post_place_clearance_enabled(args, source_name):
+        return True, [], {}
+    q_place = [
+        np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+        for q in list(q_place_path or [])
+        if _q7_or_none(q) is not None
+    ]
+    if not q_place:
+        meta = {
+            "status": "TRIANGLE_CLEARANCE_NO_RELEASE_Q",
+            "family": "",
+            "label": "",
+            "candidate_count": 0,
+            "failure_reasons": {"NO_RELEASE_Q": 1},
+        }
+        _record_profile(
+            args,
+            "triangle_post_place_clearance_precheck",
+            success=False,
+            status=meta["status"],
+            label=str(label),
+            source_name=str(source_name or ""),
+            path_waypoints=0,
+            post_place_clearance_family="",
+            post_place_clearance_label="",
+            post_place_clearance_candidate_count=0,
+            post_place_clearance_failure_reasons=meta["failure_reasons"],
+        )
+        print(f"[triangle-clearance][precheck] {label}: rejected chain because release q is unavailable")
+        return False, [], meta
+    start_pose = (
+        place_choice.get("place_pose")
+        or place_choice.get("release_pose")
+        or place_choice.get("pose")
+        or place_choice.get("pre_place_pose")
+    )
+    if start_pose is None:
+        meta = {
+            "status": "TRIANGLE_CLEARANCE_NO_RELEASE_POSE",
+            "family": "",
+            "label": "",
+            "candidate_count": 0,
+            "failure_reasons": {"NO_RELEASE_POSE": 1},
+        }
+        _record_profile(
+            args,
+            "triangle_post_place_clearance_precheck",
+            success=False,
+            status=meta["status"],
+            label=str(label),
+            source_name=str(source_name or ""),
+            path_waypoints=0,
+            post_place_clearance_family="",
+            post_place_clearance_label="",
+            post_place_clearance_candidate_count=0,
+            post_place_clearance_failure_reasons=meta["failure_reasons"],
+        )
+        print(f"[triangle-clearance][precheck] {label}: rejected chain because release pose is unavailable")
+        return False, [], meta
+
+    saved_q = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7].copy()
+    placed_object_obstacles = _return_to_start_placed_obstacles(demo, args, place_choice=place_choice)
+    q_clearance_path = None
+    meta = {}
+    try:
+        targeted.base.sync_demo_arm_qpos(demo, q_place[-1])
+        q_clearance_path, meta = _plan_jimu_triangle_post_place_clearance_path(
+            planner,
+            demo,
+            args,
+            q_place[-1],
+            start_pose,
+            place_choice,
+            placed_object_obstacles,
+            reverse_place_path=q_place,
+            label=f"{label}_pre_release_clearance",
+        )
+    finally:
+        targeted.base.sync_demo_arm_qpos(demo, saved_q)
+
+    ok = bool(q_clearance_path)
+    meta = dict(meta or {})
+    _record_profile(
+        args,
+        "triangle_post_place_clearance_precheck",
+        success=ok,
+        status=str(meta.get("status", "Success" if ok else "TRIANGLE_CLEARANCE_NO_SAFE_EXIT")),
+        label=str(label),
+        source_name=str(source_name or ""),
+        path_waypoints=len(q_clearance_path or []),
+        post_place_clearance_family=str(meta.get("family", "")),
+        post_place_clearance_label=str(meta.get("label", "")),
+        post_place_clearance_candidate_count=int(meta.get("candidate_count", 0) or 0),
+        post_place_clearance_failure_reasons=meta.get("failure_reasons", {}),
+    )
+    if not ok:
+        print(
+            f"[triangle-clearance][precheck] {label}: rejected chain before release; "
+            f"status={meta.get('status', 'TRIANGLE_CLEARANCE_NO_SAFE_EXIT')}, "
+            f"failures={meta.get('failure_reasons', {})}"
+        )
+        return False, [], meta
+    print(
+        f"[triangle-clearance][precheck] {label}: safe exit "
+        f"family={meta.get('family', '')}, selected={meta.get('label', '')}, "
+        f"waypoints={len(q_clearance_path)}"
+    )
+    return True, [
+        np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+        for q in list(q_clearance_path or [])
+    ], meta
 
 
 def _retreat_pose_for_place_mode(demo, place_mode: str, args, place_choice=None):
@@ -12194,6 +19091,18 @@ def _build_direct_place_candidates(demo, bridge_mod, scene_capture_cache, rule, 
                             item["jimu_approach_direction_world"] = np.asarray(hover_direction, dtype=np.float32).reshape(3).astype(float).tolist()
                             item["jimu_approach_distance_m"] = float(hover_distance)
                             item["jimu_approach_mode"] = str(hover_mode or "explicit")
+                            if _is_jimu_triangle_source(args, source_name):
+                                mode_text = str(hover_mode or "").lower()
+                                if mode_text == "triangle_oblique_outside":
+                                    item["jimu_triangle_place_family"] = "oblique_side"
+                                elif "outside" in mode_text or "horizontal" in mode_text:
+                                    item["jimu_triangle_place_family"] = "side_push"
+                                elif "topdown" in mode_text:
+                                    item["jimu_triangle_place_family"] = "topdown"
+                        elif _is_jimu_triangle_source(args, source_name):
+                            label_text = str(hover_label or "").lower()
+                            if "topdown" in label_text:
+                                item["jimu_triangle_place_family"] = "topdown"
                         all_candidates.append(item)
                         if pad_tilt <= max_pad_tilt:
                             level_candidates.append(item)
@@ -12220,6 +19129,164 @@ def _build_direct_place_candidates(demo, bridge_mod, scene_capture_cache, rule, 
         print("[place_state] built 0 transport hover candidate(s) (all rejected by tcp_z threshold)")
     candidates = _filter_fixed_tabletop_release_candidates(candidates, source_name, label="transport_hover")
     candidates = _filter_place_candidates_by_tcp_verticality_target(candidates, args, label="transport_hover")
+    if _is_jimu_triangle_source(args, source_name):
+        candidates = _jimu_triangle_sort_place_candidates(candidates)
+    return candidates
+
+
+def _jimu_triangle_place_family_from_candidate(candidate: dict) -> str:
+    raw = str(candidate.get("jimu_triangle_place_family", "") or "").strip().lower()
+    if raw:
+        return raw
+    text = " ".join(
+        str(candidate.get(key, "") or "").lower()
+        for key in ("label", "variant_label", "jimu_approach_mode")
+    )
+    if "oblique" in text:
+        return "oblique_side"
+    if "outside" in text or "side" in text or "horizontal" in text:
+        return "side_push"
+    if "topdown" in text or "vertical" in text:
+        return "topdown"
+    return "unknown"
+
+
+def _jimu_triangle_place_priority_key(candidate: dict) -> tuple:
+    family = _jimu_triangle_place_family_from_candidate(candidate)
+    if family == "side_push":
+        family_rank = 0
+    elif family == "oblique_side":
+        family_rank = 1
+    elif family == "topdown":
+        family_rank = 2
+    else:
+        family_rank = 3
+    distance = float(candidate.get("jimu_approach_distance_m", 0.0) or 0.0)
+    hover_z = float(_get_pose_position(candidate["pose"])[2]) if "pose" in candidate else 0.0
+    release_z = float(_get_pose_position(candidate["release_pose"])[2]) if "release_pose" in candidate else hover_z
+    z_lift = abs(hover_z - release_z)
+    if family in {"side_push", "oblique_side"}:
+        preferred_distances = (0.060, 0.080, 0.040, 0.025, 0.015)
+        distance_key = min(
+            (abs(distance - target), rank)
+            for rank, target in enumerate(preferred_distances)
+        )
+    else:
+        distance_key = (distance, 0)
+    return (
+        family_rank,
+        distance_key,
+        z_lift,
+        _pre_place_screen_sort_key(candidate),
+    )
+
+
+def _jimu_triangle_sort_place_candidates(candidates) -> list[dict]:
+    items = [dict(item) for item in list(candidates or [])]
+    items.sort(key=_jimu_triangle_place_priority_key)
+    return items
+
+
+def _build_jimu_triangle_target_release_place_candidates(args, source_name: str | None, grasp_candidate: dict) -> list[dict]:
+    if not _is_jimu_triangle_source(args, source_name):
+        return []
+    release_pose = grasp_candidate.get("jimu_triangle_target_release_pose")
+    if release_pose is None or grasp_candidate.get("T_tcp_obj") is None:
+        return []
+    try:
+        T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+        T_tcp_obj = np.asarray(grasp_candidate.get("T_tcp_obj"), dtype=np.float32).reshape(4, 4)
+        T_world_obj_goal = (T_release @ T_tcp_obj).astype(np.float32)
+    except Exception:
+        return []
+    release_p = _get_pose_position(release_pose)
+    fake_plan = SimpleNamespace(
+        T_world_obj_desired=T_world_obj_goal,
+        variant_label="triangle_target_release",
+        target_name=str(source_name or ""),
+        slot_name=str(source_name or ""),
+        place_pose=release_pose,
+        pre_place_pose=None,
+        tcp_verticality=0.0,
+        rule=None,
+    )
+    hover_entries = _jimu_exterior_wall_hover_variants(
+        release_pose,
+        fake_plan,
+        args,
+        source_name,
+    )
+    if not hover_entries:
+        hover_entries = [
+            (
+                "topdown_approach_10mm",
+                targeted.base.make_pose_with_position(
+                    release_pose,
+                    (release_p + np.asarray([0.0, 0.0, 0.010], dtype=np.float32)).astype(np.float32),
+                ),
+                np.asarray([0.0, 0.0, 1.0], dtype=np.float32),
+                0.010,
+                "exterior_topdown",
+            )
+        ]
+    candidates: list[dict] = []
+    for entry in hover_entries:
+        hover_label, hover_pose = entry[0], entry[1]
+        hover_direction = entry[2] if len(entry) >= 3 else None
+        hover_distance = float(entry[3]) if len(entry) >= 4 else 0.0
+        hover_mode = str(entry[4] if len(entry) >= 5 else "" or "")
+        mode_text = hover_mode.lower()
+        if mode_text == "triangle_oblique_outside":
+            family = "oblique_side"
+        elif "outside" in mode_text or "horizontal" in mode_text:
+            family = "side_push"
+        elif "topdown" in mode_text:
+            family = "topdown"
+        else:
+            family = _jimu_triangle_place_family_from_candidate(
+                {"label": hover_label, "variant_label": hover_label, "jimu_approach_mode": hover_mode}
+            )
+        label = "transport_hover_triangle_target_release"
+        if hover_label:
+            label = f"{label}_{hover_label}"
+        item = {
+            "label": label,
+            "pose": hover_pose,
+            "hover_pose": hover_pose,
+            "pre_place_pose": hover_pose,
+            "place_pose": release_pose,
+            "release_pose": release_pose,
+            "raw_release_pose": release_pose,
+            "retreat_pose": hover_pose,
+            "target_name": str(source_name or ""),
+            "slot_name": str(source_name or ""),
+            "variant_label": hover_label,
+            "tcp_verticality": 0.0,
+            "pad_tilt": float(_tcp_pad_tilt_z(release_pose)),
+            "place_plan": fake_plan,
+            "place_mode": "vertical_place",
+            "object_category": "triangle_prism",
+            "direct_place_mode": False,
+            "transport_to_hover": True,
+            "release_lift_m": 0.0,
+            "insert_release_height_offset_m": 0.0,
+            "hover_extra_height_m": 0.0,
+            "jimu_triangle_direct_target_release": True,
+            "jimu_triangle_place_family": family,
+        }
+        if hover_direction is not None and hover_distance > 1e-6:
+            item["jimu_approach_direction_world"] = np.asarray(hover_direction, dtype=np.float32).reshape(3).astype(float).tolist()
+            item["jimu_approach_distance_m"] = float(hover_distance)
+            item["jimu_approach_mode"] = hover_mode or "explicit"
+        candidates.append(item)
+    candidates = _dedupe_place_candidates(candidates)
+    candidates = _jimu_triangle_sort_place_candidates(candidates)
+    if candidates:
+        print(
+            f"[triangle_place] {source_name}: using {len(candidates)} direct target-release place candidate(s) "
+            f"from grasp relation {grasp_candidate.get('label', '')}; priority="
+            + ", ".join(str(item.get("label", "")) for item in candidates[:8])
+        )
     return candidates
 
 
@@ -12231,6 +19298,8 @@ def _fast_chain_relation_ik_slots(args) -> int:
 
 
 def _fast_chain_allow_legacy_fallback(args) -> bool:
+    if _is_jimu_triangle_source(args, getattr(args, "object_name", None)):
+        return bool(getattr(args, "jimu_triangle_allow_legacy_fallback", False))
     return bool(getattr(args, "fast_chain_allow_legacy_fallback", False))
 
 
@@ -12333,6 +19402,83 @@ def _raw_grasp_relation_sort_key(item, args, rule, source_name: str | None) -> t
     z_lift = max(float(item.get("grasp_z_lift_m", 0.0) or 0.0), 0.0)
     axis_shift = abs(float(item.get("grasp_axis_shift_m", 0.0) or 0.0))
     roll_deg = abs(float(item.get("grasp_approach_roll_deg", 0.0) or 0.0))
+
+    if _is_jimu_triangle_source(args, source):
+        family = str(item.get("jimu_triangle_place_family", "") or "").lower()
+        true_horizontal_side_release = (
+            family == "side_push"
+            and bool(item.get("jimu_triangle_flat_face_release", False))
+            and bool(item.get("jimu_triangle_side_flat_grasp", False))
+            and bool(item.get("jimu_triangle_side_approach_variant", False))
+        )
+        if true_horizontal_side_release and not bool(item.get("jimu_triangle_apex_horizontal_pinch", False)):
+            family_rank = 0
+        elif bool(item.get("jimu_triangle_reachability_release", False)):
+            family_rank = 1
+        elif true_horizontal_side_release and bool(item.get("jimu_triangle_apex_horizontal_pinch", False)):
+            family_rank = 2
+        elif family == "oblique_side":
+            family_rank = 3
+        elif family == "side_push" and bool(item.get("jimu_triangle_flat_face_release", False)):
+            family_rank = 4
+        elif bool(item.get("jimu_triangle_outside_path_compensated", False)):
+            family_rank = 5
+        elif family == "side_push":
+            family_rank = 6
+        elif family == "topdown":
+            family_rank = 7
+        elif bool(item.get("jimu_triangle_side_flat_grasp", False)):
+            family_rank = 6
+        elif bool(item.get("jimu_triangle_topdown_apex_grasp", False)):
+            family_rank = 7
+        else:
+            family_rank = 8
+        closing_rank = 1 if "close_width" in label else 0
+        apex_down = float(item.get("jimu_triangle_apex_down_offset_m", 0.0) or 0.0)
+        tcp_up = float(item.get("jimu_triangle_tcp_up_offset_m", 0.0) or 0.0)
+        width_offset = abs(float(item.get("triangle_width_offset_m", 0.0) or 0.0))
+        inset = float(item.get("jimu_triangle_outside_path_tcp_inset_m", 0.024) or 0.024)
+        contact_margin = _jimu_triangle_candidate_contact_margin_mm(item)
+        standoff = float(item.get("jimu_triangle_side_standoff_m", 0.024) or 0.024)
+        if "height_oblique" in label:
+            approach_rank = 4
+        elif "height_neg" in label:
+            approach_rank = 0
+        elif "width_neg" in label:
+            approach_rank = 1
+        elif "width_pos" in label:
+            approach_rank = 2
+        else:
+            approach_rank = 3
+        v6_path_penalty = 0.0
+        if _jimu_triangle_fast_v6_enabled(args, source):
+            if family_rank == 0:
+                v6_path_penalty += min(abs(standoff - 0.024), abs(standoff - 0.032), abs(standoff - 0.016))
+            if family_rank >= 2:
+                v6_path_penalty += 0.020
+        contact_margin_rank = -contact_margin if _jimu_triangle_fast_v6_primary_first_enabled(args, source) else 0.0
+        return (
+            family_rank,
+            closing_rank,
+            approach_rank,
+            v6_path_penalty,
+            contact_margin_rank,
+            min(abs(inset - 0.016), abs(inset - 0.024), abs(inset - 0.032)),
+            min(
+                abs(apex_down - 0.105),
+                abs(apex_down - 0.115),
+                abs(apex_down - 0.090),
+                abs(apex_down - 0.075),
+                abs(apex_down - 0.060),
+                abs(apex_down - 0.045),
+                abs(apex_down - 0.030),
+                abs(apex_down - 0.020),
+                abs(apex_down - 0.010),
+            ),
+            min(abs(tcp_up - 0.015), abs(tcp_up - 0.030), abs(tcp_up - 0.045)),
+            width_offset,
+            label,
+        )
 
     if _is_fixed_tabletop_source(source):
         configured_tilts = _fixed_tabletop_release_tilt_degs(args, source)
@@ -12765,14 +19911,50 @@ def _fast_chain_evaluate_paired_relation_records(
     if ik_seeds <= 0:
         ik_seeds = int(getattr(args, "curobo_num_ik_seeds", 64) or 64)
 
+    def _diagnostic_place_family(place_candidate: dict | None) -> str:
+        if not isinstance(place_candidate, dict):
+            return "unknown"
+        raw = str(place_candidate.get("jimu_triangle_place_family", "") or "").strip().lower()
+        if raw:
+            if raw == "side_push":
+                return "horizontal_side_push"
+            if raw == "oblique_side":
+                return "oblique_side_push"
+            if raw == "topdown":
+                return "vertical_topdown"
+            return raw
+        text = " ".join(
+            str(place_candidate.get(key, "") or "").lower()
+            for key in ("label", "variant_label", "approach_mode")
+        )
+        if "outside_oblique" in text or "oblique" in text:
+            return "oblique_side_push"
+        if "outside_approach" in text or "side" in text:
+            return "horizontal_side_push"
+        if "topdown" in text or "vertical" in text:
+            return "vertical_topdown"
+        return "unknown"
+
+    def _diagnostic_record_family(rec: dict | None) -> str:
+        if not isinstance(rec, dict):
+            return "unknown"
+        return _diagnostic_place_family(rec.get("place_candidate"))
+
     records = list(records or [])
     start_q = np.asarray(start_q, dtype=np.float32).reshape(-1)[:7]
+    triangle_place_seed_from_cycle_start = bool(
+        _is_jimu_triangle_source(args, source_name)
+        and getattr(args, "jimu_triangle_place_ik_seed_from_cycle_start", True)
+    )
     q_grasps = []
     for rec in records:
         q_grasp = rec["grasp_candidate"].get("_winner_preselect_q_grasp")
         if q_grasp is None:
             q_grasp = start_q
-        q_grasps.append(np.asarray(q_grasp, dtype=np.float32).reshape(-1)[:7])
+        if triangle_place_seed_from_cycle_start:
+            q_grasps.append(start_q.copy())
+        else:
+            q_grasps.append(np.asarray(q_grasp, dtype=np.float32).reshape(-1)[:7])
     hover_poses = [
         _convert_demo_tcp_pose_to_curobo_ee_pose(
             demo,
@@ -12797,20 +19979,49 @@ def _fast_chain_evaluate_paired_relation_records(
         label=f"{label}_paired_relation_ik",
     )
     try:
-        combined_results = _profile_fast_chain_solve_batch_start_goal_ik(
-            args,
-            planner,
-            q_grasps + q_grasps,
-            hover_poses + release_poses,
-            num_seeds=ik_seeds,
-        )
+        with _maybe_suppress_triangle_fast_solver_stdout(args, source_name):
+            combined_results = _profile_fast_chain_solve_batch_start_goal_ik(
+                args,
+                planner,
+                q_grasps + q_grasps,
+                hover_poses + release_poses,
+                num_seeds=ik_seeds,
+            )
+            _write_native_stage_checkpoint(
+                args,
+                "paired_relation_ik_call",
+                phase="post_call",
+                candidate_count=len(records),
+                source_role=source_name,
+            )
     finally:
+        _write_native_stage_checkpoint(
+            args,
+            "paired_relation_ik_collision_restore",
+            phase="enter",
+            candidate_count=len(records),
+            source_role=source_name,
+        )
         _set_world_collision_for_links(
             planner,
             disabled,
             enabled=True,
             label=f"{label}_paired_relation_ik",
         )
+        _write_native_stage_checkpoint(
+            args,
+            "paired_relation_ik_collision_restore",
+            phase="exit",
+            candidate_count=len(records),
+            source_role=source_name,
+        )
+    _write_native_stage_checkpoint(
+        args,
+        "cuda_graph_ik_pair_result_processing",
+        phase="enter",
+        candidate_count=len(records),
+        source_role=source_name,
+    )
 
     hover_results = combined_results[: len(records)]
     release_results = combined_results[len(records) :]
@@ -12819,6 +20030,32 @@ def _fast_chain_evaluate_paired_relation_records(
     hover_success_tokens: list[str] = []
     release_success_tokens: list[str] = []
     place_records: list[dict] = []
+    family_summary: dict[str, dict] = {}
+
+    def _family_bucket(family: str) -> dict:
+        bucket = family_summary.get(family)
+        if not isinstance(bucket, dict):
+            bucket = {
+                "tested": 0,
+                "hover_success": 0,
+                "release_success": 0,
+                "both_success": 0,
+                "examples": [],
+                "hover_success_examples": [],
+                "release_success_examples": [],
+                "both_success_examples": [],
+            }
+            family_summary[family] = bucket
+        return bucket
+
+    def _append_family_example(bucket: dict, key: str, label_text: str, limit: int = 5) -> None:
+        values = bucket.get(key)
+        if not isinstance(values, list):
+            values = []
+            bucket[key] = values
+        if len(values) < limit and label_text:
+            values.append(label_text)
+
     for rec, hover_result, release_result in zip(records, hover_results, release_results):
         place_relation = rec["grasp_candidate"]
         relation_token = _fast_chain_relation_summary_token(place_relation)
@@ -12830,6 +20067,20 @@ def _fast_chain_evaluate_paired_relation_records(
         release_ok = bool(release_result.success) and release_result.goal_joint is not None
         hover_success_count += int(hover_ok)
         release_success_count += int(release_ok)
+        family = _diagnostic_record_family(rec)
+        bucket = _family_bucket(family)
+        bucket["tested"] = int(bucket.get("tested", 0) or 0) + 1
+        bucket["hover_success"] = int(bucket.get("hover_success", 0) or 0) + int(hover_ok)
+        bucket["release_success"] = int(bucket.get("release_success", 0) or 0) + int(release_ok)
+        bucket["both_success"] = int(bucket.get("both_success", 0) or 0) + int(hover_ok and release_ok)
+        label_text = str(rec.get("place_candidate", {}).get("label", "") or relation_token)
+        _append_family_example(bucket, "examples", label_text)
+        if hover_ok:
+            _append_family_example(bucket, "hover_success_examples", label_text)
+        if release_ok:
+            _append_family_example(bucket, "release_success_examples", label_text)
+        if hover_ok and release_ok:
+            _append_family_example(bucket, "both_success_examples", label_text)
         if hover_ok:
             hover_success_tokens.append(relation_token)
         if release_ok:
@@ -12846,6 +20097,16 @@ def _fast_chain_evaluate_paired_relation_records(
                 "release_ok": release_ok,
             }
         )
+
+    _write_native_stage_checkpoint(
+        args,
+        "cuda_graph_ik_pair_result_processing",
+        phase="exit",
+        candidate_count=len(records),
+        source_role=source_name,
+        hover_success_count=hover_success_count,
+        release_success_count=release_success_count,
+    )
 
     unique_grasp_candidates: list[dict] = []
     seen_grasp_ids: set[int] = set()
@@ -12991,7 +20252,346 @@ def _fast_chain_evaluate_paired_relation_records(
         "paired_full_relation_relations": _fast_chain_unique_relation_tokens(
             [{"label": token} for token in full_relation_tokens]
         ),
+        "paired_place_family_summary": family_summary,
     }
+    if (
+        _is_jimu_triangle_source(args, source_name)
+        and records
+        and hover_success_count == 0
+        and release_success_count == 0
+    ):
+        print(
+            f"[triangle_place_ik_diag] {source_name}: no hover/release IK for {len(records)} candidate(s); "
+            "first candidates follow"
+        )
+        for idx, (rec, hover_result, release_result) in enumerate(zip(records, hover_results, release_results)):
+            if idx >= int(getattr(args, "jimu_triangle_place_ik_diag_limit", 8) or 8):
+                break
+            place_candidate = rec.get("place_candidate", {}) if isinstance(rec, dict) else {}
+            release_pose = place_candidate.get(
+                "release_pose",
+                place_candidate.get("place_pose", place_candidate.get("pose")),
+            )
+            hover_pose = place_candidate.get("pose")
+            try:
+                T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                rel_p = T_release[:3, 3]
+                rel_x = T_release[:3, 0]
+                rel_y = T_release[:3, 1]
+                rel_z = T_release[:3, 2]
+            except Exception:
+                rel_p = rel_x = rel_y = rel_z = np.asarray([np.nan, np.nan, np.nan], dtype=np.float32)
+            try:
+                T_hover = _pose_to_matrix_from_pose_obj(hover_pose).astype(np.float32)
+                hover_p = T_hover[:3, 3]
+            except Exception:
+                hover_p = np.asarray([np.nan, np.nan, np.nan], dtype=np.float32)
+            hover_debug = getattr(hover_result, "debug", None)
+            release_debug = getattr(release_result, "debug", None)
+            hover_status = str(
+                getattr(hover_result, "status", "")
+                or (hover_debug.get("status", "") if isinstance(hover_debug, dict) else "")
+            )
+            release_status = str(
+                getattr(release_result, "status", "")
+                or (release_debug.get("status", "") if isinstance(release_debug, dict) else "")
+            )
+            print(
+                "[triangle_place_ik_diag] "
+                f"idx={idx} family={_diagnostic_record_family(rec)} "
+                f"label={place_candidate.get('label', '')} "
+                f"hover_p={np.round(hover_p.astype(float), 4).tolist()} "
+                f"release_p={np.round(rel_p.astype(float), 4).tolist()} "
+                f"tcp_x={np.round(rel_x.astype(float), 3).tolist()} "
+                f"tcp_y={np.round(rel_y.astype(float), 3).tolist()} "
+                f"tcp_z={np.round(rel_z.astype(float), 3).tolist()} "
+                f"hover_status={hover_status} release_status={release_status}"
+            )
+        try:
+            first_place = records[0].get("place_candidate", {}) if isinstance(records[0], dict) else {}
+            first_release_pose = first_place.get(
+                "release_pose",
+                first_place.get("place_pose", first_place.get("pose")),
+            )
+            T_first_release = _pose_to_matrix_from_pose_obj(first_release_pose).astype(np.float32)
+            release_p = T_first_release[:3, 3].astype(np.float32)
+            scan_axes = [
+                ("+x", np.asarray([1.0, 0.0, 0.0], dtype=np.float32)),
+                ("-x", np.asarray([-1.0, 0.0, 0.0], dtype=np.float32)),
+                ("+y", np.asarray([0.0, 1.0, 0.0], dtype=np.float32)),
+                ("-y", np.asarray([0.0, -1.0, 0.0], dtype=np.float32)),
+                ("+z", np.asarray([0.0, 0.0, 1.0], dtype=np.float32)),
+                ("-z", np.asarray([0.0, 0.0, -1.0], dtype=np.float32)),
+            ]
+            scan_poses = []
+            scan_labels = []
+            for approach_label, approach_axis in scan_axes:
+                for closing_label, closing_axis in scan_axes:
+                    if abs(float(np.dot(approach_axis, closing_axis))) > 0.05:
+                        continue
+                    pose = _pose_from_approach_and_closing(release_p, approach_axis, closing_axis)
+                    if pose is None:
+                        continue
+                    scan_poses.append(
+                        _convert_demo_tcp_pose_to_curobo_ee_pose(
+                            demo,
+                            pose,
+                            ee_link_name=ee_link_name,
+                        )
+                    )
+                    scan_labels.append(f"approach={approach_label},closing={closing_label}")
+            if scan_poses:
+                disabled_scan = _set_world_collision_for_links(
+                    planner,
+                    disabled_world_collision_links,
+                    enabled=False,
+                    label=f"{label}_triangle_release_orientation_scan",
+                )
+                try:
+                    with _maybe_suppress_triangle_fast_solver_stdout(args, source_name):
+                        scan_results = _profile_fast_chain_solve_batch_start_goal_ik(
+                            args,
+                            planner,
+                            [start_q.copy() for _ in scan_poses],
+                            scan_poses,
+                            num_seeds=ik_seeds,
+                        )
+                finally:
+                    _set_world_collision_for_links(
+                        planner,
+                        disabled_scan,
+                        enabled=True,
+                        label=f"{label}_triangle_release_orientation_scan",
+                    )
+                successes = []
+                for scan_label, scan_result in zip(scan_labels, scan_results):
+                    if bool(scan_result.success) and getattr(scan_result, "goal_joint", None) is not None:
+                        successes.append(scan_label)
+                print(
+                    f"[triangle_release_scan] {source_name}: release_p={np.round(release_p.astype(float), 4).tolist()} "
+                    f"success={len(successes)}/{len(scan_labels)}; "
+                    f"success_labels={successes[:12]}"
+                )
+            broad_dirs: list[tuple[str, np.ndarray]] = []
+            offsets = []
+            if bool(getattr(args, "jimu_triangle_diagnostic_broad_scan", False)):
+                for ix in (-1, 0, 1):
+                    for iy in (-1, 0, 1):
+                        for iz in (-1, 0, 1):
+                            if ix == 0 and iy == 0 and iz == 0:
+                                continue
+                            vec = _normalize(np.asarray([ix, iy, iz], dtype=np.float32))
+                            if vec is None:
+                                continue
+                            broad_dirs.append((f"{ix:+d}{iy:+d}{iz:+d}", vec))
+                for dx in (-0.060, -0.030, 0.0, 0.030):
+                    for dy in (-0.040, 0.0, 0.040):
+                        for dz in (0.0, 0.040, 0.080, 0.120):
+                            offsets.append(np.asarray([dx, dy, dz], dtype=np.float32))
+            else:
+                print(
+                    f"[triangle_release_broad_scan] {source_name}: skipped; "
+                    "enable --jimu-triangle-diagnostic-broad-scan for expensive boundary diagnostics"
+                )
+            target_thickness_axis_for_scan = None
+            T_world_obj_for_scan_metric = None
+            scan_dims_for_metric = None
+            try:
+                first_grasp = first_place.get("grasp_candidate")
+            except Exception:
+                first_grasp = None
+            try:
+                if not isinstance(first_grasp, dict):
+                    first_grasp = records[0].get("grasp_candidate", {}) if isinstance(records[0], dict) else {}
+                T_tcp_obj_scan = np.asarray(first_grasp.get("T_tcp_obj"), dtype=np.float32).reshape(4, 4)
+                T_world_obj_scan = (T_first_release @ T_tcp_obj_scan).astype(np.float32)
+                T_world_obj_for_scan_metric = T_world_obj_scan
+                try:
+                    scan_dims = targeted.base.get_asset_box_size(args.sim_asset_file, args.sim_asset_scale)
+                except Exception:
+                    scan_dims = None
+                scan_dims_for_metric = scan_dims
+                scan_axes_info = _jimu_triangle_axes_from_pose(T_world_obj_scan, scan_dims)
+                if scan_axes_info is not None:
+                    target_thickness_axis_for_scan = _normalize(scan_axes_info["thickness_axis"])
+            except Exception:
+                target_thickness_axis_for_scan = None
+            broad_poses = []
+            broad_labels = []
+            broad_closing_alignments = []
+            seen_broad: set[tuple] = set()
+            for pos_offset in offsets:
+                p = (release_p + pos_offset).astype(np.float32)
+                if p[2] < 0.060 or p[2] > 0.300:
+                    continue
+                for approach_label, approach_axis in broad_dirs:
+                    for closing_label, closing_axis in broad_dirs:
+                        if abs(float(np.dot(approach_axis, closing_axis))) > 0.20:
+                            continue
+                        pose = _pose_from_approach_and_closing(p, approach_axis, closing_axis)
+                        if pose is None:
+                            continue
+                        try:
+                            T_scan_pose = _pose_to_matrix_from_pose_obj(pose).astype(np.float32)
+                            if target_thickness_axis_for_scan is not None:
+                                closing_alignment = float(
+                                    abs(np.dot(T_scan_pose[:3, 1].astype(np.float32), target_thickness_axis_for_scan))
+                                )
+                            else:
+                                closing_alignment = float("nan")
+                        except Exception:
+                            closing_alignment = float("nan")
+                        key = (
+                            tuple(np.round(p.astype(float), 4).tolist()),
+                            approach_label,
+                            closing_label,
+                        )
+                        if key in seen_broad:
+                            continue
+                        seen_broad.add(key)
+                        broad_poses.append(
+                            _convert_demo_tcp_pose_to_curobo_ee_pose(
+                                demo,
+                                pose,
+                                ee_link_name=ee_link_name,
+                            )
+                        )
+                        broad_labels.append(
+                            f"p_off_mm={np.round((pos_offset * 1000.0).astype(float), 0).astype(int).tolist()},"
+                            f"approach={approach_label},closing={closing_label}"
+                        )
+                        broad_closing_alignments.append(float(closing_alignment))
+            if broad_poses:
+                disabled_scan = _set_world_collision_for_links(
+                    planner,
+                    disabled_world_collision_links,
+                    enabled=False,
+                    label=f"{label}_triangle_release_broad_reach_scan",
+                )
+                try:
+                    with _maybe_suppress_triangle_fast_solver_stdout(args, source_name):
+                        broad_results = _profile_fast_chain_solve_batch_start_goal_ik(
+                            args,
+                            planner,
+                            [start_q.copy() for _ in broad_poses],
+                            broad_poses,
+                            num_seeds=ik_seeds,
+                        )
+                finally:
+                    _set_world_collision_for_links(
+                        planner,
+                        disabled_scan,
+                        enabled=True,
+                        label=f"{label}_triangle_release_broad_reach_scan",
+                    )
+                broad_successes = []
+                broad_exact_successes = []
+                broad_exact_aligned_successes = []
+                broad_aligned_successes = []
+                broad_aligned_contact_successes = []
+                broad_aligned_contact_fail_reasons: Counter = Counter()
+                broad_best_exact_alignments: list[tuple[float, str]] = []
+                broad_offset_counts: dict[str, int] = {}
+                broad_aligned_offset_counts: dict[str, int] = {}
+                broad_aligned_contact_offset_counts: dict[str, int] = {}
+                for scan_label, scan_result, closing_alignment in zip(
+                    broad_labels,
+                    broad_results,
+                    broad_closing_alignments,
+                ):
+                    if bool(scan_result.success) and getattr(scan_result, "goal_joint", None) is not None:
+                        broad_successes.append(scan_label)
+                        offset_token = scan_label.split(",approach=", 1)[0]
+                        broad_offset_counts[offset_token] = int(broad_offset_counts.get(offset_token, 0) + 1)
+                        if offset_token == "p_off_mm=[0, 0, 0]":
+                            broad_exact_successes.append(scan_label)
+                            if np.isfinite(float(closing_alignment)):
+                                broad_best_exact_alignments.append((float(closing_alignment), scan_label))
+                            if np.isfinite(float(closing_alignment)) and float(closing_alignment) >= float(
+                                _jimu_triangle_contact_threshold(args)["min_axis_alignment"]
+                            ):
+                                broad_exact_aligned_successes.append(
+                                    f"{scan_label},thick_align={float(closing_alignment):.3f}"
+                                )
+                        if np.isfinite(float(closing_alignment)) and float(closing_alignment) >= float(
+                            _jimu_triangle_contact_threshold(args)["min_axis_alignment"]
+                        ):
+                            broad_aligned_successes.append(f"{scan_label},thick_align={float(closing_alignment):.3f}")
+                            broad_aligned_offset_counts[offset_token] = int(
+                                broad_aligned_offset_counts.get(offset_token, 0) + 1
+                            )
+                            if T_world_obj_for_scan_metric is not None:
+                                metric = _jimu_triangle_grasp_contact_metric(
+                                    demo,
+                                    args,
+                                    np.asarray(scan_result.goal_joint, dtype=np.float32).reshape(-1)[:7],
+                                    source_name,
+                                    grasp_choice={"label": scan_label},
+                                    object_dims=scan_dims_for_metric,
+                                    prefer_actual_closed_pads=False,
+                                    T_world_obj_override=T_world_obj_for_scan_metric,
+                                )
+                                if bool(metric.get("passed", False)):
+                                    broad_aligned_contact_successes.append(
+                                        f"{scan_label},thick_align={float(closing_alignment):.3f},"
+                                        f"offset={float(metric.get('triangle_grasp_offset_mm', float('nan'))):.1f}mm"
+                                    )
+                                    broad_aligned_contact_offset_counts[offset_token] = int(
+                                        broad_aligned_contact_offset_counts.get(offset_token, 0) + 1
+                                    )
+                                else:
+                                    _jimu_triangle_grasp_contact_failure_counter_add(
+                                        broad_aligned_contact_fail_reasons,
+                                        metric,
+                                    )
+                exact_offset_key = "p_off_mm=[0, 0, 0]"
+                top_offsets = sorted(
+                    broad_offset_counts.items(),
+                    key=lambda item: (-int(item[1]), str(item[0])),
+                )[:12]
+                top_aligned_offsets = sorted(
+                    broad_aligned_offset_counts.items(),
+                    key=lambda item: (-int(item[1]), str(item[0])),
+                )[:12]
+                top_aligned_contact_offsets = sorted(
+                    broad_aligned_contact_offset_counts.items(),
+                    key=lambda item: (-int(item[1]), str(item[0])),
+                )[:12]
+                broad_best_exact_alignments = sorted(
+                    broad_best_exact_alignments,
+                    key=lambda item: (-float(item[0]), str(item[1])),
+                )[:12]
+                print(
+                    f"[triangle_release_broad_scan] {source_name}: base_release_p={np.round(release_p.astype(float), 4).tolist()} "
+                    f"success={len(broad_successes)}/{len(broad_labels)}; "
+                    f"exact_offset_success={int(broad_offset_counts.get(exact_offset_key, 0))}; "
+                    f"exact_aligned_success={len(broad_exact_aligned_successes)}; "
+                    f"aligned_success={len(broad_aligned_successes)}; "
+                    f"aligned_contact_success={len(broad_aligned_contact_successes)}; "
+                    f"top_offsets={top_offsets}; "
+                    f"top_aligned_offsets={top_aligned_offsets}; "
+                    f"top_aligned_contact_offsets={top_aligned_contact_offsets}; "
+                    f"exact_success_labels={broad_exact_successes[:36]}; "
+                    f"exact_aligned_success_labels={broad_exact_aligned_successes[:24]}; "
+                    f"aligned_success_labels={broad_aligned_successes[:24]}; "
+                    f"aligned_contact_success_labels={broad_aligned_contact_successes[:24]}; "
+                    f"aligned_contact_fail_reasons={dict(broad_aligned_contact_fail_reasons)}; "
+                    f"best_exact_alignments={[(round(float(v), 3), label) for v, label in broad_best_exact_alignments]}; "
+                    f"success_labels={broad_successes[:16]}"
+                )
+        except Exception as exc:
+            print(f"[triangle_release_scan] {source_name}: failed: {type(exc).__name__}: {exc}")
+    if family_summary and "triangle" in str(source_name or "").lower() or str(source_name or "").lower().endswith("_second_wall"):
+        compact = {
+            family: {
+                "tested": int(values.get("tested", 0) or 0),
+                "hover": int(values.get("hover_success", 0) or 0),
+                "release": int(values.get("release_success", 0) or 0),
+                "both": int(values.get("both_success", 0) or 0),
+            }
+            for family, values in sorted(family_summary.items())
+        }
+        print(f"[fast_chain_diag] {source_name} place_family_summary={compact}")
     return pair_records, debug
 
 
@@ -13011,6 +20611,7 @@ def _fast_chain_rank_paired_relation_candidates(
     disabled_world_collision_links: list[str] | None,
 ) -> tuple[list[dict], dict]:
     relation_slots = _fast_chain_relation_ik_slots(args)
+    relation_slots = _jimu_triangle_fast_v6_relation_slot_cap(args, source_name, relation_slots)
     if relation_slots <= 0:
         return [], {"status": "DISABLED"}
 
@@ -13028,18 +20629,28 @@ def _fast_chain_rank_paired_relation_candidates(
             missing_relation_count += 1
             continue
         place_build_args = _bi_fast_insert_screen_args(args) if source_name == "bi" else args
-        place_candidates = _build_direct_place_candidates(
-            demo,
-            bridge_mod,
-            scene_capture_cache,
-            rule,
-            place_state_cache,
-            place_build_args,
-            T_tcp_obj_override=grasp_candidate.get("T_tcp_obj"),
-        )
+        place_candidates = []
+        if _is_jimu_triangle_source(args, source_name):
+            place_candidates = _build_jimu_triangle_target_release_place_candidates(
+                place_build_args,
+                source_name,
+                grasp_candidate,
+            )
+        if not place_candidates:
+            place_candidates = _build_direct_place_candidates(
+                demo,
+                bridge_mod,
+                scene_capture_cache,
+                rule,
+                place_state_cache,
+                place_build_args,
+                T_tcp_obj_override=grasp_candidate.get("T_tcp_obj"),
+            )
         if getattr(rule, "primitive", None) == "insert_vertical":
             place_candidates = _filter_pre_place_candidates_by_verticality(place_candidates, place_build_args)
         place_candidates = sorted(list(place_candidates or []), key=_pre_place_screen_sort_key)
+        if _is_jimu_triangle_source(args, source_name):
+            place_candidates = _jimu_triangle_sort_place_candidates(place_candidates)
         if source_name == "bi":
             small_place_candidates = _bi_insert_small_lane_candidates(
                 place_candidates,
@@ -13051,14 +20662,27 @@ def _fast_chain_rank_paired_relation_candidates(
         if not place_candidates:
             missing_place_count += 1
             continue
-        records.append(
-            {
-                "grasp_candidate": grasp_candidate,
-                "place_candidate": dict(place_candidates[0]),
-                "place_candidates": [dict(item) for item in place_candidates],
-                "place_candidate_count": len(place_candidates),
-            }
-        )
+        selected_place_candidates = [place_candidates[0]]
+        if _is_jimu_triangle_source(args, source_name):
+            try:
+                per_grasp_place_limit = int(getattr(args, "jimu_triangle_parallel_place_sources_per_grasp", 16) or 0)
+            except Exception:
+                per_grasp_place_limit = 16
+            if _jimu_triangle_fast_onepass_enabled(args, source_name):
+                per_grasp_place_limit = min(max(per_grasp_place_limit, 1), 6)
+            if _jimu_triangle_fast_v6_primary_first_enabled(args, source_name):
+                per_grasp_place_limit = min(max(per_grasp_place_limit, 1), 3)
+            per_grasp_place_limit = max(per_grasp_place_limit, 1)
+            selected_place_candidates = list(place_candidates[:per_grasp_place_limit])
+        for selected_place_candidate in selected_place_candidates:
+            records.append(
+                {
+                    "grasp_candidate": grasp_candidate,
+                    "place_candidate": dict(selected_place_candidate),
+                    "place_candidates": [dict(item) for item in place_candidates],
+                    "place_candidate_count": len(place_candidates),
+                }
+            )
 
     if not records:
         return [], {
@@ -13199,7 +20823,93 @@ def _fast_chain_preselect_grasp_place_pair(
         return None
     source_name = _current_source_object_name(args)
     relation_slots = _fast_chain_relation_ik_slots(args)
+    relation_slots = _jimu_triangle_fast_v6_relation_slot_cap(args, source_name, relation_slots)
     candidates.sort(key=lambda item: _raw_grasp_relation_sort_key(item, args, rule, source_name))
+    if _is_jimu_triangle_source(args, source_name) and relation_slots > 0:
+        family_buckets: dict[str, list[dict]] = {
+            "primary": [],
+            "apex_horizontal": [],
+            "oblique": [],
+            "topdown": [],
+            "reachability": [],
+        }
+        for item in candidates:
+            family = str(item.get("jimu_triangle_place_family", "") or "").lower()
+            if bool(item.get("jimu_triangle_reachability_release", False)):
+                family_buckets["reachability"].append(item)
+            elif bool(item.get("jimu_triangle_apex_horizontal_pinch", False)):
+                family_buckets["apex_horizontal"].append(item)
+            elif family == "oblique_side" or bool(item.get("jimu_triangle_oblique_topdown_release", False)):
+                family_buckets["oblique"].append(item)
+            elif family == "topdown" or bool(item.get("jimu_triangle_topdown_apex_grasp", False)):
+                family_buckets["topdown"].append(item)
+            else:
+                family_buckets["primary"].append(item)
+        if (
+            _jimu_triangle_fast_v6_primary_first_enabled(args, source_name)
+            and len(family_buckets["primary"]) >= int(relation_slots)
+            and not _jimu_triangle_fast_wide_fallback_enabled(args, source_name)
+        ):
+            reserved_specs = {
+                "apex_horizontal": 0,
+                "oblique": 0,
+                "topdown": 0,
+                "reachability": 0,
+            }
+        else:
+            reserved_specs = {
+                "apex_horizontal": max(4, int(round(float(relation_slots) * 0.12))),
+                "oblique": max(4, int(round(float(relation_slots) * 0.12))),
+                "topdown": max(4, int(round(float(relation_slots) * 0.10))),
+                "reachability": max(2, int(round(float(relation_slots) * 0.06))),
+            }
+        reserved_slots = {
+            key: min(int(value), len(family_buckets.get(key, [])))
+            for key, value in reserved_specs.items()
+        }
+        max_reserved_total = max(int(round(float(relation_slots) * 0.45)), 0)
+        reserved_total = sum(reserved_slots.values())
+        if reserved_total > max_reserved_total and reserved_total > 0:
+            scale = float(max_reserved_total) / float(reserved_total)
+            reserved_slots = {
+                key: min(reserved_slots[key], max(1, int(np.floor(float(reserved_slots[key]) * scale))))
+                if reserved_slots[key] > 0
+                else 0
+                for key in reserved_slots
+            }
+        primary_slots = max(int(relation_slots) - sum(reserved_slots.values()), 1)
+        selected_ids: set[int] = set()
+        reordered: list[dict] = []
+
+        def append_items(items, count: int | None = None) -> int:
+            limit = None if count is None else max(int(count), 0)
+            added = 0
+            for item in items:
+                if limit is not None and added >= limit:
+                    break
+                ident = id(item)
+                if ident in selected_ids:
+                    continue
+                selected_ids.add(ident)
+                reordered.append(item)
+                added += 1
+            return added
+
+        added_counts: dict[str, int] = {}
+        added_counts["primary"] = append_items(family_buckets["primary"], primary_slots)
+        for bucket_name in ("apex_horizontal", "oblique", "topdown", "reachability"):
+            added_counts[bucket_name] = append_items(family_buckets[bucket_name], reserved_slots.get(bucket_name, 0))
+        append_items(candidates, None)
+        if reordered:
+            candidates = reordered
+            print(
+                f"[winner_chain] {source_name}: triangle relation slot family reservation "
+                f"slots={relation_slots}, added={added_counts}, "
+                f"fast_v6={bool(_jimu_triangle_fast_v6_enabled(args, source_name))}, "
+                f"available={{"
+                + ", ".join(f"{key}: {len(value)}" for key, value in family_buckets.items())
+                + "}}"
+            )
     max_grasps = int(getattr(args, "fast_chain_preselect_grasp_candidates", 16) or 0)
     if relation_slots > 0:
         # Keep one fixed-size relation set for the cheap IK screen.  For fixed
@@ -13218,6 +20928,11 @@ def _fast_chain_preselect_grasp_place_pair(
     start_q = np.asarray(start_q, dtype=np.float32).reshape(-1)[:7]
     ee_link_name = str(getattr(planner.config, "ee_link", "gripper_tcp"))
     place_screen_args = _transport_screen_args_for_object(args, source_name)
+    try:
+        object_dims_for_contact = targeted.base.get_asset_box_size(args.sim_asset_file, args.sim_asset_scale)
+    except Exception:
+        object_dims_for_contact = None
+    triangle_contact_reject_reasons: Counter = Counter()
     with _profile_stage(
         args,
         "winner_chain_ik_preselect",
@@ -13227,6 +20942,13 @@ def _fast_chain_preselect_grasp_place_pair(
         fast_chain_cuda_graph_fixed_batch_size=int(getattr(args, "fast_chain_cuda_graph_ik_fixed_batch_size", 16) or 0),
         relation_ik_slots=int(relation_slots),
     ) as prof:
+        if _is_jimu_triangle_source(args, source_name):
+            prof["triangle_fast_v6_enabled"] = bool(_jimu_triangle_fast_v6_enabled(args, source_name))
+            prof["graph_ik_input_count"] = int(len(candidates))
+            prof["graph_ik_after_geometry_gate_count"] = int(len(candidates))
+            prof["triangle_fast_primary_only_first_pass"] = bool(
+                _jimu_triangle_fast_v6_primary_first_enabled(args, source_name)
+            )
         _refresh_curobo_world(
             planner,
             demo,
@@ -13254,13 +20976,14 @@ def _fast_chain_preselect_grasp_place_pair(
                 )
                 for item in candidates
             ]
-            pregrasp_results = _profile_fast_chain_solve_batch_start_goal_ik(
-                args,
-                planner,
-                [start_q for _ in candidates],
-                pregrasp_poses,
-                num_seeds=int(getattr(args, "fast_chain_ik_seeds", 32) or getattr(args, "curobo_num_ik_seeds", 64)),
-            )
+            with _maybe_suppress_triangle_fast_solver_stdout(args, source_name):
+                pregrasp_results = _profile_fast_chain_solve_batch_start_goal_ik(
+                    args,
+                    planner,
+                    [start_q for _ in candidates],
+                    pregrasp_poses,
+                    num_seeds=int(getattr(args, "fast_chain_ik_seeds", 32) or getattr(args, "curobo_num_ik_seeds", 64)),
+                )
             for candidate, ik_result in zip(candidates, pregrasp_results):
                 if not bool(ik_result.success) or ik_result.goal_joint is None:
                     candidate["_winner_preselect_pregrasp_success"] = False
@@ -13300,13 +21023,14 @@ def _fast_chain_preselect_grasp_place_pair(
                 np.asarray(item.get("_winner_preselect_q_pregrasp", start_q), dtype=np.float32).reshape(-1)[:7]
                 for item in candidates
             ]
-            grasp_results = _profile_fast_chain_solve_batch_start_goal_ik(
-                args,
-                planner,
-                grasp_start_qs,
-                grasp_poses,
-                num_seeds=int(getattr(args, "fast_chain_ik_seeds", 32) or getattr(args, "curobo_num_ik_seeds", 64)),
-            )
+            with _maybe_suppress_triangle_fast_solver_stdout(args, source_name):
+                grasp_results = _profile_fast_chain_solve_batch_start_goal_ik(
+                    args,
+                    planner,
+                    grasp_start_qs,
+                    grasp_poses,
+                    num_seeds=int(getattr(args, "fast_chain_ik_seeds", 32) or getattr(args, "curobo_num_ik_seeds", 64)),
+                )
             for candidate, ik_result in zip(candidates, grasp_results):
                 candidate["_winner_preselect_grasp_success"] = False
                 if (
@@ -13337,6 +21061,27 @@ def _fast_chain_preselect_grasp_place_pair(
                         f"{candidate.get('label')} has IK but no validated straight pregrasp->grasp primitive"
                     )
                     continue
+                if (
+                    bool(getattr(args, "jimu_triangle_grasp_contact_gate", True))
+                    and _is_jimu_triangle_source(args, source_name)
+                ):
+                    contact_ok, contact_metric = _jimu_triangle_grasp_contact_passes(
+                        demo,
+                        args,
+                        q_grasp,
+                        source_name,
+                        candidate,
+                        object_dims=object_dims_for_contact,
+                        context="winner_chain_ik_preselect",
+                        prefer_actual_closed_pads=False,
+                        print_on_pass=not _jimu_triangle_fast_v6_enabled(args, source_name),
+                    )
+                    if not contact_ok:
+                        _jimu_triangle_grasp_contact_failure_counter_add(
+                            triangle_contact_reject_reasons,
+                            contact_metric,
+                        )
+                        continue
                 grasp_approach_valid_count += 1
                 grasp_score = _ik_score(pos_err, rot_err)
                 candidate["_winner_preselect_grasp_success"] = True
@@ -13359,6 +21104,8 @@ def _fast_chain_preselect_grasp_place_pair(
         prof["grasp_ik_success_count"] = int(grasp_ik_success_count)
         prof["grasp_approach_valid_count"] = int(grasp_approach_valid_count)
         prof["candidate_count_after_ik"] = len(grasp_ik_candidates)
+        if _is_jimu_triangle_source(args, source_name):
+            prof["triangle_contact_reject_reasons"] = dict(triangle_contact_reject_reasons)
         pregrasp_success_tokens = _fast_chain_unique_relation_tokens(
             [item for item in candidates if bool(item.get("_winner_preselect_pregrasp_success", False))]
         )
@@ -13381,7 +21128,12 @@ def _fast_chain_preselect_grasp_place_pair(
                 "[winner_chain] IK preselect found no candidate with both pregrasp and grasp IK "
                 f"(pregrasp_ok={len(pregrasp_ok)}/{len(candidates)}); falling back only if caller allows it"
             )
-            return None
+            if triangle_contact_reject_reasons:
+                print(
+                    "[triangle_grasp_contact_metric] winner_chain_ik_preselect rejected all triangle contact candidates: "
+                    f"{dict(triangle_contact_reject_reasons)}"
+                )
+                return None
 
         prof["grasp_candidate_count_before_place_rank"] = len(grasp_ik_candidates)
         place_rank_grasp_limit = int(getattr(args, "fast_chain_place_rank_grasp_limit", 3) or 0)
@@ -13399,6 +21151,11 @@ def _fast_chain_preselect_grasp_place_pair(
         prof["grasp_candidate_count_place_ranked"] = len(grasp_ik_candidates)
 
         top_pair_count = max(1, int(getattr(args, "fast_chain_top_pairs", 1) or 1))
+        if _jimu_triangle_fast_onepass_enabled(args, source_name):
+            top_pair_count = min(
+                top_pair_count,
+                max(1, int(getattr(args, "jimu_triangle_fast_max_motiongen_chains", 4) or 4)),
+            )
         first_valid_pair = bool(getattr(args, "fast_chain_preselect_first_valid", False))
         pair_records, paired_debug = _fast_chain_rank_paired_relation_candidates(
             planner,
@@ -13408,7 +21165,7 @@ def _fast_chain_preselect_grasp_place_pair(
             scene_capture_cache,
             place_state_cache,
             rule,
-            candidates,
+            grasp_ik_candidates,
             start_q,
             source_name=source_name,
             label="winner_chain",
@@ -13416,6 +21173,23 @@ def _fast_chain_preselect_grasp_place_pair(
         )
         for key, value in dict(paired_debug or {}).items():
             prof[key if str(key).startswith("paired_") else f"paired_{key}"] = value
+        if _jimu_square_wall_xy_robust_v1_enabled(args, source_name):
+            full_chain_count = int(
+                (paired_debug or {}).get(
+                    "full_chain_count",
+                    (paired_debug or {}).get("grid16_full_relation_count", (paired_debug or {}).get("paired_pair_count", 0)),
+                )
+                or 0
+            )
+            feasibility_class = str((paired_debug or {}).get("feasibility_class", "") or "")
+            if not feasibility_class:
+                feasibility_class = "STRICT_CHAIN_AVAILABLE" if full_chain_count > 0 else "NO_FULL_IK_RELATION_BOUNDARY"
+            prof["square_wall_xy_robust_v1_enabled"] = True
+            prof["graph_ik_input_count"] = int(len(candidates))
+            prof["full_chain_count"] = int(full_chain_count)
+            prof["low_redundancy"] = bool(full_chain_count < 2)
+            prof["failure_reason_counts"] = dict((paired_debug or {}).get("failure_reason_counts", {}) or {})
+            prof["feasibility_class"] = feasibility_class
         if pair_records:
             print(
                 "[winner_chain] paired relation IK accepted "
@@ -13441,6 +21215,19 @@ def _fast_chain_preselect_grasp_place_pair(
                     "[winner_chain] paired relation IK found no full relation; "
                     "legacy per-grasp place IK fallback is disabled for fast-chain testing"
                 )
+                diagnostic_grasp = grasp_ik_candidates[0] if grasp_ik_candidates else None
+                diagnostic_result = _jimu_triangle_run_actual_pad_contact_diagnostic(
+                    demo,
+                    args,
+                    source_name,
+                    diagnostic_grasp,
+                    object_dims_for_contact,
+                    context="place_ik_failed_actual_closed_grasp_diagnostic",
+                )
+                if diagnostic_result is not None:
+                    diagnostic_ok, diagnostic_metric = diagnostic_result
+                    prof["triangle_place_fail_actual_grasp_diagnostic_passed"] = bool(diagnostic_ok)
+                    prof["triangle_place_fail_actual_grasp_diagnostic_metric"] = dict(diagnostic_metric)
                 return None
             print(
                 "[winner_chain] paired relation IK found no full relation; "
@@ -13522,10 +21309,36 @@ def _fast_chain_preselect_grasp_place_pair(
                 "[winner_chain] IK preselect found grasp IK candidates but no hover/release IK pair "
                 f"(grasp_ik={len(grasp_ik_candidates)}/{len(candidates)})"
             )
+            diagnostic_grasp = grasp_ik_candidates[0] if grasp_ik_candidates else None
+            diagnostic_result = _jimu_triangle_run_actual_pad_contact_diagnostic(
+                demo,
+                args,
+                source_name,
+                diagnostic_grasp,
+                object_dims_for_contact,
+                context="place_ik_failed_actual_closed_grasp_diagnostic",
+            )
+            if diagnostic_result is not None:
+                diagnostic_ok, diagnostic_metric = diagnostic_result
+                prof["triangle_place_fail_actual_grasp_diagnostic_passed"] = bool(diagnostic_ok)
+                prof["triangle_place_fail_actual_grasp_diagnostic_metric"] = dict(diagnostic_metric)
             return None
-        pair_records.sort(key=lambda item: float(item["score"]))
+        if _jimu_triangle_fast_onepass_enabled(args, source_name):
+            pair_records.sort(
+                key=lambda item: (
+                    _jimu_triangle_place_priority_key(dict(item.get("place_candidate") or {})),
+                    float(item["score"]),
+                    str((item.get("grasp_candidate") or {}).get("label", "")),
+                )
+            )
+        else:
+            pair_records.sort(key=lambda item: float(item["score"]))
         pair_records = _jimu_wall_prioritize_pair_records(args, source_name, pair_records, prof)
-        if bool(getattr(args, "fast_chain_diverse_top_grasps", True)) and top_pair_count > 1:
+        if (
+            bool(getattr(args, "fast_chain_diverse_top_grasps", True))
+            and top_pair_count > 1
+            and not _jimu_square_wall_xy_robust_v1_enabled(args, source_name)
+        ):
             top_pair_records = []
             selected_ids = set()
             selected_grasp_keys = set()
@@ -13597,6 +21410,14 @@ def _fast_chain_preselect_grasp_place_pair(
         prof["path_score"] = float(best["score"])
         prof["winner_count"] = len(top_pair_records)
         prof["grasp_winner_count"] = len(top_pair_grasps)
+        selected_metric = selected_grasp.get("jimu_triangle_grasp_contact_metric")
+        if isinstance(selected_metric, dict):
+            prof["selected_triangle_grasp_contact_metric"] = dict(selected_metric)
+            _print_jimu_triangle_contact_metric(
+                "winner_chain_selected",
+                str(selected_grasp.get("label", "")),
+                selected_metric,
+            )
         print(
             "[winner_chain] IK preselected grasp-place pair: "
             f"grasp={selected_grasp.get('label')} place={selected_place.get('label')} "
@@ -13937,7 +21758,256 @@ def plan_final_contact_approach(
     return item
 
 
+def _jimu_triangle_chain_family_bucket(choice: dict | None) -> str:
+    choice = choice or {}
+    family = str(choice.get("jimu_triangle_place_family", "") or "").lower()
+    label = str(choice.get("label", "") or "").lower()
+    text = f"{family} {label}"
+    if "oblique" in text:
+        return "oblique_outside_in"
+    if "topdown" in text or "top_down" in text or "vertical" in text:
+        return "topdown_high_to_low"
+    if "side_push" in text or "outside" in text or "horizontal" in text or "reachability_release" in text:
+        return "horizontal_outside_in"
+    if "apex" in text:
+        return "horizontal_outside_in"
+    return "triangle_other"
+
+
+def _jimu_triangle_chain_family_rank(choice: dict | None) -> int:
+    bucket = _jimu_triangle_chain_family_bucket(choice)
+    if bucket == "horizontal_outside_in":
+        return 0
+    if bucket == "oblique_outside_in":
+        return 1
+    if bucket == "topdown_high_to_low":
+        return 2
+    return 3
+
+
+def _is_triangle_joint_chain(item: dict) -> bool:
+    grasp_choice = item.get("grasp_choice") or {}
+    place_choice = item.get("pre_place_choice") or {}
+    if bool(grasp_choice.get("jimu_triangle_target_paired_grasp", False)):
+        return True
+    if bool(place_choice.get("jimu_triangle_target_paired_grasp", False)):
+        return True
+    if str(place_choice.get("jimu_triangle_place_family", "") or ""):
+        return True
+    if grasp_choice.get("jimu_triangle_grasp_contact_metric") is not None:
+        return True
+    return False
+
+
+def _jimu_triangle_chain_contact_half_width_mm(item: dict) -> float:
+    grasp_choice = item.get("grasp_choice") or {}
+    for key in ("jimu_available_contact_half_width_mm", "available_contact_half_width_mm"):
+        try:
+            value = float(grasp_choice.get(key))
+            if np.isfinite(value):
+                return value
+        except Exception:
+            pass
+    metric = grasp_choice.get("jimu_triangle_grasp_contact_metric")
+    if isinstance(metric, dict):
+        try:
+            value = float(metric.get("available_contact_half_width_mm"))
+            if np.isfinite(value):
+                return value
+        except Exception:
+            pass
+    return 0.0
+
+
+def _finite_float_or_none(value) -> float | None:
+    try:
+        out = float(value)
+    except Exception:
+        return None
+    return out if np.isfinite(out) else None
+
+
+def _ik_rotation_error_to_deg(value) -> float | None:
+    raw = _finite_float_or_none(value)
+    if raw is None:
+        return None
+    if abs(raw) <= 2.0 * np.pi:
+        return float(np.degrees(raw))
+    return float(raw)
+
+
+def _jimu_triangle_chain_margin_metrics(item: dict) -> dict[str, object]:
+    grasp_choice = item.get("grasp_choice") or {}
+    place_choice = item.get("pre_place_choice") or {}
+    contact_metric = grasp_choice.get("jimu_triangle_grasp_contact_metric")
+    if not isinstance(contact_metric, dict):
+        contact_metric = {}
+    half_width_mm = _jimu_triangle_chain_contact_half_width_mm(item)
+    min_half_mm = _finite_float_or_none(
+        grasp_choice.get("jimu_min_contact_half_width_mm", contact_metric.get("min_contact_half_width_mm"))
+    )
+    contact_margin_mm = None if min_half_mm is None else float(half_width_mm - min_half_mm)
+    release_pos_error_m = _finite_float_or_none(
+        place_choice.get("release_pos_error", place_choice.get("ik_pos_error"))
+    )
+    release_rot_error_deg = _ik_rotation_error_to_deg(
+        place_choice.get("release_rot_error", place_choice.get("ik_rot_error"))
+    )
+    q_pre_place = list(item.get("q_pre_place_path") or [])
+    q_place = list(item.get("q_place_path") or [])
+    q_clearance = list(item.get("q_post_place_clearance_path") or [])
+    release_metrics = item.get("release_metrics") if isinstance(item.get("release_metrics"), dict) else {}
+    held_rejects = int(item.get("triangle_held_sweep_family_reject_count", 0) or 0)
+    clearance_rejects = int(item.get("triangle_clearance_family_reject_count", 0) or 0)
+    clearance_meta = item.get("triangle_post_place_clearance_meta")
+    if not isinstance(clearance_meta, dict):
+        clearance_meta = {}
+    motion_cost = _finite_float_or_none(item.get("total_score"))
+    return {
+        "contact_half_width_mm": float(half_width_mm),
+        "contact_margin_mm": contact_margin_mm,
+        "release_pos_err_mm": None if release_pos_error_m is None else float(release_pos_error_m * 1000.0),
+        "release_rot_err_deg": release_rot_error_deg,
+        "clearance_waypoints": len(q_clearance),
+        "clearance_family": str(clearance_meta.get("family", "")),
+        "clearance_label": str(clearance_meta.get("label", "")),
+        "clearance_margin": len(q_clearance),
+        "final_contact_waypoints": len(q_place),
+        "final_contact_line_err": None,
+        "transport_waypoints": len(q_pre_place),
+        "motion_cost": motion_cost,
+        "held_sweep_margin": float(1.0 / (1.0 + max(held_rejects, 0))),
+        "held_sweep_rejects": held_rejects,
+        "clearance_rejects": clearance_rejects,
+        "release_path_waypoints": int(release_metrics.get("waypoint_count", len(q_pre_place)) or len(q_pre_place)),
+    }
+
+
+def _jimu_triangle_candidate_contact_margin_mm(candidate: dict | None) -> float:
+    if not isinstance(candidate, dict):
+        return -999.0
+    metric = candidate.get("jimu_triangle_grasp_contact_metric")
+    if not isinstance(metric, dict):
+        metric = {}
+    half_width = None
+    for key in ("jimu_available_contact_half_width_mm", "available_contact_half_width_mm"):
+        half_width = _finite_float_or_none(candidate.get(key))
+        if half_width is not None:
+            break
+    if half_width is None:
+        half_width = _finite_float_or_none(metric.get("available_contact_half_width_mm"))
+    min_half = _finite_float_or_none(candidate.get("jimu_min_contact_half_width_mm", metric.get("min_contact_half_width_mm")))
+    if half_width is None:
+        return -999.0
+    if min_half is None:
+        min_half = 10.0
+    return float(half_width - min_half)
+
+
+def _jimu_triangle_chain_low_redundancy(args, source_name: str | None, complete_chain_count: int) -> bool:
+    if _jimu_triangle_fast_onepass_enabled(args, source_name):
+        return False
+    if not _jimu_triangle_robust_v4_enabled(args, source_name):
+        return False
+    desired = max(1, int(getattr(args, "jimu_triangle_robust_min_complete_chains", 2) or 2))
+    return int(complete_chain_count or 0) < desired
+
+
+def _jimu_triangle_chain_quality_sort_key(item: dict) -> tuple:
+    grasp_choice = item.get("grasp_choice") or {}
+    place_choice = item.get("pre_place_choice") or {}
+    family_rank = _jimu_triangle_chain_family_rank(place_choice)
+    if bool(item.get("triangle_fast_onepass_enabled", False)):
+        metrics = item.get("triangle_chain_margin_metrics")
+        if not isinstance(metrics, dict):
+            metrics = _jimu_triangle_chain_margin_metrics(item)
+        contact_margin = _finite_float_or_none(metrics.get("contact_margin_mm"))
+        if contact_margin is None:
+            contact_margin = -999.0
+        release_pos = _finite_float_or_none(metrics.get("release_pos_err_mm"))
+        if release_pos is None:
+            release_pos = 999.0
+        release_rot = _finite_float_or_none(metrics.get("release_rot_err_deg"))
+        if release_rot is None:
+            release_rot = 999.0
+        motion_cost = _finite_float_or_none(metrics.get("motion_cost"))
+        if motion_cost is None:
+            motion_cost = float(item.get("total_score", 0.0) or 0.0)
+        held_reject_count = int(item.get("triangle_held_sweep_family_reject_count", 0) or 0)
+        clearance_reject_count = int(item.get("triangle_clearance_family_reject_count", 0) or 0)
+        final_contact_waypoints = len(list(item.get("q_place_path") or []))
+        transport_waypoints = len(list(item.get("q_pre_place_path") or []))
+        return (
+            family_rank,
+            held_reject_count + clearance_reject_count,
+            final_contact_waypoints,
+            transport_waypoints,
+            release_pos,
+            release_rot,
+            -float(contact_margin),
+            motion_cost,
+        )
+    if bool(item.get("triangle_robust_v4_enabled", False)):
+        metrics = item.get("triangle_chain_margin_metrics")
+        if not isinstance(metrics, dict):
+            metrics = _jimu_triangle_chain_margin_metrics(item)
+        contact_margin = _finite_float_or_none(metrics.get("contact_margin_mm"))
+        if contact_margin is None:
+            contact_margin = -999.0
+        release_pos = _finite_float_or_none(metrics.get("release_pos_err_mm"))
+        if release_pos is None:
+            release_pos = 999.0
+        release_rot = _finite_float_or_none(metrics.get("release_rot_err_deg"))
+        if release_rot is None:
+            release_rot = 999.0
+        motion_cost = _finite_float_or_none(metrics.get("motion_cost"))
+        if motion_cost is None:
+            motion_cost = float(item.get("total_score", 0.0) or 0.0)
+        held_reject_count = int(item.get("triangle_held_sweep_family_reject_count", 0) or 0)
+        clearance_reject_count = int(item.get("triangle_clearance_family_reject_count", 0) or 0)
+        reject_penalty = float(item.get("triangle_robust_held_sweep_reject_penalty", 2.0) or 2.0)
+        generation_index = int(item.get("triangle_generation_index", 0) or 0)
+        return (
+            generation_index,
+            family_rank,
+            (held_reject_count + clearance_reject_count) * reject_penalty,
+            -float(contact_margin),
+            release_pos,
+            release_rot,
+            len(list(item.get("q_place_path") or [])),
+            len(list(item.get("q_post_place_clearance_path") or [])),
+            motion_cost,
+        )
+    contact_half_width_mm = _jimu_triangle_chain_contact_half_width_mm(item)
+    final_contact_waypoints = len(list(item.get("q_place_path") or []))
+    if final_contact_waypoints <= 0:
+        final_contact_waypoints = int(((place_choice.get("metrics") or {}).get("waypoint_count", 0) or 0))
+    clearance_waypoints = len(list(item.get("q_post_place_clearance_path") or []))
+    held_reject_count = int(item.get("triangle_held_sweep_family_reject_count", 0) or 0)
+    clearance_reject_count = int(item.get("triangle_clearance_family_reject_count", 0) or 0)
+    reject_penalty = float(item.get("triangle_robust_held_sweep_reject_penalty", 2.0) or 2.0)
+    total_score = float(item.get("total_score", 0.0) or 0.0)
+    release_score = float(item.get("release_score", 0.0) or 0.0)
+    grasp_score = float(grasp_choice.get("score", 0.0) or 0.0)
+    place_score = float(place_choice.get("score", 0.0) or 0.0)
+    generation_index = int(item.get("triangle_generation_index", 0) or 0)
+    return (
+        generation_index,
+        family_rank,
+        (held_reject_count + clearance_reject_count) * reject_penalty,
+        -contact_half_width_mm,
+        final_contact_waypoints,
+        clearance_waypoints,
+        total_score,
+        grasp_score,
+        place_score,
+        release_score,
+    )
+
+
 def _joint_chain_sort_key(item):
+    if _is_triangle_joint_chain(item):
+        return _jimu_triangle_chain_quality_sort_key(item)
     return (
         float(item["total_score"]),
         float(item["grasp_choice"]["score"]),
@@ -13975,6 +22045,7 @@ def _fixed_tabletop_grasp_chain_eval_sort_key(item, args, source_name: str | Non
     """
     base_key = _candidate_sort_key(item)
     label = str(item.get("label", "")).lower()
+    triangle_target_rank = 0 if bool(item.get("jimu_triangle_target_paired_grasp", False)) else 1
     configured_tilts = _fixed_tabletop_release_tilt_degs(args, source_name)
     signed_tilt = _fixed_tabletop_signed_tilt_from_label(label)
     tilt_rank = len(configured_tilts)
@@ -13987,6 +22058,7 @@ def _fixed_tabletop_grasp_chain_eval_sort_key(item, args, source_name: str | Non
     axis_shift = abs(float(item.get("grasp_axis_shift_m", 0.0) or 0.0))
     lift_rank = 0 if z_lift >= 0.005 else 1
     return (
+        triangle_target_rank,
         place_first_rank,
         lift_rank,
         tilt_rank,
@@ -14354,14 +22426,46 @@ def _evaluate_joint_grasp_place_chains(
         f"(tilted={tilt_count}): {all_labels}"
     )
     max_feasible_chains = int(getattr(args, "joint_search_max_feasible_chains", 1))
-    jimu_batch_fast = _jimu_curobo_batch_fast_profile(args) and _is_jimu_wall_source_name(source_name)
+    jimu_batch_fast = (
+        _jimu_curobo_batch_fast_profile(args)
+        and _is_jimu_wall_source_name(source_name)
+        and not _is_jimu_triangle_source(args, source_name)
+    )
+    jimu_triangle_batch_fast = (
+        _jimu_curobo_batch_fast_profile(args)
+        and _is_jimu_triangle_source(args, source_name)
+    )
+    triangle_base_complete_chain_limit = max_feasible_chains
+    triangle_adaptive_complete_chain_cap = max_feasible_chains
     if jimu_batch_fast:
-        max_feasible_chains = 1
+        if _jimu_square_wall_xy_robust_v1_enabled(args, source_name):
+            max_feasible_chains = max(1, int(getattr(args, "joint_search_max_feasible_chains", 1) or 1))
+        else:
+            max_feasible_chains = 1
+        triangle_base_complete_chain_limit = max_feasible_chains
+        triangle_adaptive_complete_chain_cap = max_feasible_chains
         print(
             f"[jimu-batch-fast] joint-search enabled for {source_name}: "
             f"Grid{int(getattr(args, 'jimu_grid_relation_count', 16) or 16)} IK screens bound relation(s), "
-            "testing IK-ranked transport/final-contact candidates sequentially until the first complete chain succeeds; "
+            f"testing IK-ranked transport/final-contact candidates sequentially up to {max_feasible_chains} complete chain(s); "
             "fallback disabled"
+        )
+    elif jimu_triangle_batch_fast:
+        max_feasible_chains = _jimu_triangle_robust_complete_chain_limit(args, source_name, max_feasible_chains)
+        triangle_base_complete_chain_limit = max_feasible_chains
+        triangle_adaptive_complete_chain_cap = _jimu_triangle_robust_adaptive_chain_cap(
+            args,
+            source_name,
+            triangle_base_complete_chain_limit,
+        )
+        print(
+            f"[jimu-batch-fast] triangle joint-search enabled for {source_name}: "
+            + (
+                "fast one-pass strict chain selection "
+                if _jimu_triangle_fast_onepass_enabled(args, source_name)
+                else "collecting geometry-valid outside/oblique/topdown chains for robust ranking "
+            )
+            + f"(complete_chain_limit={max_feasible_chains}, adaptive_cap={triangle_adaptive_complete_chain_cap})"
         )
     screen_timeout = float(getattr(args, "joint_search_screen_timeout", 0.0))
     screen_max_attempts = int(getattr(args, "joint_search_screen_max_attempts", 0))
@@ -14382,6 +22486,8 @@ def _evaluate_joint_grasp_place_chains(
         exclude_names.add(target_obj_name)
     exclude_names = exclude_names or None
     direct_place_disabled_links = _direct_place_contact_tolerant_disabled_links(planner)
+    if _is_jimu_triangle_source(args, source_name) and not bool(getattr(args, "jimu_strict_attached_object_world_collision", False)):
+        direct_place_disabled_links = sorted(set(direct_place_disabled_links or []) | {"attached_object"})
     try:
         object_dims = targeted.base.get_asset_box_size(args.sim_asset_file, args.sim_asset_scale)
     except Exception:
@@ -14407,6 +22513,33 @@ def _evaluate_joint_grasp_place_chains(
             f"[joint_search] sphere place candidates are geometry-decoupled from grasp: "
             f"{len(sphere_place_candidate_cache)} reusable candidate(s)"
         )
+    triangle_chain_contact_reject_reasons: Counter = Counter()
+    triangle_held_sweep_reject_family_counts: Counter = Counter()
+    triangle_clearance_reject_family_counts: Counter = Counter()
+
+    def triangle_effective_complete_chain_limit() -> int:
+        base_limit = max(int(triangle_base_complete_chain_limit or 1), 1)
+        if _jimu_triangle_fast_onepass_enabled(args, source_name):
+            return 1
+        if not _is_jimu_triangle_source(args, source_name) or not _jimu_triangle_robust_v4_enabled(args, source_name):
+            return base_limit
+        cap = max(int(triangle_adaptive_complete_chain_cap or base_limit), base_limit)
+        desired = max(1, int(getattr(args, "jimu_triangle_robust_min_complete_chains", 2) or 2))
+        held_threshold = max(
+            0,
+            int(getattr(args, "jimu_triangle_robust_held_sweep_expand_threshold", 3) or 0),
+        )
+        held_rejects = int(sum(triangle_held_sweep_reject_family_counts.values()))
+        if len(chains) < desired:
+            return cap
+        if held_threshold > 0 and held_rejects >= held_threshold:
+            return cap
+        return base_limit
+
+    def reached_complete_chain_limit() -> bool:
+        if max_feasible_chains <= 0:
+            return False
+        return len(chains) >= triangle_effective_complete_chain_limit()
     try:
         for grasp_choice in grasp_candidates:
             grasp_label = str(grasp_choice["label"])
@@ -14439,6 +22572,28 @@ def _evaluate_joint_grasp_place_chains(
                     continue
                 grasp_terminal_q = np.asarray(grasp_choice["q_path"][-1], dtype=np.float32).reshape(-1)[:7]
             targeted.base.sync_demo_arm_qpos(demo, grasp_terminal_q)
+            if (
+                bool(getattr(args, "jimu_triangle_grasp_contact_gate", True))
+                and _is_jimu_triangle_source(args, source_name)
+            ):
+                contact_ok, contact_metric = _jimu_triangle_grasp_contact_passes(
+                    demo,
+                    args,
+                    grasp_terminal_q,
+                    source_name,
+                    grasp_choice,
+                    object_dims=object_dims,
+                    context="joint_search_grasp_gate",
+                    prefer_actual_closed_pads=False,
+                    print_on_pass=True,
+                )
+                if not contact_ok:
+                    _jimu_triangle_grasp_contact_failure_counter_add(
+                        triangle_chain_contact_reject_reasons,
+                        contact_metric,
+                    )
+                    print(f"[joint_search] skipped {grasp_label}: triangle grasp contact metric failed")
+                    continue
             demo._last_joint_chain_failed_start_q = grasp_terminal_q.copy()
             max_place_candidates = int(getattr(args, "joint_search_max_pre_place_candidates", 16))
             if sphere_category and max_place_candidates > 0:
@@ -14477,15 +22632,25 @@ def _evaluate_joint_grasp_place_chains(
                     all_direct_place_candidates = [dict(item) for item in list(sphere_place_candidate_cache or [])]
                 else:
                     with _profile_stage(args, "joint_search_build_candidates") as prof:
-                        all_direct_place_candidates = _build_direct_place_candidates(
-                            demo,
-                            bridge_mod,
-                            scene_capture_cache,
-                            rule,
-                            place_state_cache,
-                            args,
-                            T_tcp_obj_override=grasp_choice.get("T_tcp_obj"),
-                        )
+                        all_direct_place_candidates = []
+                        if _is_jimu_triangle_source(args, source_name):
+                            all_direct_place_candidates = _build_jimu_triangle_target_release_place_candidates(
+                                args,
+                                source_name,
+                                grasp_choice,
+                            )
+                            if all_direct_place_candidates:
+                                prof["triangle_direct_target_release_candidates"] = len(all_direct_place_candidates)
+                        if not all_direct_place_candidates:
+                            all_direct_place_candidates = _build_direct_place_candidates(
+                                demo,
+                                bridge_mod,
+                                scene_capture_cache,
+                                rule,
+                                place_state_cache,
+                                args,
+                                T_tcp_obj_override=grasp_choice.get("T_tcp_obj"),
+                            )
                         prof["candidate_count"] = len(all_direct_place_candidates)
                         prof["success"] = bool(all_direct_place_candidates)
                         prof["status"] = "Success" if all_direct_place_candidates else "NO_CANDIDATES"
@@ -14499,6 +22664,8 @@ def _evaluate_joint_grasp_place_chains(
                     role="place",
                     context=f"{grasp_label}_all_direct_place",
                 )
+                if _is_jimu_triangle_source(args, source_name):
+                    all_direct_place_candidates = _jimu_triangle_sort_place_candidates(all_direct_place_candidates)
                 _record_joint_chain_failed_place_candidates(
                     demo,
                     all_direct_place_candidates,
@@ -14645,12 +22812,29 @@ def _evaluate_joint_grasp_place_chains(
                     or (preselected_pair_fast_gate and not primary_after_fast_fail and not fast_standard_cap_fallback)
                 )
                 if primary_candidates:
+                    triangle_fast_primary_after_empty_fast = bool(
+                        jimu_batch_fast
+                        and _jimu_triangle_fast_onepass_enabled(args, source_name)
+                        and not fast_candidates
+                    )
                     if jimu_batch_fast:
                         print(
                             f"[jimu-batch-fast] {grasp_label}: skipping primary/cap fallback candidates "
                             f"({len(primary_candidates)} candidate(s)); only IK-ranked batch candidates are allowed"
                         )
-                    if jimu_fast_standard and fast_standard_cap_fallback:
+                    if triangle_fast_primary_after_empty_fast:
+                        cap_limit = max(
+                            1,
+                            int(getattr(args, "jimu_triangle_fast_max_motiongen_chains", 4) or 4),
+                        )
+                        bounded_primary = list(primary_candidates[:cap_limit])
+                        print(
+                            f"[jimu-batch-fast] {grasp_label}: triangle fast IK had no hover/release pair; "
+                            f"trying {len(bounded_primary)}/{len(primary_candidates)} ranked primary "
+                            "candidate(s) with real MotionGen"
+                        )
+                        candidate_passes.append(("triangle_fast_primary", bounded_primary))
+                    elif jimu_fast_standard and fast_standard_cap_fallback:
                         print(
                             f"[joint_search] {grasp_label}: fast-standard allows bounded cap-wall primary fallback "
                             f"({len(primary_candidates)} candidate(s))"
@@ -14795,7 +22979,7 @@ def _evaluate_joint_grasp_place_chains(
                         continue
                     needed_winners = None
                     if max_feasible_chains > 0:
-                        needed_winners = max(1, max_feasible_chains - len(chains))
+                        needed_winners = max(1, triangle_effective_complete_chain_limit() - len(chains))
                     place_modes_in_pass = {
                         str(item.get("place_mode", "drop_place"))
                         for item in direct_place_candidates
@@ -14820,6 +23004,22 @@ def _evaluate_joint_grasp_place_chains(
                                 int(final_contact_check_limit or max_feasible_chains),
                                 max_feasible_chains,
                             )
+                        elif _jimu_triangle_fast_onepass_enabled(args, source_name):
+                            fast_checks = max(
+                                1,
+                                int(getattr(args, "jimu_triangle_fast_max_motiongen_chains", 4) or 4),
+                            )
+                            final_contact_check_limit = min(
+                                max(int(final_contact_check_limit or 1), max_feasible_chains),
+                                fast_checks,
+                            )
+                        elif _jimu_triangle_robust_v3_enabled(args, source_name):
+                            robust_final_checks = int(getattr(args, "jimu_triangle_robust_final_contact_checks", 8) or 8)
+                            final_contact_check_limit = max(
+                                int(final_contact_check_limit or 0),
+                                robust_final_checks,
+                                max_feasible_chains,
+                            )
                         winner_floor = int(final_contact_check_limit or 6)
                         transport_max_winners = max(int(transport_max_winners or 1), winner_floor)
                     if pass_label in {"fast_ik", "fast_cache"}:
@@ -14837,6 +23037,22 @@ def _evaluate_joint_grasp_place_chains(
                             if jimu_batch_fast:
                                 final_contact_check_limit = min(
                                     int(final_contact_check_limit or max_feasible_chains),
+                                    max_feasible_chains,
+                                )
+                            elif _jimu_triangle_fast_onepass_enabled(args, source_name):
+                                fast_checks = max(
+                                    1,
+                                    int(getattr(args, "jimu_triangle_fast_max_motiongen_chains", 4) or 4),
+                                )
+                                final_contact_check_limit = min(
+                                    max(int(final_contact_check_limit or 1), max_feasible_chains),
+                                    fast_checks,
+                                )
+                            elif _jimu_triangle_robust_v3_enabled(args, source_name):
+                                robust_final_checks = int(getattr(args, "jimu_triangle_robust_final_contact_checks", 8) or 8)
+                                final_contact_check_limit = max(
+                                    int(final_contact_check_limit or 0),
+                                    robust_final_checks,
                                     max_feasible_chains,
                                 )
                             transport_max_winners = max(int(final_contact_check_limit or 1), 1)
@@ -14925,14 +23141,30 @@ def _evaluate_joint_grasp_place_chains(
                                     f"[joint_search] validating final contact before accepting chain: "
                                     f"hover={candidate['label']}"
                                 )
-                                validated_place_choice = plan_final_contact_approach(
-                                    planner,
-                                    demo,
+                                with _profile_stage(
                                     args,
-                                    grasp_terminal_q,
-                                    contact_candidate,
-                                    disabled_world_collision_links=direct_place_disabled_links,
-                                )
+                                    "joint_chain_final_contact_precheck_total",
+                                    candidate_count=1,
+                                    candidate_label=str(candidate.get("label", "")),
+                                    pass_label=str(pass_label),
+                                ) as prof:
+                                    validated_place_choice = plan_final_contact_approach(
+                                        planner,
+                                        demo,
+                                        args,
+                                        grasp_terminal_q,
+                                        contact_candidate,
+                                        disabled_world_collision_links=direct_place_disabled_links,
+                                    )
+                                    prof["success"] = validated_place_choice is not None
+                                    prof["status"] = "Success" if validated_place_choice is not None else "NO_FINAL_CONTACT"
+                                    if validated_place_choice is not None:
+                                        prof["pre_place_waypoints"] = len(
+                                            list(validated_place_choice.get("q_pre_place_path") or [])
+                                        )
+                                        prof["place_waypoints"] = len(
+                                            list(validated_place_choice.get("q_place_path") or [])
+                                        )
                                 if validated_place_choice is None:
                                     print(
                                         f"[joint_search] rejected {candidate['label']}: "
@@ -14947,25 +23179,163 @@ def _evaluate_joint_grasp_place_chains(
                                 grasp_terminal_q,
                                 q_direct_place_path,
                             )
+                            q_place_path_values = [
+                                np.asarray(q, dtype=np.float32).reshape(-1)[:7]
+                                for q in (
+                                    list(validated_place_choice.get("q_place_path") or [])
+                                    if validated_place_choice is not None
+                                    else [np.asarray(q_direct_place_path[-1], dtype=np.float32).reshape(-1)[:7]]
+                                )
+                            ]
+                            fused_geometry_path = list(q_direct_place_path)
+                            if q_place_path_values:
+                                if fused_geometry_path and np.allclose(
+                                    fused_geometry_path[-1],
+                                    q_place_path_values[0],
+                                    atol=1e-4,
+                                    rtol=0.0,
+                                ):
+                                    fused_geometry_path.extend(q_place_path_values[1:])
+                                else:
+                                    fused_geometry_path.extend(q_place_path_values)
+                            with _profile_stage(
+                                args,
+                                "held_piece_geometry_path_validate",
+                                candidate_count=1,
+                                candidate_label=str(candidate.get("label", "")),
+                                path_waypoints=len(fused_geometry_path),
+                                source_name=str(source_name),
+                            ) as prof:
+                                held_geometry_ok = _validate_jimu_held_piece_geometry_path_if_needed(
+                                    demo,
+                                    args,
+                                    grasp_terminal_q,
+                                    fused_geometry_path,
+                                    label=f"joint_chain_{grasp_label}_{candidate['label']}",
+                                    T_tcp_obj_override=grasp_choice.get("T_tcp_obj"),
+                                )
+                                prof["success"] = bool(held_geometry_ok)
+                                prof["status"] = "Success" if held_geometry_ok else "HELD_GEOMETRY_OVERLAP"
+                            if not held_geometry_ok:
+                                if _is_jimu_triangle_source(args, source_name):
+                                    family_bucket = _jimu_triangle_chain_family_bucket(candidate)
+                                    triangle_held_sweep_reject_family_counts[family_bucket] += 1
+                                print(
+                                    f"[joint_search] rejected {candidate['label']}: "
+                                    "held Jimu geometry would overlap an already placed piece"
+                                )
+                                continue
+                            triangle_clearance_path = []
+                            triangle_clearance_meta = {}
+                            if _jimu_triangle_strict_post_place_clearance_enabled(args, source_name):
+                                clearance_place_choice = dict(validated_place_choice or candidate)
+                                if q_place_path_values:
+                                    clearance_place_choice["q_place_path"] = [
+                                        np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+                                        for q in q_place_path_values
+                                    ]
+                                clearance_label = f"joint_chain_{grasp_label}_{candidate['label']}"
+                                with _profile_stage(
+                                    args,
+                                    "triangle_clearance_precheck_total",
+                                    candidate_count=1,
+                                    candidate_label=str(candidate.get("label", "")),
+                                    place_waypoints=len(q_place_path_values),
+                                ) as prof:
+                                    clearance_ok, triangle_clearance_path, triangle_clearance_meta = (
+                                        _prevalidate_jimu_triangle_post_place_clearance_chain(
+                                            planner,
+                                            demo,
+                                            args,
+                                            clearance_place_choice,
+                                            q_place_path_values,
+                                            label=clearance_label,
+                                        )
+                                    )
+                                    prof["success"] = bool(clearance_ok)
+                                    prof["status"] = "Success" if clearance_ok else "NO_SAFE_EXIT"
+                                    prof["clearance_waypoints"] = len(triangle_clearance_path or [])
+                                    if isinstance(triangle_clearance_meta, dict):
+                                        prof["clearance_label"] = str(triangle_clearance_meta.get("label", ""))
+                                if not clearance_ok:
+                                    if _is_jimu_triangle_source(args, source_name):
+                                        family_bucket = _jimu_triangle_chain_family_bucket(candidate)
+                                        triangle_clearance_reject_family_counts[family_bucket] += 1
+                                    print(
+                                        f"[joint_search] rejected {candidate['label']}: "
+                                        "triangle release has no safe empty-gripper post-place exit"
+                                    )
+                                    continue
+                                candidate["q_post_place_clearance_path"] = [
+                                    np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+                                    for q in triangle_clearance_path
+                                ]
+                                candidate["triangle_post_place_clearance_meta"] = dict(triangle_clearance_meta)
+                                if validated_place_choice is not None:
+                                    validated_place_choice["q_post_place_clearance_path"] = [
+                                        np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+                                        for q in triangle_clearance_path
+                                    ]
+                                    validated_place_choice["triangle_post_place_clearance_meta"] = dict(
+                                        triangle_clearance_meta
+                                    )
                             total_score = float(grasp_choice["score"]) + float(candidate["score"]) + float(release_score)
                             chain = {
                                 "grasp_choice": grasp_choice,
                                 "pre_place_choice": candidate,
                                 "q_pre_place_path": q_direct_place_path,
-                                "q_place_path": [
-                                    np.asarray(q, dtype=np.float32).reshape(-1)[:7]
-                                    for q in (
-                                        list(validated_place_choice.get("q_place_path") or [])
-                                        if validated_place_choice is not None
-                                        else [np.asarray(q_direct_place_path[-1], dtype=np.float32).reshape(-1)[:7]]
-                                    )
-                                ],
+                                "q_place_path": q_place_path_values,
                                 "release_metrics": release_metrics,
                                 "release_score": float(release_score),
                                 "total_score": total_score,
                                 "direct_place_mode": True,
                                 "joint_search_validated_final_contact": bool(validated_place_choice is not None),
                             }
+                            if _is_jimu_triangle_source(args, source_name):
+                                family_bucket = _jimu_triangle_chain_family_bucket(candidate)
+                                chain["triangle_generation_index"] = len(chains)
+                                chain["triangle_place_family_bucket"] = family_bucket
+                                chain["triangle_fast_onepass_enabled"] = bool(
+                                    _jimu_triangle_fast_onepass_enabled(args, source_name)
+                                )
+                                chain["triangle_robust_v4_enabled"] = bool(
+                                    _jimu_triangle_robust_v4_enabled(args, source_name)
+                                )
+                                chain["triangle_held_sweep_family_reject_count"] = int(
+                                    triangle_held_sweep_reject_family_counts.get(family_bucket, 0)
+                                )
+                                chain["triangle_clearance_family_reject_count"] = int(
+                                    triangle_clearance_reject_family_counts.get(family_bucket, 0)
+                                )
+                                chain["triangle_robust_held_sweep_reject_penalty"] = float(
+                                    getattr(args, "jimu_triangle_robust_held_sweep_reject_penalty", 2.0) or 2.0
+                                )
+                                with _profile_stage(
+                                    args,
+                                    "triangle_chain_margin_metrics",
+                                    candidate_count=1,
+                                    candidate_label=str(candidate.get("label", "")),
+                                ) as prof:
+                                    chain["triangle_chain_margin_metrics"] = _jimu_triangle_chain_margin_metrics(chain)
+                                    prof["success"] = True
+                                    prof["status"] = "Success"
+                            if triangle_clearance_path:
+                                chain["q_post_place_clearance_path"] = [
+                                    np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+                                    for q in triangle_clearance_path
+                                ]
+                                chain["triangle_post_place_clearance_meta"] = dict(triangle_clearance_meta)
+                            if _is_jimu_triangle_source(args, source_name):
+                                with _profile_stage(
+                                    args,
+                                    "triangle_chain_margin_metrics",
+                                    candidate_count=1,
+                                    candidate_label=str(candidate.get("label", "")),
+                                    recompute=True,
+                                ) as prof:
+                                    chain["triangle_chain_margin_metrics"] = _jimu_triangle_chain_margin_metrics(chain)
+                                    prof["success"] = True
+                                    prof["status"] = "Success"
                             print(
                                 f"[joint_search] feasible transport-hover chain: grasp={grasp_label}, "
                                 f"hover={candidate['label']}, total_score={total_score:.3f}, "
@@ -14973,7 +23343,7 @@ def _evaluate_joint_grasp_place_chains(
                             )
                             chains.append(chain)
                             accepted_any = True
-                            if max_feasible_chains > 0 and len(chains) >= max_feasible_chains:
+                            if reached_complete_chain_limit():
                                 return True
                         return accepted_any
 
@@ -14982,7 +23352,21 @@ def _evaluate_joint_grasp_place_chains(
                     skip_direct_transport_batch = False
                     skip_direct_transport_reason = "SKIPPED_INVALID_START_WORLD_COLLISION"
                     pair_first_top_pair_pass = bool(pair_first_ik_only and pass_label in {"fast_ik", "fast_cache"})
-                    if pair_first_top_pair_pass:
+                    square_robust_direct_first = bool(
+                        pair_first_top_pair_pass
+                        and _jimu_square_wall_xy_robust_v1_enabled(args, source_name)
+                    )
+                    triangle_direct_first = bool(
+                        pair_first_top_pair_pass
+                        and _is_jimu_triangle_source(args, source_name)
+                        and bool(getattr(args, "jimu_triangle_pair_first_direct_transport_before_lift", False))
+                    )
+                    pair_first_lift_first = bool(
+                        pair_first_top_pair_pass
+                        and not square_robust_direct_first
+                        and not triangle_direct_first
+                    )
+                    if pair_first_lift_first:
                         # Pair-first mode has already proven q_grasp/q_hover/q_release by IK.
                         # Do the mandatory short grasp lift as a constrained straight segment
                         # first, then run exactly one transport MotionGen from the lifted state.
@@ -14992,10 +23376,20 @@ def _evaluate_joint_grasp_place_chains(
                             f"[joint_search] {grasp_label} {pass_label}: pair-first chain will "
                             "run constrained straight lift before the single transport MotionGen"
                         )
+                    elif square_robust_direct_first:
+                        print(
+                            f"[joint_search] {grasp_label} {pass_label}: square-robust pair-first chain "
+                            "will try ranked direct transport before generic lift recovery"
+                        )
+                    elif triangle_direct_first:
+                        print(
+                            f"[joint_search] {grasp_label} {pass_label}: triangle pair-first chain "
+                            "will try ranked direct transport before generic lift recovery"
+                        )
                     if (
                         bool(getattr(args, "curobo_attach_object", True))
                         and (pass_label == "fast_ik" or (source_name == "bi" and pass_label == "primary"))
-                        and not pair_first_top_pair_pass
+                        and not pair_first_lift_first
                     ):
                         skip_direct_transport_batch = _start_state_is_world_collision(
                             planner,
@@ -15093,7 +23487,7 @@ def _evaluate_joint_grasp_place_chains(
                                         f"accepted {source_name} vertical-long-axis fast-lane transport/final-contact chain"
                                     )
                     if accepted_chain_this_pass:
-                        if max_feasible_chains > 0 and len(chains) >= max_feasible_chains:
+                        if reached_complete_chain_limit():
                             break
                         continue
                     if pair_first_top_pair_pass:
@@ -15163,12 +23557,27 @@ def _evaluate_joint_grasp_place_chains(
                         )
                         direct_place_successes = []
                     if not direct_place_successes and not accepted_chain_this_pass:
-                        lift_m = float(max(getattr(args, "joint_search_start_collision_lift_m", 0.030), 0.0))
+                        default_lift_m = float(max(getattr(args, "joint_search_start_collision_lift_m", 0.030), 0.0))
+                        if _is_jimu_triangle_source(args, source_name):
+                            lift_distances = _unique_finite_float_list(
+                                getattr(args, "jimu_triangle_start_lift_distances_m", [default_lift_m, 0.080, 0.040]),
+                                min_value=0.0,
+                            ) or [default_lift_m]
+                        elif _jimu_square_wall_xy_robust_v1_enabled(args, source_name):
+                            lift_distances = _unique_finite_float_list(
+                                [0.040, 0.080, default_lift_m],
+                                min_value=0.0,
+                            ) or [default_lift_m]
+                        else:
+                            lift_distances = [default_lift_m]
                         lift_exclude_names = set(exclude_names or set())
                         lift_disabled_links = _post_grasp_lift_disabled_world_links(
                             planner,
                             direct_place_disabled_links,
                         )
+                        triangle_source_lift = bool(_is_jimu_triangle_source(args, source_name))
+                        if triangle_source_lift and not bool(getattr(args, "jimu_strict_attached_object_world_collision", False)):
+                            lift_disabled_links = sorted(set(lift_disabled_links or []) | {"attached_object"})
                         relief_name = _single_obstacle_start_collision_relief(
                             planner,
                             grasp_terminal_q,
@@ -15186,67 +23595,212 @@ def _evaluate_joint_grasp_place_chains(
                                     f"[joint_search] {grasp_label} {pass_label}: "
                                     f"straight-lift fallback will temporarily exclude start-collision obstacle {relief_name!r}"
                                 )
-                        lift_path_kind = "TCP-up straight lift"
-                        with _profile_stage(args, "joint_search_start_lift", candidate_count=1) as prof:
-                            lift_path = _plan_short_tcp_up_axis_lift_ik(
-                                planner,
-                                demo,
+                        lift_path = None
+                        lift_path_kind = "not attempted"
+                        lift_path_options: list[tuple[str, list[np.ndarray]]] = []
+                        square_robust_lift = bool(_jimu_square_wall_xy_robust_v1_enabled(args, source_name))
+                        square_clearance_directions = (
+                            _square_wall_robust_post_grasp_clearance_directions(
                                 args,
-                                grasp_terminal_q,
+                                source_name,
                                 grasp_choice,
-                                lift_m=lift_m,
-                                label=f"joint_start_tcp_up_lift_{safe_label}_{pass_label}",
-                                include_table=True,
-                                exclude_object_names=lift_exclude_names,
-                                disabled_world_collision_links=lift_disabled_links,
+                                direct_place_candidates,
                             )
+                            if square_robust_lift
+                            else []
+                        )
+                        max_lift_path_options = 3 if square_robust_lift else 1
+
+                        def _remember_lift_path(kind: str, path) -> bool:
+                            nonlocal lift_path, lift_path_kind
+                            if path is None:
+                                return False
+                            q_values = [np.asarray(q, dtype=np.float32).reshape(-1)[:7] for q in list(path or [])]
+                            if len(q_values) < 2:
+                                return False
+                            terminal = q_values[-1]
+                            for _, existing_path in lift_path_options:
+                                if existing_path and float(np.linalg.norm(existing_path[-1] - terminal)) <= 1e-4:
+                                    return len(lift_path_options) >= max_lift_path_options
+                            lift_path_options.append((str(kind), q_values))
                             if lift_path is None:
-                                lift_path_kind = "approach-line retreat"
+                                lift_path = q_values
+                                lift_path_kind = str(kind)
+                            return len(lift_path_options) >= max_lift_path_options
+
+                        with _profile_stage(args, "joint_search_start_lift", candidate_count=1) as prof:
+                            attempted_lifts = []
+                            triangle_side_retreat_first = bool(
+                                triangle_source_lift
+                                and _jimu_triangle_fast_onepass_enabled(args, source_name)
+                                and isinstance(grasp_choice, dict)
+                                and bool(grasp_choice.get("jimu_triangle_side_flat_grasp", False))
+                            )
+                            for lift_m in lift_distances:
+                                lift_m = float(max(lift_m, 0.0))
+                                attempted_lifts.append(lift_m)
+                                if square_robust_lift and square_clearance_directions:
+                                    for direction_label, direction_world in square_clearance_directions:
+                                        lift_path_kind = f"{lift_m:.3f}m {direction_label} retreat"
+                                        candidate_lift_path = _plan_short_world_direction_retreat_ik(
+                                            planner,
+                                            demo,
+                                            args,
+                                            grasp_terminal_q,
+                                            direction_world,
+                                            distance_m=lift_m,
+                                            label=(
+                                                f"joint_start_{direction_label}_{safe_label}_{pass_label}_"
+                                                f"{int(round(lift_m * 1000.0))}mm"
+                                            ),
+                                            include_table=True,
+                                            exclude_object_names=lift_exclude_names,
+                                            disabled_world_collision_links=lift_disabled_links,
+                                        )
+                                        if _remember_lift_path(lift_path_kind, candidate_lift_path):
+                                            break
+                                    if len(lift_path_options) >= max_lift_path_options:
+                                        break
+                                if triangle_side_retreat_first:
+                                    lift_path_kind = f"{lift_m:.3f}m approach-line retreat"
+                                    lift_path = _plan_short_grasp_approach_retreat_ik(
+                                        planner,
+                                        demo,
+                                        args,
+                                        grasp_terminal_q,
+                                        grasp_choice,
+                                        label=f"joint_start_retreat_{safe_label}_{pass_label}_{int(round(lift_m * 1000.0))}mm",
+                                        include_table=True,
+                                        exclude_object_names=lift_exclude_names,
+                                        disabled_world_collision_links=lift_disabled_links,
+                                    )
+                                    if _remember_lift_path(lift_path_kind, lift_path):
+                                        break
+                                lift_path_kind = f"{lift_m:.3f}m TCP-up straight lift"
+                                lift_path = _plan_short_tcp_up_axis_lift_ik(
+                                    planner,
+                                    demo,
+                                    args,
+                                    grasp_terminal_q,
+                                    grasp_choice,
+                                    lift_m=lift_m,
+                                    label=f"joint_start_tcp_up_lift_{safe_label}_{pass_label}_{int(round(lift_m * 1000.0))}mm",
+                                    include_table=True,
+                                    exclude_object_names=lift_exclude_names,
+                                    disabled_world_collision_links=lift_disabled_links,
+                                )
+                                if _remember_lift_path(lift_path_kind, lift_path):
+                                    break
+                                if triangle_source_lift:
+                                    lift_path_kind = f"{lift_m:.3f}m straight world-Z lift"
+                                    lift_path = _plan_short_world_z_lift_ik(
+                                        planner,
+                                        demo,
+                                        args,
+                                        grasp_terminal_q,
+                                        lift_m=lift_m,
+                                        label=f"joint_start_lift_{safe_label}_{pass_label}_{int(round(lift_m * 1000.0))}mm",
+                                        include_table=True,
+                                        exclude_object_names=lift_exclude_names,
+                                        disabled_world_collision_links=lift_disabled_links,
+                                    )
+                                    if _remember_lift_path(lift_path_kind, lift_path):
+                                        break
+                                lift_path_kind = f"{lift_m:.3f}m approach-line retreat"
                                 lift_path = _plan_short_grasp_approach_retreat_ik(
                                     planner,
                                     demo,
                                     args,
                                     grasp_terminal_q,
                                     grasp_choice,
-                                    label=f"joint_start_retreat_{safe_label}_{pass_label}",
+                                    label=f"joint_start_retreat_{safe_label}_{pass_label}_{int(round(lift_m * 1000.0))}mm",
                                     include_table=True,
                                     exclude_object_names=lift_exclude_names,
                                     disabled_world_collision_links=lift_disabled_links,
                                 )
-                            if lift_path is None:
-                                lift_path_kind = f"{lift_m:.3f}m straight world-Z lift"
-                                lift_path = _plan_short_world_z_lift_ik(
-                                    planner,
-                                    demo,
-                                    args,
-                                    grasp_terminal_q,
-                                    lift_m=lift_m,
-                                    label=f"joint_start_lift_{safe_label}_{pass_label}",
-                                    include_table=True,
-                                    exclude_object_names=lift_exclude_names,
-                                    disabled_world_collision_links=lift_disabled_links,
-                                )
+                                if _remember_lift_path(lift_path_kind, lift_path):
+                                    break
+                                if not triangle_source_lift:
+                                    lift_path_kind = f"{lift_m:.3f}m straight world-Z lift"
+                                    lift_path = _plan_short_world_z_lift_ik(
+                                        planner,
+                                        demo,
+                                        args,
+                                        grasp_terminal_q,
+                                        lift_m=lift_m,
+                                        label=f"joint_start_lift_{safe_label}_{pass_label}_{int(round(lift_m * 1000.0))}mm",
+                                        include_table=True,
+                                        exclude_object_names=lift_exclude_names,
+                                        disabled_world_collision_links=lift_disabled_links,
+                                    )
+                                    if _remember_lift_path(lift_path_kind, lift_path):
+                                        break
                             prof["success"] = lift_path is not None
                             prof["status"] = "Success" if lift_path is not None else "PLAN_FAIL"
                             prof["lift_kind"] = lift_path_kind
                             prof["path_waypoints"] = len(lift_path or [])
+                            prof["attempted_lift_distances_m"] = [float(v) for v in attempted_lifts]
+                            prof["triangle_attached_payload_contact_relaxed"] = bool(triangle_source_lift)
+                            prof["square_robust_lift_option_count"] = int(len(lift_path_options))
+                            if square_clearance_directions:
+                                prof["square_robust_clearance_directions"] = [
+                                    str(label) for label, _ in square_clearance_directions
+                                ]
+                        if (
+                            lift_path is not None
+                            and triangle_source_lift
+                            and not _validate_jimu_held_piece_geometry_path_if_needed(
+                                demo,
+                                args,
+                                grasp_terminal_q,
+                                lift_path,
+                                label=f"triangle_start_lift_{grasp_label}_{pass_label}",
+                                T_tcp_obj_override=grasp_choice.get("T_tcp_obj"),
+                            )
+                        ):
+                            print(
+                                f"[joint_search] rejected triangle start lift for {grasp_label} ({pass_label}): "
+                                "held Jimu geometry would overlap an already placed piece"
+                            )
+                            lift_path = None
+                            lift_path_kind = f"{lift_path_kind} rejected by held-piece geometry sweep"
                         if lift_path is None and skip_direct_transport_batch:
-                            if pair_first_top_pair_pass:
+                            square_robust_contact_state_retry = (
+                                False
+                                and _jimu_square_wall_xy_robust_v1_enabled(args, source_name)
+                            )
+                            if pair_first_lift_first and not square_robust_contact_state_retry:
                                 print(
                                     f"[joint_search] {grasp_label} {pass_label}: pair-first straight lift failed; "
                                     "not running skipped direct transport fallback"
                                 )
+                            elif _jimu_square_wall_xy_robust_v1_enabled(args, source_name):
+                                print(
+                                    f"[joint_search] {grasp_label} {pass_label}: square-robust direct transport was "
+                                    f"skipped because {skip_direct_transport_reason}; lift recovery also failed, "
+                                    "so this ranked chain is rejected without contact-state retry"
+                                )
                             else:
                                 print(
                                     f"[joint_search] {grasp_label} {pass_label}: straight lift failed after "
-                                    "start-collision skip; running the skipped direct transport batch as fallback"
+                                    "start-collision skip; running the skipped direct transport batch "
+                                    + (
+                                        "as square-robust contact-state retry"
+                                        if square_robust_contact_state_retry
+                                        else "as fallback"
+                                    )
                                 )
-                                _bump_profile_counter("fallback_count")
+                                if not square_robust_contact_state_retry:
+                                    _bump_profile_counter("fallback_count")
                                 with _profile_stage(
                                     args,
                                     "joint_search_transport_hover",
                                     candidate_count=len(direct_pair_candidates),
-                                    status="fallback_after_lift_fail",
+                                    status=(
+                                        "square_robust_contact_state_retry_after_lift_fail"
+                                        if square_robust_contact_state_retry
+                                        else "fallback_after_lift_fail"
+                                    ),
                                     max_attempts=int(getattr(args, "curobo_max_attempts", 2) if pass_max_attempts is None else pass_max_attempts),
                                     num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if pass_num_ik_seeds is None else pass_num_ik_seeds),
                                     num_trajopt_seeds=int(
@@ -15338,22 +23892,33 @@ def _evaluate_joint_grasp_place_chains(
                                         prof["success"] = lift_path is not None
                                         prof["status"] = "Success" if lift_path is not None else "PLAN_FAIL_RETRY_AFTER_DIRECT_FALLBACK"
                                         prof["path_waypoints"] = len(lift_path or [])
-                        if lift_path is not None and len(lift_path) >= 2:
-                            lifted_start_q = np.asarray(lift_path[-1], dtype=np.float32).reshape(-1)[:7]
+                        lift_options_to_try = list(lift_path_options)
+                        if not lift_options_to_try and lift_path is not None and len(lift_path) >= 2:
+                            lift_options_to_try = [
+                                (
+                                    str(lift_path_kind),
+                                    [np.asarray(q, dtype=np.float32).reshape(-1)[:7] for q in list(lift_path)],
+                                )
+                            ]
+                        if lift_options_to_try:
                             lifted_pair_candidates = []
-                            for candidate in direct_place_candidates:
-                                pair_item = dict(candidate)
-                                pair_item["start_q"] = lifted_start_q
-                                pair_item["grasp_choice"] = grasp_choice
-                                pair_item["pre_transport_lift_path"] = [
-                                    np.asarray(q, dtype=np.float32).reshape(-1)[:7] for q in lift_path
-                                ]
-                                pair_item["pre_transport_lift_kind"] = str(lift_path_kind)
-                                lifted_pair_candidates.append(pair_item)
+                            for option_kind, option_path in lift_options_to_try:
+                                if option_path is None or len(option_path) < 2:
+                                    continue
+                                lifted_start_q = np.asarray(option_path[-1], dtype=np.float32).reshape(-1)[:7]
+                                for candidate in direct_place_candidates:
+                                    pair_item = dict(candidate)
+                                    pair_item["start_q"] = lifted_start_q
+                                    pair_item["grasp_choice"] = grasp_choice
+                                    pair_item["pre_transport_lift_path"] = [
+                                        np.asarray(q, dtype=np.float32).reshape(-1)[:7] for q in option_path
+                                    ]
+                                    pair_item["pre_transport_lift_kind"] = str(option_kind)
+                                    lifted_pair_candidates.append(pair_item)
                             print(
                                 (
                                     f"[jimu-batch-fast] planning transport-hover from post-grasp clearance "
-                                    f"after {lift_path_kind} for {grasp_label} ({pass_label})"
+                                    f"with {len(lift_options_to_try)} option(s) for {grasp_label} ({pass_label})"
                                     if jimu_batch_fast
                                     else f"[joint_search] retrying transport-hover after {lift_path_kind} "
                                     f"for {grasp_label} ({pass_label})"
@@ -15378,6 +23943,15 @@ def _evaluate_joint_grasp_place_chains(
                                         )
                             for lifted_pass_label, lifted_eval_candidates in lifted_candidate_passes:
                                 lifted_max_winners = transport_max_winners
+                                lifted_timeout = pass_timeout
+                                lifted_max_attempts = pass_max_attempts
+                                lifted_num_ik_seeds = pass_num_ik_seeds
+                                lifted_num_trajopt_seeds = pass_num_trajopt_seeds
+                                if square_robust_lift and len(lift_options_to_try) > 3:
+                                    lifted_timeout = max(float(lifted_timeout or 0.0), 8.0)
+                                    lifted_max_attempts = max(int(lifted_max_attempts or 0), 4)
+                                    lifted_num_ik_seeds = max(int(lifted_num_ik_seeds or 0), 128)
+                                    lifted_num_trajopt_seeds = max(int(lifted_num_trajopt_seeds or 0), 4)
                                 if validate_final_contact_in_joint_search:
                                     # Only collect as many transport winners as we are willing to
                                     # validate with expensive sequential final-contact MotionGen.
@@ -15390,12 +23964,12 @@ def _evaluate_joint_grasp_place_chains(
                                     "joint_search_transport_hover",
                                     candidate_count=len(lifted_eval_candidates),
                                     status=lifted_pass_label,
-                                    max_attempts=int(getattr(args, "curobo_max_attempts", 2) if pass_max_attempts is None else pass_max_attempts),
-                                    num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if pass_num_ik_seeds is None else pass_num_ik_seeds),
+                                    max_attempts=int(getattr(args, "curobo_max_attempts", 2) if lifted_max_attempts is None else lifted_max_attempts),
+                                    num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if lifted_num_ik_seeds is None else lifted_num_ik_seeds),
                                     num_trajopt_seeds=int(
                                         getattr(args, "curobo_num_trajopt_seeds", 1)
-                                        if pass_num_trajopt_seeds is None
-                                        else pass_num_trajopt_seeds
+                                        if lifted_num_trajopt_seeds is None
+                                        else lifted_num_trajopt_seeds
                                     ),
                                     enable_graph=bool(getattr(args, "curobo_enable_graph", False) if pass_enable_graph is None else pass_enable_graph),
                                 ) as prof:
@@ -15412,10 +23986,10 @@ def _evaluate_joint_grasp_place_chains(
                                         lifted_eval_candidates,
                                         label=f"joint_transport_hover_pairs_{safe_label}_{pass_label}_{lifted_pass_label}",
                                         use_attach=True,
-                                        timeout=pass_timeout,
-                                        max_attempts=pass_max_attempts,
-                                        num_ik_seeds=pass_num_ik_seeds,
-                                        num_trajopt_seeds=pass_num_trajopt_seeds,
+                                        timeout=lifted_timeout,
+                                        max_attempts=lifted_max_attempts,
+                                        num_ik_seeds=lifted_num_ik_seeds,
+                                        num_trajopt_seeds=lifted_num_trajopt_seeds,
                                         num_graph_seeds=pass_num_graph_seeds,
                                         enable_graph=pass_enable_graph,
                                         max_winners=lifted_max_winners,
@@ -15439,9 +24013,7 @@ def _evaluate_joint_grasp_place_chains(
                                             or accepted_chain_this_pass
                                         )
                                         direct_place_successes = []
-                                        if accepted_chain_this_pass or (
-                                            max_feasible_chains > 0 and len(chains) >= max_feasible_chains
-                                        ):
+                                        if accepted_chain_this_pass or reached_complete_chain_limit():
                                             break
                                         continue
                                     break
@@ -15450,9 +24022,9 @@ def _evaluate_joint_grasp_place_chains(
                             _accept_direct_place_successes(direct_place_successes)
                             or accepted_chain_this_pass
                         )
-                    if max_feasible_chains > 0 and len(chains) >= max_feasible_chains:
+                    if reached_complete_chain_limit():
                         break
-                if max_feasible_chains > 0 and len(chains) >= max_feasible_chains:
+                if reached_complete_chain_limit():
                     break
             finally:
                 if getattr(planner, "attached_object_active", False):
@@ -15462,6 +24034,17 @@ def _evaluate_joint_grasp_place_chains(
                     _set_active_object_pose_quiet(demo, saved_obj_pose[0], saved_obj_pose[1])
         if not chains:
             print("[joint_search] no transport-hover chain stayed feasible")
+            if triangle_chain_contact_reject_reasons:
+                print(
+                    "[triangle_grasp_contact_metric] joint_search rejected triangle grasp candidates: "
+                    f"{dict(triangle_chain_contact_reject_reasons)}"
+                )
+            if triangle_held_sweep_reject_family_counts or triangle_clearance_reject_family_counts:
+                print(
+                    "[triangle-robust] chain reject families: "
+                    f"held_sweep={dict(triangle_held_sweep_reject_family_counts)}, "
+                    f"clearance={dict(triangle_clearance_reject_family_counts)}"
+                )
     finally:
         if getattr(planner, "attached_object_active", False):
             planner.detach_object_from_robot()
@@ -15471,7 +24054,38 @@ def _evaluate_joint_grasp_place_chains(
         targeted.base.sync_demo_arm_qpos(demo, saved_q)
 
     if not chains:
+        if _jimu_square_wall_xy_robust_v1_enabled(args, source_name):
+            _record_profile(
+                args,
+                "square_wall_xy_robust_v1_selected",
+                success=False,
+                status="MOTIONGEN_CHAIN_SELECTION_FAILURE",
+                square_wall_xy_robust_v1_enabled=True,
+                complete_chain_count=0,
+                full_chain_count=0,
+                low_redundancy=True,
+                motiongen_status_counts=dict(getattr(planner, "_jimu_motiongen_status_counts", {}) or {}),
+                failure_reason_counts=dict(getattr(planner, "_jimu_motiongen_failure_status_counts", {}) or {}),
+                selected_chain_family="square_wall_grid_relation",
+                feasibility_class="MOTIONGEN_CHAIN_SELECTION_FAILURE",
+            )
         return []
+
+    if _is_jimu_triangle_source(args, source_name):
+        _record_profile(
+            args,
+            "triangle_joint_chain_robust_summary",
+            success=True,
+            status="Success",
+            complete_chain_count=len(chains),
+            low_redundancy=_jimu_triangle_chain_low_redundancy(args, source_name, len(chains)),
+            triangle_robust_v4_enabled=bool(_jimu_triangle_robust_v4_enabled(args, source_name)),
+            triangle_base_complete_chain_limit=int(triangle_base_complete_chain_limit or 0),
+            triangle_adaptive_complete_chain_cap=int(triangle_adaptive_complete_chain_cap or 0),
+            triangle_effective_complete_chain_limit=int(triangle_effective_complete_chain_limit()),
+            triangle_held_sweep_reject_family_counts=dict(triangle_held_sweep_reject_family_counts),
+            triangle_clearance_reject_family_counts=dict(triangle_clearance_reject_family_counts),
+        )
 
     demo._last_joint_chain_failed_pose = None
     demo._last_joint_chain_failed_label = None
@@ -15479,7 +24093,50 @@ def _evaluate_joint_grasp_place_chains(
     demo._last_joint_chain_failed_start_q = None
     chains.sort(key=_joint_chain_sort_key)
     best = chains[0]
-    if _jimu_curobo_batch_fast_profile(args) and _is_jimu_wall_source_name(source_name):
+    if _is_jimu_triangle_source(args, source_name):
+        ranked_summary = [
+            {
+                "family": str(item.get("triangle_place_family_bucket", _jimu_triangle_chain_family_bucket(item.get("pre_place_choice") or {}))),
+                "generation_index": int(item.get("triangle_generation_index", 0) or 0),
+                "grasp": str((item.get("grasp_choice") or {}).get("label", "")),
+                "pre_place": str((item.get("pre_place_choice") or {}).get("label", "")),
+                "score": round(float(item.get("total_score", 0.0) or 0.0), 3),
+                "contact_half_width_mm": round(_jimu_triangle_chain_contact_half_width_mm(item), 2),
+                "margins": item.get("triangle_chain_margin_metrics", {}),
+                "final_contact_waypoints": len(list(item.get("q_place_path") or [])),
+                "clearance_waypoints": len(list(item.get("q_post_place_clearance_path") or [])),
+                "held_sweep_rejects": int(item.get("triangle_held_sweep_family_reject_count", 0) or 0),
+                "clearance_rejects": int(item.get("triangle_clearance_family_reject_count", 0) or 0),
+            }
+            for item in chains[: min(len(chains), 8)]
+        ]
+        _record_profile(
+            args,
+            "triangle_joint_chain_v4_selected",
+            success=True,
+            status="Success",
+            complete_chain_count=len(chains),
+            low_redundancy=_jimu_triangle_chain_low_redundancy(args, source_name, len(chains)),
+            selected_family=str(ranked_summary[0]["family"] if ranked_summary else ""),
+            selected_grasp=str((best.get("grasp_choice") or {}).get("label", "")),
+            selected_pre_place=str((best.get("pre_place_choice") or {}).get("label", "")),
+            selected_chain_margin_metrics=best.get("triangle_chain_margin_metrics", {}),
+            top_chains=ranked_summary,
+            triangle_held_sweep_reject_family_counts=dict(triangle_held_sweep_reject_family_counts),
+            triangle_clearance_reject_family_counts=dict(triangle_clearance_reject_family_counts),
+        )
+        print(
+            f"[triangle-robust] complete_chain_count={len(chains)}, "
+            f"selected_family={ranked_summary[0]['family'] if ranked_summary else ''}, "
+            f"selected_grasp={best['grasp_choice']['label']}, "
+            f"selected_pre_place={best['pre_place_choice']['label']}, "
+            f"top_chains={ranked_summary}"
+        )
+    if (
+        _jimu_curobo_batch_fast_profile(args)
+        and _is_jimu_wall_source_name(source_name)
+        and not _is_jimu_triangle_source(args, source_name)
+    ):
         ranked_summary = [
             (
                 str((item.get("grasp_choice") or {}).get("label", "")),
@@ -15495,6 +24152,24 @@ def _evaluate_joint_grasp_place_chains(
             f"selected_score={float(best['total_score']):.3f}, "
             f"top_chains={ranked_summary}"
         )
+        if _jimu_square_wall_xy_robust_v1_enabled(args, source_name):
+            _record_profile(
+                args,
+                "square_wall_xy_robust_v1_selected",
+                success=True,
+                status="Success",
+                square_wall_xy_robust_v1_enabled=True,
+                complete_chain_count=len(chains),
+                full_chain_count=len(chains),
+                low_redundancy=bool(len(chains) < 2),
+                motiongen_attempt_count=len(chains),
+                selected_chain_family="square_wall_grid_relation",
+                selected_grasp=str(best["grasp_choice"]["label"]),
+                selected_pre_place=str(best["pre_place_choice"]["label"]),
+                selected_score=float(best["total_score"]),
+                feasibility_class="STRICT_CHAIN_AVAILABLE",
+                top_chains=ranked_summary,
+            )
     print(
         f"[joint_search] selected chain: grasp={best['grasp_choice']['label']}, "
         f"pre_place={best['pre_place_choice']['label']}, total_score={best['total_score']:.3f}"
@@ -15716,25 +24391,37 @@ def run_targeted_place_episode_curobo_direct(
             )
             prefetched_plan = None
     if prefetched_plan is None:
-        preselected_grasp = _fast_chain_preselect_grasp_place_pair(
-            planner,
-            demo,
-            bridge_mod,
+        with _profile_stage(
             args,
-            scene_capture_cache,
-            place_state_cache,
-            rule,
-            initial_grasp_candidates,
-            grasp_start_q,
-            disabled_world_collision_links=direct_grasp_disabled_links,
-        )
+            "fast_chain_preselect_grasp_place_pair_total",
+            candidate_count=len(initial_grasp_candidates or []),
+            source_name=str(source_name),
+        ) as prof:
+            preselected_grasp = _fast_chain_preselect_grasp_place_pair(
+                planner,
+                demo,
+                bridge_mod,
+                args,
+                scene_capture_cache,
+                place_state_cache,
+                rule,
+                initial_grasp_candidates,
+                grasp_start_q,
+                disabled_world_collision_links=direct_grasp_disabled_links,
+            )
+            prof["success"] = preselected_grasp is not None
+            prof["status"] = "Success" if preselected_grasp is not None else "NO_PRESELECTED_PAIR"
+            if isinstance(preselected_grasp, dict):
+                prof["selected_grasp_label"] = str(preselected_grasp.get("label", ""))
+                prof["selected_pair_count"] = len(preselected_grasp.get("_winner_chain_top_pair_grasps") or [preselected_grasp])
     if (
         rule is not None
         and bool(getattr(args, "fast_chain_screening", False))
         and preselected_grasp is None
         and prefetched_plan is None
     ):
-        if not _fast_chain_allow_legacy_fallback(args):
+        triangle_fast_candidate_stage = _jimu_triangle_fast_onepass_enabled(args, source_name)
+        if not _fast_chain_allow_legacy_fallback(args) and not triangle_fast_candidate_stage:
             print(
                 "[winner_chain] pair-first IK preselect found no complete grasp/place pair; "
                 "legacy candidate-stage grasp MotionGen fallback is disabled"
@@ -15744,11 +24431,25 @@ def run_targeted_place_episode_curobo_direct(
             max(2, expanded_direct_grasp_max_winners, requested_direct_grasp_max_winners),
             len(all_grasp_candidates_for_fallback),
         )
+        if triangle_fast_candidate_stage:
+            fallback_winners = min(
+                max(1, int(getattr(args, "jimu_triangle_fast_max_motiongen_chains", 4) or 4)),
+                len(all_grasp_candidates_for_fallback),
+            )
         print(
             "[winner_chain] pair-first IK preselect found no complete grasp/place pair; "
-            f"falling back to expanded candidate-stage MotionGen winners={fallback_winners}"
+            f"using bounded candidate-stage MotionGen winners={fallback_winners}"
         )
         initial_grasp_candidates = list(all_grasp_candidates_for_fallback)
+        if triangle_fast_candidate_stage:
+            grasp_cap = max(1, int(getattr(args, "jimu_triangle_target_paired_candidate_limit", 96) or 96))
+            before_grasp_cap = len(initial_grasp_candidates)
+            initial_grasp_candidates = initial_grasp_candidates[:grasp_cap]
+            if before_grasp_cap > len(initial_grasp_candidates):
+                print(
+                    "[winner_chain] triangle fast candidate-stage grasp cap "
+                    f"{before_grasp_cap}->{len(initial_grasp_candidates)}"
+                )
         direct_grasp_max_winners = int(fallback_winners)
         targeted.base.sync_demo_arm_qpos(demo, grasp_start_q)
     if preselected_grasp is not None:
@@ -15782,17 +24483,27 @@ def run_targeted_place_episode_curobo_direct(
             print("[FAIL] IK-preselected grasp list missing q_pregrasp/q_grasp; legacy pregrasp planner is disabled")
             return False
     if not two_step_pregrasp_successes:
-        two_step_pregrasp_successes = _evaluate_two_step_grasp_candidates(
-            planner,
-            demo,
+        with _profile_stage(
             args,
-            grasp_start_q,
-            initial_grasp_candidates,
+            "evaluate_two_step_grasp_candidates_total",
+            candidate_count=len(initial_grasp_candidates or []),
             label="two_step_grasp",
-            max_winners=direct_grasp_max_winners,
-            include_active_object=True,
-            disabled_world_collision_links=direct_grasp_disabled_links,
-        )
+            max_winners=int(direct_grasp_max_winners or 0),
+        ) as prof:
+            two_step_pregrasp_successes = _evaluate_two_step_grasp_candidates(
+                planner,
+                demo,
+                args,
+                grasp_start_q,
+                initial_grasp_candidates,
+                label="two_step_grasp",
+                max_winners=direct_grasp_max_winners,
+                include_active_object=True,
+                disabled_world_collision_links=direct_grasp_disabled_links,
+            )
+            prof["winner_count"] = len(two_step_pregrasp_successes or [])
+            prof["success"] = bool(two_step_pregrasp_successes)
+            prof["status"] = "Success" if two_step_pregrasp_successes else "NO_WINNERS"
     if two_step_pregrasp_successes:
         two_step_pregrasp_lookup = {
             str(item.get("label", "")): item for item in list(two_step_pregrasp_successes or [])
@@ -15812,17 +24523,27 @@ def run_targeted_place_episode_curobo_direct(
             f"falling back to expanded grasp goalset winners={fallback_winners}"
         )
         targeted.base.sync_demo_arm_qpos(demo, grasp_start_q)
-        two_step_pregrasp_successes = _evaluate_two_step_grasp_candidates(
-            planner,
-            demo,
+        with _profile_stage(
             args,
-            grasp_start_q,
-            all_grasp_candidates_for_fallback,
+            "evaluate_two_step_grasp_candidates_total",
+            candidate_count=len(all_grasp_candidates_for_fallback or []),
             label="two_step_grasp_preselect_fallback",
-            max_winners=fallback_winners,
-            include_active_object=True,
-            disabled_world_collision_links=direct_grasp_disabled_links,
-        )
+            max_winners=int(fallback_winners or 0),
+        ) as prof:
+            two_step_pregrasp_successes = _evaluate_two_step_grasp_candidates(
+                planner,
+                demo,
+                args,
+                grasp_start_q,
+                all_grasp_candidates_for_fallback,
+                label="two_step_grasp_preselect_fallback",
+                max_winners=fallback_winners,
+                include_active_object=True,
+                disabled_world_collision_links=direct_grasp_disabled_links,
+            )
+            prof["winner_count"] = len(two_step_pregrasp_successes or [])
+            prof["success"] = bool(two_step_pregrasp_successes)
+            prof["status"] = "Success" if two_step_pregrasp_successes else "NO_WINNERS"
         two_step_pregrasp_lookup = {
             str(item.get("label", "")): item for item in list(two_step_pregrasp_successes or [])
         }
@@ -15871,16 +24592,25 @@ def run_targeted_place_episode_curobo_direct(
             "live transport MotionGen is skipped unless later start-state validation rejects reuse"
         )
     elif rule is not None:
-        joint_chains = _evaluate_joint_grasp_place_chains(
-            planner,
-            demo,
-            bridge_mod,
+        with _profile_stage(
             args,
-            scene_capture_cache,
-            place_state_cache,
-            rule,
-            grasp_successes,
-        )
+            "evaluate_joint_grasp_place_chains_total",
+            candidate_count=len(grasp_successes or []),
+            source_name=str(source_name),
+        ) as prof:
+            joint_chains = _evaluate_joint_grasp_place_chains(
+                planner,
+                demo,
+                bridge_mod,
+                args,
+                scene_capture_cache,
+                place_state_cache,
+                rule,
+                grasp_successes,
+            )
+            prof["winner_count"] = len(joint_chains or [])
+            prof["success"] = bool(joint_chains)
+            prof["status"] = "Success" if joint_chains else "NO_CHAIN"
         pair_first_chain_attempt = any(bool(item.get("pair_first_ik_only", False)) for item in grasp_successes)
         if not joint_chains:
             fallback_grasp_successes = []
@@ -16162,6 +24892,33 @@ def run_targeted_place_episode_curobo_direct(
             prof["status"] = "DRY_RUN"
         _mark_object_grasped()
 
+    if (
+        bool(getattr(args, "jimu_triangle_grasp_contact_gate", True))
+        and _is_jimu_triangle_source(args, source_name)
+    ):
+        try:
+            post_close_dims = targeted.base.get_asset_box_size(args.sim_asset_file, args.sim_asset_scale)
+        except Exception:
+            post_close_dims = None
+        post_close_q = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7]
+        post_close_ok, post_close_metric = _jimu_triangle_grasp_contact_passes(
+            demo,
+            args,
+            post_close_q,
+            source_name,
+            grasp_choice,
+            object_dims=post_close_dims,
+            context="post_gripper_close",
+            prefer_actual_closed_pads=True,
+            print_on_pass=True,
+        )
+        if not post_close_ok:
+            print(
+                "[triangle_grasp_contact_metric][FAIL] post-close triangle grasp is offset; "
+                "not treating this as a valid grasp"
+            )
+            return False
+
     _stabilize_post_grasp_attached_state(demo, args, grasp_choice)
     attach_relation_delta_m = getattr(demo, "_transport_attach_relation_delta_m", None)
     attach_relation_delta_deg = getattr(demo, "_transport_attach_relation_delta_deg", None)
@@ -16423,6 +25180,15 @@ def run_targeted_place_episode_curobo_direct(
                 reused_choice["score"] = float(score) + float(_candidate_selection_penalty(reused_choice, args))
                 reused_choice["start_q"] = place_start_q.copy()
                 reused_choice["reused_joint_search_chain"] = True
+                if selected_joint_chain.get("q_post_place_clearance_path"):
+                    reused_choice["q_post_place_clearance_path"] = [
+                        np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+                        for q in list(selected_joint_chain.get("q_post_place_clearance_path") or [])
+                    ]
+                if selected_joint_chain.get("triangle_post_place_clearance_meta"):
+                    reused_choice["triangle_post_place_clearance_meta"] = dict(
+                        selected_joint_chain.get("triangle_post_place_clearance_meta") or {}
+                    )
                 transport_successes = [reused_choice]
                 validated_q_place_path = [
                     np.asarray(q, dtype=np.float32).reshape(-1)[:7]
@@ -16444,6 +25210,15 @@ def run_targeted_place_episode_curobo_direct(
                     joint_search_validated_place_choice["final_contact_policy"] = "joint_search_validated_reuse"
                     joint_search_validated_place_choice["metrics"] = combined_metrics
                     joint_search_validated_place_choice["score"] = float(combined_score)
+                    if selected_joint_chain.get("q_post_place_clearance_path"):
+                        joint_search_validated_place_choice["q_post_place_clearance_path"] = [
+                            np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+                            for q in list(selected_joint_chain.get("q_post_place_clearance_path") or [])
+                        ]
+                    if selected_joint_chain.get("triangle_post_place_clearance_meta"):
+                        joint_search_validated_place_choice["triangle_post_place_clearance_meta"] = dict(
+                            selected_joint_chain.get("triangle_post_place_clearance_meta") or {}
+                        )
                     print(
                         "[place] reusing joint_search-validated final contact path "
                         f"(place_waypoints={len(validated_q_place_path)}, total_waypoints={len(combined_path)})"
@@ -16941,16 +25716,26 @@ def run_targeted_place_episode_curobo_direct(
             targeted._set_scene_obstacle_planner_box_scale(demo, place_choice["target_name"], 1.0)
         return False
 
-    if targeted.base.force_active_object_to_attached_pose(demo):
+    with _profile_stage(args, "force_active_object_to_attached_pose") as prof:
+        force_ok = bool(targeted.base.force_active_object_to_attached_pose(demo))
+        prof["success"] = force_ok
+        prof["status"] = "Success" if force_ok else "NO_ATTACHED_TCP_TRANSFORM"
+    if force_ok:
         print("[direct_pre_place] synchronized active object to attached release pose before opening gripper")
     else:
         print("[direct_pre_place] release-pose active object sync skipped; no attached TCP transform available")
     pre_release_snap = getattr(targeted.base, "jimu_pre_release_visual_snap_if_valid", None)
     if callable(pre_release_snap):
-        try:
-            pre_release_snap(demo, args, place_choice)
-        except Exception as exc:
-            print(f"[jimu-pre-release-snap] warning: pre-release visual snap failed: {type(exc).__name__}: {exc}")
+        with _profile_stage(args, "jimu_pre_release_visual_snap") as prof:
+            try:
+                snap_ok = bool(pre_release_snap(demo, args, place_choice))
+                prof["success"] = snap_ok
+                prof["status"] = "Success" if snap_ok else "SKIPPED"
+            except Exception as exc:
+                prof["success"] = False
+                prof["status"] = type(exc).__name__
+                prof["error"] = str(exc)
+                print(f"[jimu-pre-release-snap] warning: pre-release visual snap failed: {type(exc).__name__}: {exc}")
 
     print("\n[open gripper at place]")
     if not targeted.base.confirm_simple_action("open the real gripper at the targeted place", args, bridge_mod=bridge_mod, env=demo.env, repeats=6):
@@ -17004,6 +25789,7 @@ def run_targeted_place_episode_curobo_direct(
     targeted.base.update_attached_box_visual(demo, visible=False)
     place_mode_name = str(place_choice.get("place_mode", "drop_place"))
     settled_before_clearance = False
+    triangle_strict_clearance = _jimu_triangle_strict_post_place_clearance_enabled(args, source_name)
     if place_mode_name == "insert_place" or bool(getattr(args, "jimu_disable_gravity", False)):
         # Cache the intended released pose before moving the empty gripper away.
         # For Jimu vertical tiles this prevents the thin plate from being knocked
@@ -17038,12 +25824,14 @@ def run_targeted_place_episode_curobo_direct(
         num_trajopt_seeds=int(getattr(args, "curobo_num_trajopt_seeds", 1)),
         enable_graph=bool(getattr(args, "curobo_enable_graph", False)),
     ) as prof:
-        if skip_clearance_requested and not force_clearance_after_insert:
+        if skip_clearance_requested and not force_clearance_after_insert and not triangle_strict_clearance:
             print("[place] skipped post_place_clearance by request")
             prof["success"] = True
             prof["status"] = "SKIPPED_BY_REQUEST"
             prof["path_waypoints"] = 0
         else:
+            if skip_clearance_requested and not force_clearance_after_insert and triangle_strict_clearance:
+                print("[triangle-clearance] strict triangle clearance overrides skip_post_place_clearance")
             current_q = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7]
             current_pose = demo.tcp.pose
             clearance_delta_m = float(np.linalg.norm(_get_pose_position(clearance_pose) - _get_pose_position(current_pose)))
@@ -17059,8 +25847,74 @@ def run_targeted_place_episode_curobo_direct(
             reverse_place_path = [
                 np.asarray(q, dtype=np.float32).reshape(-1)[:7]
                 for q in list(place_choice.get("q_place_path") or [])
-            ] if place_mode_name != "insert_place" and not horizontal_final_contact else []
-            if clearance_delta_m <= 1e-5 and clearance_rot_delta_deg <= 0.05:
+            ] if place_mode_name != "insert_place" and (triangle_strict_clearance or not horizontal_final_contact) else []
+            if triangle_strict_clearance:
+                clearance_meta = {}
+                cached_clearance_path = [
+                    np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy()
+                    for q in list(place_choice.get("q_post_place_clearance_path") or [])
+                    if _q7_or_none(q) is not None
+                ]
+                if cached_clearance_path:
+                    reuse_tol = float(max(getattr(args, "joint_search_reuse_start_q_tolerance", 0.03), 0.0))
+                    start_delta = float(np.max(np.abs(current_q - cached_clearance_path[0])))
+                    if start_delta <= reuse_tol:
+                        cached_clearance_path[0] = current_q.copy()
+                        cached_diag = _diagnose_dense_joint_path_collision(
+                            demo,
+                            current_q,
+                            cached_clearance_path,
+                            use_attach=False,
+                            max_delta=0.015,
+                        )
+                        if bool(cached_diag.get("success", False)):
+                            q_clearance_path = cached_clearance_path
+                            clearance_meta = dict(place_choice.get("triangle_post_place_clearance_meta") or {})
+                            clearance_meta.setdefault("status", "Success")
+                            clearance_meta.setdefault("family", "joint_search_prevalidated")
+                            clearance_meta.setdefault("label", "joint_search_prevalidated")
+                            clearance_meta.setdefault("candidate_count", 1)
+                            clearance_meta.setdefault("failure_reasons", {})
+                            print(
+                                "[triangle-clearance] reusing joint_search prevalidated empty-gripper "
+                                f"clearance path ({len(q_clearance_path)} waypoint(s), start_delta={start_delta:.4f})"
+                            )
+                        else:
+                            _print_dense_collision_diagnosis(
+                                "triangle_post_place_clearance_cached_prevalidated",
+                                cached_diag,
+                            )
+                            print(
+                                "[triangle-clearance] cached joint_search clearance path is no longer safe; "
+                                "replanning from the release state"
+                            )
+                    else:
+                        print(
+                            "[triangle-clearance] cached joint_search clearance path start q mismatch; "
+                            f"start_delta={start_delta:.4f} > tol={reuse_tol:.4f}; replanning"
+                        )
+                if q_clearance_path is None:
+                    q_clearance_path, clearance_meta = _plan_jimu_triangle_post_place_clearance_path(
+                        planner,
+                        demo,
+                        args,
+                        current_q,
+                        current_pose,
+                        place_choice,
+                        placed_object_obstacles,
+                        reverse_place_path=reverse_place_path,
+                        label=f"triangle_post_place_clearance_{source_name or 'unknown'}",
+                    )
+                prof["success"] = bool(q_clearance_path)
+                prof["status"] = str(clearance_meta.get("status", "Success" if q_clearance_path else "TRIANGLE_CLEARANCE_NO_SAFE_EXIT"))
+                prof["path_waypoints"] = len(q_clearance_path or [])
+                prof["post_place_clearance_family"] = str(clearance_meta.get("family", ""))
+                prof["post_place_clearance_label"] = str(clearance_meta.get("label", ""))
+                prof["post_place_clearance_candidate_count"] = int(clearance_meta.get("candidate_count", 0) or 0)
+                prof["post_place_clearance_failure_reasons"] = clearance_meta.get("failure_reasons", {})
+                if clearance_meta.get("pose") is not None:
+                    clearance_pose = clearance_meta["pose"]
+            elif clearance_delta_m <= 1e-5 and clearance_rot_delta_deg <= 0.05:
                 q_clearance_path = [current_q.copy()]
                 print("[place] post_place_clearance is already at clearance pose; using zero-length path")
                 prof["success"] = True
@@ -17146,7 +26000,11 @@ def run_targeted_place_episode_curobo_direct(
                 prof["path_waypoints"] = len(q_clearance_path or [])
                 prof["world_changed"] = bool(getattr(planner, "_last_world_changed", False))
                 prof["cache_hit"] = bool(getattr(planner, "_last_world_cache_hit", False))
-    skipped_clearance_by_request = skip_clearance_requested and not force_clearance_after_insert
+    skipped_clearance_by_request = (
+        skip_clearance_requested
+        and not force_clearance_after_insert
+        and not triangle_strict_clearance
+    )
     if not q_clearance_path and not skipped_clearance_by_request:
         print("[place] skipped legacy post_place_clearance planner; enable --allow-demo-planner-rescue to use it")
     if q_clearance_path:
@@ -17188,6 +26046,18 @@ def run_targeted_place_episode_curobo_direct(
                 path_waypoints=len(q_clearance_path or []),
                 max_delta=0.015,
             )
+    if triangle_strict_clearance and not q_clearance_path:
+        print(
+            "[triangle-clearance][FAIL] rejecting completed place because no safe empty-gripper "
+            "post-place clearance path exists"
+        )
+        args._episode_failure_kind = "triangle_clearance_no_safe_exit"
+        args._episode_failure_phase = "post_place_clearance"
+        if planner.attached_object_active:
+            planner.detach_object_from_robot()
+        if relaxed_target_collision:
+            targeted._set_scene_obstacle_planner_box_scale(demo, place_choice["target_name"], 1.0)
+        return False
     if (
         not bool(getattr(args, "skip_return_to_cycle_start", False))
         and bool(getattr(args, "return_to_start_preplan", True))
@@ -17239,6 +26109,13 @@ def run_targeted_place_episode_curobo_direct(
         )
         if not ok:
             print("[warn] post-place clearance execution failed after release; continuing to settle the object in place")
+            if triangle_strict_clearance:
+                print("[triangle-clearance][FAIL] rejecting completed place because clearance execution failed")
+                args._episode_failure_kind = "triangle_clearance_execute_fail"
+                args._episode_failure_phase = "post_place_clearance_execute"
+                if relaxed_target_collision:
+                    targeted._set_scene_obstacle_planner_box_scale(demo, place_choice["target_name"], 1.0)
+                return False
         else:
             clearance_executed = True
             print(
@@ -17249,8 +26126,14 @@ def run_targeted_place_episode_curobo_direct(
         print("[warn] post-place clearance planning failed after release; settling the object without moving the arm away first")
 
     if not settled_before_clearance:
-        targeted.base.settle_released_active_object_for_scene_cache(demo, args)
-    _record_placed_pose_prediction_error(args, demo, place_choice)
+        with _profile_stage(args, "settle_released_active_object_for_scene_cache") as prof:
+            released_T = targeted.base.settle_released_active_object_for_scene_cache(demo, args)
+            prof["success"] = released_T is not None
+            prof["status"] = "Success" if released_T is not None else "NO_POSE"
+    with _profile_stage(args, "placed_pose_prediction_error_record") as prof:
+        _record_placed_pose_prediction_error(args, demo, place_choice)
+        prof["success"] = bool(getattr(args, "_last_release_pose_error_ok", False))
+        prof["status"] = str((getattr(args, "_last_release_pose_error", {}) or {}).get("status", "UNKNOWN"))
     if bool(getattr(args, "jimu_fail_on_release_pose_error", getattr(args, "fail_on_release_pose_error", False))):
         release_pose_ok = bool(getattr(args, "_last_release_pose_error_ok", False))
         if not release_pose_ok:
@@ -17741,10 +26624,29 @@ def _single_scene_activate_object(
     scene_capture_cache,
 ) -> bool:
     selected_name = curobo_wrapper.normalize_object_name(selected_name)
+    obstacle_list = [
+        curobo_wrapper.normalize_object_name(name)
+        for name in list(obstacle_names or [])
+        if curobo_wrapper.normalize_object_name(name) is not None
+    ]
+    _write_native_stage_checkpoint(
+        cycle_args,
+        "scene_actor_switch",
+        phase="enter",
+        source_role=selected_name,
+        obstacle_count=len(obstacle_list),
+    )
     registry = _single_scene_registry(demo)
     meta = registry.get(selected_name)
     if meta is None or meta.get("actor") is None:
         print(f"[single_scene][FAIL] object {selected_name!r} is not present in the current ManiSkill scene")
+        _write_native_stage_checkpoint(
+            cycle_args,
+            "scene_actor_switch",
+            phase="fail_missing_actor",
+            source_role=selected_name,
+            obstacle_count=len(obstacle_list),
+        )
         return False
 
     actor = meta["actor"]
@@ -17758,6 +26660,7 @@ def _single_scene_activate_object(
     demo.args = cycle_args
     cycle_args._single_scene_active_object_name = selected_name
     _single_scene_update_active_asset_metadata(demo, cycle_args)
+    cycle_args._jimu_v10_asset_family = _native_stage_asset_family(cycle_args, selected_name)
     apply_physics_profile = getattr(bridge_mod, "apply_pick_object_physics_profile", None)
     if callable(apply_physics_profile):
         apply_physics_profile(demo.env, cycle_args)
@@ -17779,6 +26682,14 @@ def _single_scene_activate_object(
         targeted.base.set_pregrasp_object_freeze(demo, True)
         targeted.base.refresh_frozen_active_object_pose(demo)
     print(f"[single_scene] switched active object to {selected_name} without recreating env")
+    _write_native_stage_checkpoint(
+        cycle_args,
+        "scene_actor_switch",
+        phase="exit",
+        source_role=selected_name,
+        obstacle_count=len(obstacle_list),
+        asset_family=str(getattr(cycle_args, "_jimu_v10_asset_family", "") or ""),
+    )
     return True
 
 
@@ -18129,8 +27040,8 @@ def _record_placed_pose_prediction_error(args, demo, place_choice) -> None:
         else:
             delta_deg = delta_deg_full
             rotation_metric = "full_quaternion"
-        pos_tol_m = float(max(getattr(args, "jimu_release_pos_tol_m", getattr(args, "release_pos_tol_m", 0.010)), 0.0))
-        rot_tol_deg = float(max(getattr(args, "jimu_release_rot_tol_deg", getattr(args, "release_rot_tol_deg", 10.0)), 0.0))
+        pos_tol_m = float(max(getattr(args, "jimu_release_pos_tol_m", getattr(args, "release_pos_tol_m", 0.005)), 0.0))
+        rot_tol_deg = float(max(getattr(args, "jimu_release_rot_tol_deg", getattr(args, "release_rot_tol_deg", 5.0)), 0.0))
         ok = bool(delta_m <= pos_tol_m and delta_deg <= rot_tol_deg)
         try:
             args._last_release_pose_error_ok = ok
@@ -19236,6 +28147,8 @@ def _run_single_scene_main(create_demo_func) -> None:
         raise ValueError("--repeat-count must be >= 1")
 
     base_args = targeted.argparse.Namespace(**vars(args).copy())
+    base_args._episode_start_perf_counter = time.perf_counter()
+    base_args._episode_start_wall_time = time.time()
     base_args.object_name = targeted.base.resolve_object_spec_name(base_args.object_name) if base_args.object_name else None
     if base_args.selected_obstacle_object_names is not None:
         base_args.selected_obstacle_object_names = targeted.base.resolve_object_spec_name_list(base_args.selected_obstacle_object_names)
@@ -19322,6 +28235,7 @@ def _run_single_scene_main(create_demo_func) -> None:
 
         while True:
             cycle_idx += 1
+            cycle_wall_start = time.perf_counter()
             ok = False
             cached_scene_names = targeted.base.list_cached_scene_object_names(scene_capture_cache)
             available_rule_names = targeted._list_cached_unplaced_rule_names(scene_capture_cache)
@@ -19451,6 +28365,7 @@ def _run_single_scene_main(create_demo_func) -> None:
             print(f"[cycle {cycle_idx}] selected obstacles: {cycle_args.selected_obstacle_object_names}")
             print(f"\n================ cycle {cycle_idx} ================")
 
+            cycle_setup_start = time.perf_counter()
             if demo is None:
                 env, demo = create_demo_func(cycle_args, bridge_mod, planner_mod, scene_capture_cache=scene_capture_cache)
                 _single_scene_build_actor_registry(demo, base_args, scene_capture_cache, selected_name, cycle_args)
@@ -19477,6 +28392,14 @@ def _run_single_scene_main(create_demo_func) -> None:
                 ):
                     final_ok = False
                     break
+            _record_profile(
+                cycle_args,
+                "cycle_create_or_activate_wall",
+                success=True,
+                status="Success",
+                cycle_idx=int(cycle_idx),
+                elapsed_ms=round((time.perf_counter() - cycle_setup_start) * 1000.0, 3),
+            )
 
             cycle_start_q = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7].copy()
             pre_cycle_hook = globals().get("scripted_sim_pre_cycle")
@@ -19497,13 +28420,23 @@ def _run_single_scene_main(create_demo_func) -> None:
                     print(f"[scripted-fallback] pre-cycle hook failed for {selected_name}: {type(exc).__name__}: {exc}")
                     ok = False
             if not ok:
-                ok = run_targeted_place_episode_curobo_direct(
-                    demo,
-                    bridge_mod,
-                    real_exec,
+                cycle_episode_start = time.perf_counter()
+                with _maybe_full_roof_fast_quiet_cycle_stdout(base_args, selected_name, cycle_idx):
+                    ok = run_targeted_place_episode_curobo_direct(
+                        demo,
+                        bridge_mod,
+                        real_exec,
+                        cycle_args,
+                        scene_capture_cache,
+                        place_state_cache,
+                    )
+                _record_profile(
                     cycle_args,
-                    scene_capture_cache,
-                    place_state_cache,
+                    "cycle_run_episode_wall",
+                    success=bool(ok),
+                    status="Success" if ok else "FAIL",
+                    cycle_idx=int(cycle_idx),
+                    elapsed_ms=round((time.perf_counter() - cycle_episode_start) * 1000.0, 3),
                 )
             if not ok:
                 fallback_hook = globals().get("scripted_sim_failure_fallback")
@@ -19533,6 +28466,14 @@ def _run_single_scene_main(create_demo_func) -> None:
 
             print(f"\ncycle {cycle_idx} success = {ok}")
             if not ok:
+                _record_profile(
+                    cycle_args,
+                    "cycle_total_wall",
+                    success=False,
+                    status="FAIL",
+                    cycle_idx=int(cycle_idx),
+                    elapsed_ms=round((time.perf_counter() - cycle_wall_start) * 1000.0, 3),
+                )
                 real_motion_started = bool(getattr(cycle_args, "_episode_real_motion_started", False))
                 failure_phase = str(getattr(cycle_args, "_episode_failure_phase", "") or "")
                 failure_kind = str(getattr(cycle_args, "_episode_failure_kind", "") or "")
@@ -19758,9 +28699,22 @@ def _run_single_scene_main(create_demo_func) -> None:
                         final_cycle=final_cycle,
                     )
                 )
+                if hasattr(cycle_args, "_last_jimu_final_collision_summary"):
+                    base_args._last_jimu_final_collision_summary = getattr(
+                        cycle_args,
+                        "_last_jimu_final_collision_summary",
+                    )
                 if not ok:
                     final_ok = False
                     break
+            _record_profile(
+                cycle_args,
+                "cycle_total_wall",
+                success=True,
+                status="Success",
+                cycle_idx=int(cycle_idx),
+                elapsed_ms=round((time.perf_counter() - cycle_wall_start) * 1000.0, 3),
+            )
             if not base_args.repeat_forever and cycle_idx >= int(base_args.repeat_count):
                 break
             if real_exec is not None:
@@ -19772,6 +28726,8 @@ def _run_single_scene_main(create_demo_func) -> None:
             print(f"[cycle {cycle_idx}] ready for the next cycle in the same scene")
 
         print("\nfinal success =", final_ok)
+        _write_jimu_triangle_robust_report(base_args, final_ok)
+        _write_jimu_full_roof_fast_report(base_args, final_ok)
         _save_final_sim_render(demo, base_args)
     finally:
         if prefetch_manager is not None:
@@ -19787,6 +28743,18 @@ def _run_single_scene_main(create_demo_func) -> None:
 
 
 def main():
+    if _argv_has_option("--jimu-replay-collision-world-update-case"):
+        replay_args = parse_args()
+        replay_path = getattr(replay_args, "jimu_replay_collision_world_update_case", None)
+        if replay_path is None:
+            raise SystemExit("--jimu-replay-collision-world-update-case requires a path")
+        raise SystemExit(_run_collision_world_replay_case(replay_args, Path(replay_path)))
+    if _argv_has_option("--jimu-replay-native-motiongen-case"):
+        replay_args = parse_args()
+        replay_path = getattr(replay_args, "jimu_replay_native_motiongen_case", None)
+        if replay_path is None:
+            raise SystemExit("--jimu-replay-native-motiongen-case requires a path")
+        raise SystemExit(_run_native_motiongen_replay_case(replay_args, Path(replay_path)))
     original_create_demo = targeted.base.create_demo
 
     def _profiled_create_demo(args, bridge_mod, planner_mod, scene_capture_cache=None):

@@ -24,7 +24,7 @@ import trimesh
 import yaml
 from mani_skill.utils.structs.pose import Pose
 from transforms3d.euler import euler2mat
-from transforms3d.quaternions import quat2mat
+from transforms3d.quaternions import mat2quat, quat2mat
 
 from jimu_specs import describe_object_specs, get_object_spec, list_object_spec_names, normalize_object_name, resolve_object_spec_scales
 
@@ -508,6 +508,70 @@ def build_visual_box_frame_actor(
     for x in (-hx, hx):
         for y in (-hy, hy):
             _edge((x, y, 0.0), (t, t, hz), "edge_z")
+    return builder.build_kinematic(name=actor_name)
+
+
+def build_visual_triangle_prism_frame_actor(
+    env,
+    box_size: np.ndarray,
+    actor_name: str,
+    *,
+    color=(1.0, 1.0, 1.0, 0.85),
+    edge_thickness: float | None = None,
+):
+    builder = env.unwrapped.scene.create_actor_builder()
+    try:
+        builder.set_initial_pose(sapien.Pose())
+    except Exception:
+        pass
+    size = np.asarray(box_size, dtype=np.float32).reshape(3)
+    hx, hy, hz = (size * 0.5).astype(float).tolist()
+    if edge_thickness is None:
+        edge_thickness = float(np.clip(float(np.min(size)) * 0.22, 0.0012, 0.0030))
+    t = float(max(edge_thickness, 0.0005))
+    material = _visual_material(color)
+
+    def _basis_from_x_axis(x_axis: np.ndarray) -> np.ndarray:
+        x = np.asarray(x_axis, dtype=np.float64).reshape(3)
+        x = x / max(float(np.linalg.norm(x)), 1e-9)
+        up = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+        if abs(float(np.dot(x, up))) > 0.92:
+            up = np.asarray([0.0, 1.0, 0.0], dtype=np.float64)
+        y = np.cross(up, x)
+        y = y / max(float(np.linalg.norm(y)), 1e-9)
+        z = np.cross(x, y)
+        return np.column_stack([x, y, z]).astype(np.float64)
+
+    def _edge(p0, p1, name):
+        p0_arr = np.asarray(p0, dtype=np.float64).reshape(3)
+        p1_arr = np.asarray(p1, dtype=np.float64).reshape(3)
+        delta = p1_arr - p0_arr
+        length = float(np.linalg.norm(delta))
+        if length <= 1e-6:
+            return
+        center = (p0_arr + p1_arr) * 0.5
+        q = mat2quat(_basis_from_x_axis(delta)).astype(float).tolist()
+        builder.add_box_visual(
+            pose=sapien.Pose(p=center.astype(float).tolist(), q=q),
+            half_size=[length * 0.5, t, t],
+            material=material,
+            name=name,
+        )
+
+    vertices = {
+        "left_front": (-hx, -hy, -hz),
+        "right_front": (hx, -hy, -hz),
+        "top_front": (0.0, -hy, hz),
+        "left_back": (-hx, hy, -hz),
+        "right_back": (hx, hy, -hz),
+        "top_back": (0.0, hy, hz),
+    }
+    for suffix in ("front", "back"):
+        _edge(vertices[f"left_{suffix}"], vertices[f"right_{suffix}"], f"tri_base_{suffix}")
+        _edge(vertices[f"left_{suffix}"], vertices[f"top_{suffix}"], f"tri_left_{suffix}")
+        _edge(vertices[f"right_{suffix}"], vertices[f"top_{suffix}"], f"tri_right_{suffix}")
+    for key in ("left", "right", "top"):
+        _edge(vertices[f"{key}_front"], vertices[f"{key}_back"], f"tri_depth_{key}")
     return builder.build_kinematic(name=actor_name)
 
 
@@ -1541,8 +1605,8 @@ def build_arg_parser():
     parser.add_argument(
         "--sim-motion-playback-kinematic-render-sync",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="For dry-run playback videos, sync the robot and attached payload to each planned joint frame before rendering to avoid controller-tracking jitter.",
+        default=True,
+        help="For dry-run playback videos, sync the robot and attached payload to each planned joint frame before rendering so visual validation follows the collision-checked plan.",
     )
     parser.add_argument(
         "--sim-motion-playback-waypoint-stride",
@@ -3546,6 +3610,18 @@ def render_joint_path_direct_playback(demo, bridge_mod, label: str, q_path, args
     print(f"[sim playback] rendered {label} with {frame_count} interpolated frame(s)")
 
 
+def _is_strict_jimu_validation_error(exc: Exception) -> bool:
+    if not isinstance(exc, RuntimeError):
+        return False
+    text = str(exc)
+    return (
+        "Jimu placed piece drift" in text
+        or "Jimu robot contacted placed piece" in text
+        or "Jimu held piece overlapped placed piece" in text
+        or "Jimu final state has" in text
+    )
+
+
 def execute_sim_joint_path_playback(
     demo,
     bridge_mod,
@@ -3590,7 +3666,7 @@ def execute_sim_joint_path_playback(
             _sync_scene_render_during_playback(demo, args)
             save_sim_motion_step_frame(demo, args, f"sim_motion_{label}")
         except Exception as exc:
-            if isinstance(exc, RuntimeError) and "Jimu placed piece drift" in str(exc):
+            if _is_strict_jimu_validation_error(exc):
                 raise
             print(f"[warn] env.step playback failed for {label}: {type(exc).__name__}: {exc}; falling back to direct render playback")
             if not printed_step_traceback:
@@ -3630,7 +3706,7 @@ def execute_sim_joint_path_playback(
             except Exception:
                 pass
         except Exception as exc:
-            if isinstance(exc, RuntimeError) and "Jimu placed piece drift" in str(exc):
+            if _is_strict_jimu_validation_error(exc):
                 raise
             break
         if sleep_s > 0:

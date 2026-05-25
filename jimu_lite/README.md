@@ -1,6 +1,6 @@
 # Jimu Lite
 
-`jimu_lite` is the minimal maintenance entrypoint for the validated Jimu fast-standard workflow. It keeps the large stable runtime files unchanged and wraps them with a small CLI for the two currently validated first-layer structures.
+`jimu_lite` is the minimal maintenance entrypoint for the validated Jimu fast-standard workflow. It keeps the large stable runtime files unchanged and wraps them with a small CLI for the two validated first-layer structures plus the triangle second-layer demo preset.
 
 Current tag: `v0.3_lite`.
 
@@ -8,6 +8,7 @@ Supported presets:
 
 - `layer1_two_room_row`: 2 floor cells, 1 shared wall, 6 exterior walls, 7 picked wall pieces.
 - `layer1_three_room_row`: 3 floor cells, 2 shared walls, 8 exterior walls, 10 picked wall pieces.
+- `single_room_triangle_roof`: 1 floor cell, 4 first-layer square walls, 4 second-layer red triangle panels, 8 picked pieces.
 
 The lite entrypoint preserves the validated behavior:
 
@@ -20,6 +21,8 @@ The lite entrypoint preserves the validated behavior:
 - Keep CuRobo collision planning and final penetration checks enabled.
 - Disable scripted simulation fallback and direct set-pose success.
 - Do not add settle or hold steps.
+
+For `single_room_triangle_roof`, square-wall behavior remains unchanged for the first layer. The second layer uses the bundled `red_triangle_74x135x6p5.glb` asset, exposes four far inventory triangle visuals, and keeps one active graspable triangle at the normal rear source slot.
 
 ## Environment
 
@@ -92,6 +95,27 @@ D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
   --y-offset 0.05 `
   --render-mode none
 ```
+
+## Run Triangle Roof
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset single_room_triangle_roof `
+  --profile grid64_batch `
+  --render-mode none
+```
+
+Dry-run the wrapper expansion without launching the runtime:
+
+```powershell
+D:\MiniConda\envs\sim2real-curobo\python.exe .\jimu_lite\run.py `
+  --preset single_room_triangle_roof `
+  --profile grid64_batch `
+  --render-mode none `
+  --dry-run
+```
+
+The dry-run command should include `--structure-preset four_wall`, `--jimu-build-layers two`, `--jimu-second-layer-triangle-profile`, and `--jimu-refill-inventory-count 4`.
 
 ## Y Offset Tests
 

@@ -12,12 +12,14 @@ RUN_FOUR_WALL = REPO_ROOT / "run_four_wall.py"
 DEFAULT_PYTHON = Path(os.environ.get("JIMU_PYTHON", sys.executable))
 DEFAULT_VIDEO_DIR = Path("C:/codex_media/jimu")
 
-SUPPORTED_PRESETS = ("layer1_two_room_row", "layer1_three_room_row")
+TRIANGLE_ROOF_PRESET = "single_room_triangle_roof"
+SUPPORTED_PRESETS = ("layer1_two_room_row", "layer1_three_room_row", TRIANGLE_ROOF_PRESET)
 SUPPORTED_PROFILES = ("stable", "grid16_batch", "grid32_batch", "grid64_batch")
 
 TARGET_FLOOR_X = 0.075
 DEFAULT_Y_OFFSET = 0.0
 DEFAULT_CASE_TIMEOUT_S = 200.0
+TRIANGLE_ROOF_TRIANGLE_REFILL_XY = (-0.515, -0.25)
 
 RELEASE_POS_TOL_M = 0.005
 RELEASE_ROT_TOL_DEG = 5.0
@@ -45,6 +47,7 @@ class LiteRunConfig:
     python: Path = DEFAULT_PYTHON
     run_name: str | None = None
     dry_run: bool = False
+    start_from_built_first_layer: bool = False
 
     @property
     def target_floor_xy(self) -> tuple[float, float]:
@@ -55,7 +58,12 @@ def default_run_name(preset: str, y_offset: float, *, record_video: bool, profil
     y_mm = int(round(float(y_offset) * 1000.0))
     sign = "p" if y_mm >= 0 else "n"
     suffix = "video" if record_video else "novideo"
-    short = "two_floor" if preset == "layer1_two_room_row" else "three_floor"
+    if preset == "layer1_two_room_row":
+        short = "two_floor"
+    elif preset == "layer1_three_room_row":
+        short = "three_floor"
+    else:
+        short = str(preset or "custom").replace("-", "_")
     profile_token = str(profile or "stable").replace("-", "_")
     return f"lite_{profile_token}_{short}_y{sign}{abs(y_mm):03d}_{suffix}"
 
