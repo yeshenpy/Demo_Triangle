@@ -1,4 +1,120 @@
-# Beta Demo Fast
+# Demo Triangle
+
+## Recommended v0.1 Entry
+
+The current recommended full-build profile is `Jimu Full Build Robust-Fast v16 Parallel`.
+
+It builds the full four-wall triangle-roof structure:
+
+- first layer: 4 square wall panels
+- second layer: 4 red triangle panels
+- no scripted fallback
+- strict CuRobo Graph IK / MotionGen path
+- strict release `5mm / 5deg`
+- strict triangle contact metric, post-place clearance, held sweep, and final collision checks
+- square refill slot unchanged: `-0.615 -0.25`
+- triangle refill slot unchanged: `-0.515 -0.25`
+
+Use this command for the fastest reliable no-video run:
+
+```powershell
+$env:TEMP='D:\codex_tmp'
+$env:TMP='D:\codex_tmp'
+$env:PYTHONDONTWRITEBYTECODE='1'
+
+D:\MiniConda\envs\sim2real-curobo\python.exe -B .\run_four_wall.py `
+  --structure-preset four_wall `
+  --jimu-build-layers two `
+  --jimu-second-layer-triangle-profile `
+  --jimu-full-roof-robust-reliable-v11 `
+  --jimu-stable-native-v16-layer-process-isolation `
+  --jimu-stable-native-v16-parallel-phases `
+  --target-floor-xy 0.0 0.0 `
+  --render-mode none `
+  --run-name full_roof_v16_parallel_center
+```
+
+Expected success indicators in the report:
+
+- `strict_success=true`
+- `final_success=true`
+- `native_crash=false`
+- `child_penetration_violations=0`
+- `final_penetration_violations=0`
+- `parallel_phases=true`
+
+Reports are written under:
+
+```text
+D:\codex_media\jimu
+```
+
+### Test a 5cm XY Grid
+
+To scan the 9-point grid centered at `(0.0, 0.0)` with offsets `{-0.05, 0.0, +0.05}`:
+
+```powershell
+$env:TEMP='D:\codex_tmp'
+$env:TMP='D:\codex_tmp'
+$env:PYTHONDONTWRITEBYTECODE='1'
+
+D:\MiniConda\envs\sim2real-curobo\python.exe -B .\run_four_wall.py `
+  --structure-preset four_wall `
+  --jimu-build-layers two `
+  --jimu-second-layer-triangle-profile `
+  --jimu-full-roof-robust-reliable-v11 `
+  --jimu-stable-native-v16-layer-process-isolation `
+  --jimu-stable-native-v16-parallel-phases `
+  --target-floor-xy 0.0 0.0 `
+  --jimu-robust-scan-grid diag5cm `
+  --jimu-robust-scan-repeats 1 `
+  --jimu-robust-scan-native-crash-retry 0 `
+  --render-mode none `
+  --run-name full_roof_v16_parallel_diag5cm
+```
+
+For `diag5cm`, inspect the generated `*_robust_scan_summary.json` and require:
+
+- `all_counted_strict_success=true`
+- classification count only contains `strict_success`
+- every counted attempt has `penetration_violations=0`
+
+### Record a Video
+
+Video capture uses `env.render()` / `rgb_array` frames and is intentionally not used for timing.
+
+```powershell
+$env:TEMP='D:\codex_tmp'
+$env:TMP='D:\codex_tmp'
+$env:PYTHONDONTWRITEBYTECODE='1'
+
+D:\MiniConda\envs\sim2real-curobo\python.exe -B .\run_four_wall.py `
+  --structure-preset four_wall `
+  --jimu-build-layers two `
+  --jimu-second-layer-triangle-profile `
+  --jimu-full-roof-robust-reliable-v11 `
+  --jimu-stable-native-v16-layer-process-isolation `
+  --jimu-stable-native-v16-parallel-phases `
+  --target-floor-xy 0.0 0.0 `
+  --render-mode none `
+  --record-sim-motion-video `
+  --video-render-mode rgb_array `
+  --sim-motion-video-path D:\codex_media\jimu\full_roof_v16_center_success.mp4 `
+  --sim-motion-video-fps 30 `
+  --sim-motion-video-every-n 4 `
+  --sim-motion-video-initial-frames 12 `
+  --run-name full_roof_v16_center_success_video
+```
+
+When `--record-sim-motion-video` is enabled, v16 records the two isolated phases serially and then combines the phase frame directories into one mp4. This avoids render/GPU contention during video capture. No-video timing runs still use `--jimu-stable-native-v16-parallel-phases`.
+
+### Current v0.1 Evidence
+
+Local no-video validation on May 25, 2026:
+
+- `target_floor_xy=(-0.05, 0.0)`: `5/5 strict_success`, native crash `0`, penetration `0`, median parent wall clock about `74.6s`.
+- `(0.0, 0.0) +/- 5cm` 9-point grid: `9/9 strict_success`, native crash `0`, penetration `0`, median parent wall clock about `83.3s`, max about `90.4s`.
+- A full 9-point `3/3` matrix is still the next recommended acceptance gate before treating this profile as final.
 
 ## v0.3 Lite Entry
 
