@@ -84,6 +84,8 @@ import fixed_scene_provider as direct_sam6d  # noqa: E402
 
 JIMU_PROVIDER_OBJECT_NAME = "red_bricks_cube"
 JIMU_FLOOR_ROLE = "floor"
+CENTER_FLOOR_EXPANDED_ROOF_PRESET = "center_floor_expanded_roof"
+CENTER_FLOOR_EXPANSION_CELLS = ((0, 0), (-1, 0), (0, 1), (1, 0), (0, -1))
 JIMU_FIRST_LAYER_ROLES = ("right_wall", "back_wall", "left_wall", "front_wall")
 JIMU_SECOND_LAYER_ROLES = ("right_second_wall", "back_second_wall", "left_second_wall", "front_second_wall")
 JIMU_PICK_ROLES = (*JIMU_FIRST_LAYER_ROLES, *JIMU_SECOND_LAYER_ROLES)
@@ -91,6 +93,7 @@ JIMU_SCENE_ROLES = (JIMU_FLOOR_ROLE, *JIMU_PICK_ROLES)
 LEGACY_JIMU_STRUCTURE_PRESETS = ("two_room_first_layer", "tower_two_layer", "two_room_two_layer", "tower_three_layer")
 JIMU_STRUCTURE_PRESET_CHOICES = (
     "four_wall",
+    CENTER_FLOOR_EXPANDED_ROOF_PRESET,
     *jimu_structures.STRUCTURE_PRESET_CHOICES,
     jimu_structures.CUSTOM_ROOM_GRID_PRESET,
     *LEGACY_JIMU_STRUCTURE_PRESETS,
@@ -2093,6 +2096,13 @@ def _jimu_final_state_check(
     _jimu_check_placed_piece_stability(demo, args, label=label)
     _jimu_check_placed_piece_robot_contacts(demo, args, label=label)
     pose_map = _jimu_completed_pose_map_from_cache(scene_capture_cache)
+    if str(getattr(args, "jimu_build_stage", "all") or "all") == "floor_expansion_only":
+        allowed_roles = {JIMU_FLOOR_ROLE}
+        allowed_roles.update(
+            direct.curobo_wrapper.normalize_object_name(role) or str(role)
+            for role in _split_names(getattr(args, "cycle_object_names", None))
+        )
+        pose_map = {role: pose for role, pose in pose_map.items() if role in allowed_roles}
     half_extents = _jimu_final_state_collision_half_extents(args)
     final_box_scale = float(half_extents[0] * 2.0 / max(float(_load_scaled_jimu_extents()[0]), 1e-9))
     tol_m = float(max(getattr(args, "jimu_final_state_penetration_tol_m", 0.0005), 0.0))
@@ -2928,6 +2938,54 @@ def _jimu_set_scene_gravity(demo, args) -> None:
 
 
 def settle_released_active_object_for_scene_cache_jimu(demo, args) -> np.ndarray | None:
+    normalized = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if (
+        normalized is not None
+        and direct._is_jimu_floor_source_name(normalized)
+        and bool(getattr(args, "_jimu_floor_edge_drop_release_gate_ok", False))
+    ):
+        final_T = getattr(args, "_jimu_floor_edge_drop_settle_final_T_world_obj", None)
+        if final_T is None:
+            final_T = getattr(demo, "_jimu_floor_edge_drop_settle_final_T_world_obj", None)
+        if final_T is not None:
+            try:
+                final_T = np.asarray(final_T, dtype=np.float32).reshape(4, 4).copy()
+                _jimu_sync_completed_piece_pose(demo, args, normalized, final_T, reason="floor_edge_drop_settle")
+                metric = getattr(args, "_jimu_floor_edge_drop_last_record", {}) or {}
+                if not isinstance(metric, dict):
+                    metric = {}
+                direct._record_profile(
+                    args,
+                    "jimu_floor_edge_drop_settle_correction",
+                    success=True,
+                    status="Success",
+                    object_name=normalized,
+                    settle_correction_used=True,
+                    settle_correction_valid=True,
+                    grasped_edge_id=str(metric.get("grasped_edge_id", "")),
+                    selected_contact_edge_id=str(metric.get("selected_contact_edge_id", "")),
+                    contact_edge_is_not_grasped_edge=bool(metric.get("contact_edge_is_not_grasped_edge", False)),
+                    release_tilt_deg=float(metric.get("release_tilt_deg", 0.0) or 0.0),
+                    release_edge_gap_m=float(metric.get("release_edge_gap_m", 0.0) or 0.0),
+                    release_edge_parallel_error_deg=float(metric.get("release_edge_parallel_error_deg", 0.0) or 0.0),
+                    settle_final_edge_gap_m=float(metric.get("settle_final_edge_gap_m", 0.0) or 0.0),
+                    settle_final_edge_overlap_ratio=float(metric.get("settle_final_edge_overlap_ratio", metric.get("release_edge_overlap_ratio", 0.0)) or 0.0),
+                    settle_final_flatness_error_deg=float(metric.get("settle_final_flatness_error_deg", 0.0) or 0.0),
+                )
+                print(
+                    f"[floor-edge-drop] settled {normalized} from tilted edge-contact release to flat floor pose"
+                )
+                return final_T
+            except Exception as exc:
+                direct._record_profile(
+                    args,
+                    "jimu_floor_edge_drop_settle_correction",
+                    success=False,
+                    status=type(exc).__name__,
+                    object_name=normalized,
+                    error=str(exc),
+                )
+                print(f"[floor-edge-drop][FAIL] settle correction failed for {normalized}: {type(exc).__name__}: {exc}")
     if not bool(getattr(args, "jimu_pin_released_piece_to_goal", False)):
         released_T = _ORIGINAL_SETTLE_RELEASED_ACTIVE_OBJECT_FOR_SCENE_CACHE(demo, args)
         released_T = _jimu_maybe_snap_released_piece_to_goal_if_valid(demo, args, released_T)
@@ -3662,7 +3720,9 @@ def _rpy_deg_from_matrix(rotation: np.ndarray) -> tuple[float, float, float]:
 
 
 def _normalize_vec(vec: np.ndarray, eps: float = 1e-8) -> np.ndarray | None:
-    arr = np.asarray(vec, dtype=np.float32).reshape(3)
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    if arr.size != 3:
+        return None
     norm = float(np.linalg.norm(arr))
     if norm <= eps:
         return None
@@ -4190,6 +4250,47 @@ def _make_four_wall_structure(args: argparse.Namespace | None = None) -> JimuStr
     return _make_structure_from_specs("four_wall", {**first_specs, **second_specs})
 
 
+def _make_center_floor_expanded_roof_structure(args: argparse.Namespace | None = None) -> JimuStructureSpec:
+    role_order = 0
+    specs: dict[str, JimuRoleSpec] = {}
+    extents = _load_scaled_jimu_extents()
+    for index, cell in enumerate(CENTER_FLOOR_EXPANSION_CELLS):
+        if index == 0:
+            continue
+        role_order += 1
+        role = jimu_structures.floor_role_name(CENTER_FLOOR_EXPANDED_ROOF_PRESET, cell, is_anchor=False)
+        center_x, center_z = _cell_center_local(cell, extents)
+        specs[role] = JimuRoleSpec(
+            name=role,
+            target_name=JIMU_FLOOR_ROLE,
+            local_pose=place_rules.LocalPoseSpec(
+                position=(float(center_x), 0.0, float(center_z)),
+                rpy_deg=(0.0, 0.0, 0.0),
+            ),
+            layer=0,
+            order=role_order,
+        )
+    for role, local_pose in _jimu_wall_local_pose_specs().items():
+        role_order += 1
+        specs[role] = JimuRoleSpec(
+            name=role,
+            target_name=JIMU_FLOOR_ROLE,
+            local_pose=local_pose,
+            layer=1,
+            order=role_order,
+        )
+    for role, local_pose in _jimu_second_layer_local_pose_specs(args).items():
+        role_order += 1
+        specs[role] = JimuRoleSpec(
+            name=role,
+            target_name=_JIMU_SECOND_LAYER_PARENT[role],
+            local_pose=local_pose,
+            layer=2,
+            order=role_order,
+        )
+    return _make_structure_from_specs(CENTER_FLOOR_EXPANDED_ROOF_PRESET, specs)
+
+
 def _make_two_room_two_layer_structure() -> JimuStructureSpec:
     return _make_two_room_structure(layers=2, name="two_room_two_layer")
 
@@ -4412,7 +4513,11 @@ def set_active_jimu_structure(args: argparse.Namespace | None = None) -> JimuStr
     )
     preset = str(getattr(args, "jimu_structure_preset", "four_wall") if args is not None else "four_wall")
     preset = jimu_structures.normalize_structure_preset(preset)
-    if preset in {"four_wall", "default", "first_layer", "two_layer"}:
+    if bool(getattr(args, "jimu_center_floor_expanded_roof", False) if args is not None else False):
+        structure = _make_center_floor_expanded_roof_structure(args)
+    elif preset == CENTER_FLOOR_EXPANDED_ROOF_PRESET:
+        structure = _make_center_floor_expanded_roof_structure(args)
+    elif preset in {"four_wall", "default", "first_layer", "two_layer"}:
         structure = _make_four_wall_structure(args)
     elif preset == jimu_structures.CUSTOM_ROOM_GRID_PRESET:
         cells = jimu_structures.parse_room_cells(getattr(args, "jimu_custom_room_cells", "0,0"))
@@ -5331,9 +5436,51 @@ def _make_jimu_parallel_grasp_place_candidate(
     except Exception:
         pass
     exact_grid16_target_pose = _jimu_is_triangle_second_layer_role(args, source_role)
+    floor_edge_drop = bool(place_candidate.get("jimu_floor_edge_drop", False)) and direct._is_jimu_floor_source_name(source_role)
+    floor_edge_drop_free_yaw = floor_edge_drop and bool(getattr(args, "jimu_floor_edge_drop_allow_release_yaw_alignment", True))
     release_pose_override = None
     release_pose_override_source = ""
-    if exact_grid16_target_pose:
+    if floor_edge_drop_free_yaw:
+        try:
+            final_flat_T = np.asarray(
+                place_candidate.get("jimu_floor_final_flat_T_world_obj", T_world_obj_target),
+                dtype=np.float32,
+            ).reshape(4, 4)
+            release_obj_T = np.asarray(
+                place_candidate.get("jimu_floor_tilted_T_world_obj_release"),
+                dtype=np.float32,
+            ).reshape(4, 4)
+        except Exception:
+            return None
+        best_release_T = None
+        best_score = (float("inf"), float("inf"), float("inf"))
+        yaw_values = (0.0, 90.0, -90.0, 180.0)
+        for yaw_extra_deg in yaw_values:
+            R_yaw = _world_z_rotation(float(yaw_extra_deg))
+            T_tcp_obj_try = T_tcp_obj.copy()
+            T_tcp_obj_try[:3, :3] = (T_tcp_obj_try[:3, :3] @ R_yaw.T).astype(np.float32)
+            T_release_try = (release_obj_T @ np.linalg.inv(T_tcp_obj_try).astype(np.float32)).astype(np.float32)
+            predicted_final = (T_release_try @ T_tcp_obj_try).astype(np.float32)
+            pos_err = float(np.linalg.norm(predicted_final[:3, 3] - release_obj_T[:3, 3]))
+            z_score = -float(T_release_try[2, 3])
+            orient = float(abs(T_release_try[2, 2]))
+            score = (z_score, pos_err, orient)
+            if score < best_score:
+                best_score = score
+                best_release_T = T_release_try
+        if best_release_T is None:
+            return None
+        T_world_tcp_release = best_release_T.astype(np.float32)
+        T_world_obj_target = final_flat_T.copy()
+    elif floor_edge_drop:
+        release_pose_src = place_candidate.get("release_pose", place_candidate.get("place_pose"))
+        if release_pose_src is None:
+            return None
+        try:
+            T_world_tcp_release = direct._pose_to_matrix_from_pose_obj(release_pose_src).astype(np.float32)
+        except Exception:
+            return None
+    elif exact_grid16_target_pose:
         for key, source_label in (
             ("jimu_triangle_target_release_pose", "grasp_candidate"),
             ("jimu_triangle_target_release_pose", "place_candidate"),
@@ -5395,7 +5542,7 @@ def _make_jimu_parallel_grasp_place_candidate(
             pass
 
     predicted_obj = (T_world_tcp_release @ T_tcp_obj).astype(np.float32)
-    desired_obj = T_world_obj_target.copy() if exact_grid16_target_pose else predicted_obj.copy()
+    desired_obj = T_world_obj_target.copy() if (exact_grid16_target_pose or floor_edge_drop) else predicted_obj.copy()
     item = dict(place_candidate)
     base_label = str(item.get("label", "transport_hover") or "transport_hover")
     base_variant = str(item.get("variant_label", "") or "")
@@ -5414,6 +5561,36 @@ def _make_jimu_parallel_grasp_place_candidate(
     item["jimu_parallel_world_z_yaw_deg"] = float(yaw_delta_deg)
     item["jimu_parallel_exact_target_pose"] = bool(exact_grid16_target_pose)
     item["jimu_triangle_release_pose_override"] = bool(release_pose_override is not None)
+    if floor_edge_drop:
+        final_flat_T = np.asarray(T_world_obj_target, dtype=np.float32).reshape(4, 4).copy()
+        release_T = predicted_obj.copy()
+        item["jimu_floor_edge_drop"] = True
+        item["jimu_floor_release_pose_is_tilted"] = True
+        item["jimu_floor_grasped_edge_id"] = str(place_candidate.get("jimu_floor_grasped_edge_id", ""))
+        item["jimu_floor_selected_contact_edge_id"] = str(place_candidate.get("jimu_floor_selected_contact_edge_id", ""))
+        item["jimu_floor_existing_floor_role"] = str(place_candidate.get("jimu_floor_existing_floor_role", ""))
+        item["jimu_floor_contact_edge_is_not_grasped_edge"] = bool(
+            place_candidate.get("jimu_floor_contact_edge_is_not_grasped_edge", False)
+        )
+        item["jimu_floor_release_tilt_deg"] = float(place_candidate.get("jimu_floor_release_tilt_deg", 0.0) or 0.0)
+        item["jimu_floor_release_edge_gap_m"] = float(place_candidate.get("jimu_floor_release_edge_gap_m", 0.0) or 0.0)
+        item["jimu_floor_release_edge_parallel_error_deg"] = float(
+            place_candidate.get("jimu_floor_release_edge_parallel_error_deg", 999.0) or 999.0
+        )
+        item["jimu_floor_settle_final_edge_gap_m"] = float(place_candidate.get("jimu_floor_settle_final_edge_gap_m", 0.0) or 0.0)
+        item["jimu_floor_release_edge_axis_offset_m"] = float(place_candidate.get("jimu_floor_release_edge_axis_offset_m", 999.0))
+        item["jimu_floor_release_edge_overlap_ratio"] = float(place_candidate.get("jimu_floor_release_edge_overlap_ratio", 0.0))
+        item["floor_edge_drop_target_deviation_m"] = float(place_candidate.get("floor_edge_drop_target_deviation_m", 0.0))
+        item["floor_edge_drop_axis_sample_m"] = float(place_candidate.get("floor_edge_drop_axis_sample_m", 0.0))
+        item["floor_edge_drop_gap_sample_m"] = float(place_candidate.get("floor_edge_drop_gap_sample_m", 0.0))
+        item["jimu_floor_release_tcp_z"] = float(place_candidate.get("jimu_floor_release_tcp_z", T_world_tcp_release[2, 3]) or 0.0)
+        item["jimu_floor_tilted_T_world_obj_release"] = release_T.copy()
+        item["jimu_floor_final_flat_T_world_obj"] = final_flat_T.copy()
+        item["jimu_floor_settle_correction_used"] = True
+        item["jimu_floor_retreat_direction_source"] = "grasp_tilt_release_to_hover"
+        item["jimu_floor_retreat_requires_partial_open"] = True
+        if floor_edge_drop_free_yaw:
+            item["jimu_floor_release_yaw_alignment_used"] = True
     if release_pose_override_source:
         item["jimu_triangle_release_pose_override_source"] = release_pose_override_source
         item["jimu_triangle_release_override_predicted_goal_pos_err_m"] = float(
@@ -5582,6 +5759,31 @@ def _select_jimu_grid16_parallel_place_source_candidates(place_candidates, args,
     if not ordered:
         return []
     source = str(source_name or "").lower()
+    if direct._is_jimu_floor_source_name(source):
+        floor_ordered = direct._jimu_floor_sort_place_candidates(ordered)
+        try:
+            limit = max(1, min(int(getattr(args, "jimu_floor_edge_drop_parallel_place_sources_per_grasp", 9) or 9), 9))
+        except Exception:
+            limit = 9
+        selected: list[dict] = []
+        seen: set[tuple] = set()
+        for item in floor_ordered:
+            key = (
+                direct._pose_dedupe_key(item.get("pose")),
+                direct._pose_dedupe_key(item.get("release_pose", item.get("place_pose"))),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            selected.append(item)
+            if len(selected) >= limit:
+                break
+        if selected:
+            print(
+                f"[floor-edge-drop] {source_name}: selected {len(selected)} tilted non-grasped-edge place source(s): "
+                + ", ".join(str(item.get("label", "")) for item in selected[:6])
+            )
+            return selected
     if _jimu_is_triangle_second_layer_role(args, source):
         def triangle_distance_mm(item: dict, token: str) -> float:
             label = str(item.get("label", "") or "").lower()
@@ -6939,31 +7141,35 @@ def _jimu_start_collision_diagnosis(planner, args_ns, candidates, label: str, di
             except Exception:
                 pass
     attached_disabled_diag = None
-    try:
-        disabled_attached = direct._set_world_collision_for_links(
-            planner,
-            ["attached_object"],
-            enabled=False,
-            label=f"{label}_jimu_start_collision_diag_attached_disabled",
-        )
-        attached_valid, attached_status = planner.check_start_state(start_q)
-        attached_disabled_diag = {
-            "valid": bool(attached_valid),
-            "status": str(attached_status),
-            "disabled_links": list(disabled_attached or []),
-        }
-    except Exception as exc:
-        attached_disabled_diag = {"error": f"{type(exc).__name__}: {exc}"}
-    finally:
+    source_name = direct.curobo_wrapper.normalize_object_name(getattr(args_ns, "object_name", None))
+    if direct._is_jimu_floor_source_name(source_name):
+        attached_disabled_diag = {"skipped": "floor_dynamic_link_toggle_native_risk"}
+    else:
         try:
-            direct._set_world_collision_for_links(
+            disabled_attached = direct._set_world_collision_for_links(
                 planner,
                 ["attached_object"],
-                enabled=True,
+                enabled=False,
                 label=f"{label}_jimu_start_collision_diag_attached_disabled",
             )
-        except Exception:
-            pass
+            attached_valid, attached_status = planner.check_start_state(start_q)
+            attached_disabled_diag = {
+                "valid": bool(attached_valid),
+                "status": str(attached_status),
+                "disabled_links": list(disabled_attached or []),
+            }
+        except Exception as exc:
+            attached_disabled_diag = {"error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            try:
+                direct._set_world_collision_for_links(
+                    planner,
+                    ["attached_object"],
+                    enabled=True,
+                    label=f"{label}_jimu_start_collision_diag_attached_disabled",
+                )
+            except Exception:
+                pass
     bottom_z = None
     try:
         bottom_z = direct._attached_sphere_bottom_z(planner, start_q)
@@ -7297,8 +7503,24 @@ def _jimu_partial_release_sim_gripper_value(args: argparse.Namespace | None) -> 
     return float(open_value + (close_value - open_value) * fraction_closed)
 
 
+def _jimu_partial_release_required_for_role(args: argparse.Namespace | None) -> bool:
+    if args is None:
+        return False
+    if not bool(getattr(args, "jimu_center_floor_expanded_roof", False)):
+        return True
+    role = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if role is None:
+        role = direct.curobo_wrapper.normalize_object_name(getattr(args, "_single_scene_active_object_name", None))
+    spec = get_active_jimu_structure().role_specs.get(str(role or ""))
+    return _jimu_is_triangle_second_layer_role(args, role) or (spec is not None and _jimu_role_kind(spec) == "floor")
+
+
 def _jimu_partial_release_enabled(args: argparse.Namespace | None) -> bool:
-    return bool(args is not None and getattr(args, "jimu_partial_open_during_post_place_clearance", True))
+    return bool(
+        args is not None
+        and getattr(args, "jimu_partial_open_during_post_place_clearance", True)
+        and _jimu_partial_release_required_for_role(args)
+    )
 
 
 @contextmanager
@@ -7358,6 +7580,8 @@ def sync_demo_gripper_state_jimu(demo, closed: bool, steps: int = 3):
     sim_value = _jimu_partial_release_sim_gripper_value(args)
     min_steps = int(max(getattr(args, "sim_gripper_sync_min_steps", 20), 0))
     total_steps = max(int(steps), min_steps)
+    role = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    target_factor = float(max(getattr(args, "jimu_partial_open_target_width_factor", 2.0), 1.0))
     try:
         demo.hold_current_and_set_gripper(sim_value, steps=total_steps)
         direct.targeted.base.refresh_frozen_active_object_pose(demo)
@@ -7366,9 +7590,24 @@ def sync_demo_gripper_state_jimu(demo, closed: bool, steps: int = 3):
         direct.targeted.base.update_attached_box_visual(demo)
         gap = direct.targeted.base.get_sim_gripper_pad_gap(demo)
         gap_text = "unknown" if gap is None else f"{gap:.4f} m"
+        setattr(args, "_jimu_release_partial_open_used", True)
+        setattr(args, "_jimu_release_partial_open_role", role)
+        setattr(args, "_jimu_release_partial_open_target_width_factor", target_factor)
+        direct._record_profile(
+            args,
+            "jimu_partial_open_before_retreat",
+            success=True,
+            status="PARTIAL_OPEN",
+            object_name=role,
+            partial_open_width_before_retreat="a",
+            partial_open_width_target=f"{target_factor:g}a",
+            partial_open_width_factor=target_factor,
+            partial_gripper_value=float(sim_value),
+            full_open_gripper_value=float(getattr(args, "gripper_open", -1.0)),
+        )
         print(
             "[jimu gripper] simulated partial release open before clearance: "
-            f"value={sim_value:.3f}, steps={total_steps}, pad_gap={gap_text}"
+            f"value={sim_value:.3f}, target_width~{target_factor:g}a, steps={total_steps}, pad_gap={gap_text}"
         )
     except Exception as exc:
         print(f"[warn] failed to sync simulated partial release gripper state: {exc}")
@@ -7585,6 +7824,18 @@ def build_arg_parser():
         help="Room grid cells for --jimu-structure-preset custom_room_grid, for example: 0,0;1,0;0,-1.",
     )
     parser.add_argument(
+        "--jimu-center-floor-expanded-roof",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Build the center-floor expanded roof task with four placed surrounding floors, four center shared-edge walls, and four second-layer triangles.",
+    )
+    parser.add_argument(
+        "--jimu-build-stage",
+        choices=["all", "floor_expansion_only"],
+        default="all",
+        help="Restrict the center-floor expanded task to a validation stage.",
+    )
+    parser.add_argument(
         "--jimu-source-stack-mode",
         dest="jimu_source_stack_mode",
         action="store_true",
@@ -7794,7 +8045,7 @@ def build_arg_parser():
         "--jimu-stable-native-v14-subprocess-motiongen",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Experimental v14 diagnostic path: run small triangle transport-hover MotionGen calls from captured replay artifacts in a fresh subprocess.",
+        help="Experimental v14 diagnostic path: run small floor/triangle transport-hover MotionGen calls from captured replay artifacts in a fresh subprocess.",
     )
     add_arg_if_missing("--jimu-stable-native-v14-subprocess-motiongen-max-candidates", type=int, default=1)
     add_arg_if_missing("--jimu-stable-native-v14-subprocess-motiongen-timeout-s", type=float, default=90.0)
@@ -7822,7 +8073,7 @@ def build_arg_parser():
         "--jimu-stable-native-v15-session-reset-before-triangle-transport",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Experimental v15 diagnostic path: rebuild the active CuRobo native session before triangle transport-hover without changing candidates or strict gates.",
+        help="Experimental v15 diagnostic path: rebuild the active CuRobo native session before floor/triangle transport-hover without changing candidates or strict gates.",
     )
     add_arg_if_missing(
         "--jimu-stable-native-v16-phase-child",
@@ -8217,6 +8468,28 @@ def build_arg_parser():
         help="Partial release opening as a fraction from full-open to closed; 0=open, 1=closed.",
     )
     parser.add_argument(
+        "--jimu-partial-open-target-width-factor",
+        type=float,
+        default=2.0,
+        help="Semantic release target for Jimu partial opening: if grasped width is a, first open to about factor*a before retreat.",
+    )
+    parser.add_argument("--jimu-floor-edge-drop-tilt-degs", type=float, nargs="+", default=[30.0, 20.0, 40.0])
+    parser.add_argument("--jimu-floor-edge-drop-axis-offsets-m", type=float, nargs="+", default=[0.0])
+    parser.add_argument("--jimu-floor-edge-drop-gap-offsets-m", type=float, nargs="+", default=[0.0])
+    parser.add_argument("--jimu-floor-edge-drop-pre-place-distances-m", type=float, nargs="+", default=[0.050])
+    parser.add_argument("--jimu-floor-edge-drop-min-edge-overlap-ratio", type=float, default=0.85)
+    parser.add_argument("--jimu-floor-edge-drop-max-target-deviation-m", type=float, default=0.020)
+    parser.add_argument(
+        "--jimu-floor-edge-drop-expanded-sampler",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable wider floor edge-drop edge/offset/pre-place sampling for diagnostics after the stable main sampler fails.",
+    )
+    parser.add_argument("--jimu-floor-edge-drop-primary-contact-limit", type=int, default=1)
+    parser.add_argument("--jimu-floor-edge-drop-expanded-contact-limit", type=int, default=6)
+    parser.add_argument("--jimu-floor-edge-drop-max-release-variants", type=int, default=12)
+    parser.add_argument("--jimu-floor-edge-drop-transport-batch-size", type=int, default=1)
+    parser.add_argument(
         "--jimu-full-open-after-post-place-clearance",
         dest="jimu_full_open_after_post_place_clearance",
         action="store_true",
@@ -8245,6 +8518,13 @@ def build_arg_parser():
 
 def parse_args():
     args = build_arg_parser().parse_args()
+    if bool(getattr(args, "jimu_center_floor_expanded_roof", False)):
+        args.jimu_structure_preset = CENTER_FLOOR_EXPANDED_ROOF_PRESET
+        args.jimu_build_layers = "two"
+        args.jimu_second_layer_triangle_profile = True
+        args.jimu_full_roof_robust_reliable_v11 = True
+        args.jimu_partial_open_during_post_place_clearance = True
+        args.jimu_full_open_after_post_place_clearance = True
     if not bool(getattr(args, "jimu_full_roof_v9_disable_native_fd_stdout_suppression", True)):
         args.jimu_full_roof_disable_native_fd_stdout_suppression = False
     if bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)):
@@ -8322,7 +8602,11 @@ def parse_args():
     default_pick_roles = _default_pick_roles_for_layers(getattr(args, "jimu_build_layers", "two"))
     if bool(getattr(args, "jimu_start_from_built_first_layer", False)):
         default_pick_roles = [role for role in default_pick_roles if role in set(JIMU_SECOND_LAYER_ROLES)]
+    if str(getattr(args, "jimu_build_stage", "all") or "all") == "floor_expansion_only":
+        default_pick_roles = [role for role in default_pick_roles if _jimu_role_kind(get_active_jimu_structure().role_specs[role]) == "floor"]
     default_scene_roles = _default_scene_roles_for_layers(getattr(args, "jimu_build_layers", "two"))
+    if str(getattr(args, "jimu_build_stage", "all") or "all") == "floor_expansion_only":
+        default_scene_roles = [JIMU_FLOOR_ROLE, *default_pick_roles]
     if _argv_has_option("--cycle-object-names"):
         args.cycle_object_names = _split_names(getattr(args, "cycle_object_names", None)) or default_pick_roles
     else:

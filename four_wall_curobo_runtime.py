@@ -71,6 +71,11 @@ def _native_stage_asset_family(args, source_name: str | None = None) -> str:
         or getattr(args, "object_name", None)
     )
     try:
+        if source is not None and _is_jimu_floor_source_name(source):
+            return "floor"
+    except Exception:
+        pass
+    try:
         if _is_jimu_triangle_source(args, source):
             return "triangle"
     except Exception:
@@ -386,13 +391,19 @@ def _should_use_stable_native_subprocess_motiongen(
         return False
     if not _jimu_full_roof_robust_reliable_v11_enabled(args):
         return False
-    if _native_stage_asset_family(args) != "triangle":
+    if _native_stage_asset_family(args) not in {"triangle", "floor"}:
         return False
-    if str(native_stage) != "joint_search_transport_hover":
+    stage_text = str(native_stage)
+    family = _native_stage_asset_family(args)
+    if stage_text != "joint_search_transport_hover" and not (
+        family == "floor" and stage_text == "transport_to_hover"
+    ):
         return False
-    if str(motiongen_api) != "plan_batch_start_goal_pairs":
+    if str(motiongen_api) not in {"plan_batch_start_goal_pairs", "plan_to_pose", "plan_goalset_to_poses", "plan_batch_to_poses"}:
         return False
     cap = int(getattr(args, "jimu_stable_native_v14_subprocess_motiongen_max_candidates", 1) or 1)
+    if family == "floor":
+        cap = max(cap, 2)
     return int(candidate_count) <= max(cap, 1)
 
 
@@ -427,9 +438,10 @@ def _should_use_stable_native_v15_session_reset(args, label: str) -> bool:
         return False
     if not _jimu_full_roof_robust_reliable_v11_enabled(args):
         return False
-    if _native_stage_asset_family(args) != "triangle":
+    if _native_stage_asset_family(args) not in {"triangle", "floor"}:
         return False
-    return "joint_transport_hover" in str(label or "").lower()
+    label_text = str(label or "").lower()
+    return "joint_transport_hover" in label_text or "transport_to_hover" in label_text
 
 
 def _stable_native_v15_session_reset(
@@ -722,15 +734,19 @@ def _collision_world_replay_dir(args) -> Path | None:
 def _should_capture_native_motiongen_replay(args, native_stage: str) -> bool:
     if not _jimu_full_roof_robust_reliable_v11_enabled(args):
         return False
-    if _native_stage_asset_family(args) != "triangle":
+    family = _native_stage_asset_family(args)
+    if family not in {"triangle", "floor"}:
         return False
-    return str(native_stage) == "joint_search_transport_hover"
+    stage_text = str(native_stage)
+    return stage_text == "joint_search_transport_hover" or (
+        family == "floor" and stage_text == "transport_to_hover"
+    )
 
 
 def _should_capture_collision_world_replay(args, label: str) -> bool:
     if not _jimu_full_roof_robust_reliable_v11_enabled(args):
         return False
-    if _native_stage_asset_family(args) != "triangle":
+    if _native_stage_asset_family(args) not in {"triangle", "floor"}:
         return False
     label_text = str(label or "").lower()
     return "joint_transport_hover" in label_text or "transport" in label_text
@@ -823,6 +839,105 @@ def _write_native_motiongen_replay_artifact(
     call_kwargs: dict | None = None,
 ) -> Path | None:
     if args is None or not _should_capture_native_motiongen_replay(args, native_stage):
+        return None
+    out_dir = _motiongen_replay_dir(args)
+    if out_dir is None:
+        return None
+    labels = list(getattr(_PROFILE_THREAD_LOCAL, "native_selected_candidate_labels", []) or [])
+    try:
+        counter = int(getattr(args, "_native_motiongen_replay_counter", 0) or 0) + 1
+        setattr(args, "_native_motiongen_replay_counter", counter)
+    except Exception:
+        counter = int(time.time() * 1000) % 1000000
+    source = curobo_wrapper.normalize_object_name(
+        getattr(args, "_single_scene_active_object_name", None) or getattr(args, "object_name", None)
+    )
+    cycle_index = int(getattr(args, "_single_scene_cycle_idx", 0) or 0)
+    api = str(motiongen_api)
+    name_hash = _stable_short_hash(
+        {
+            "cycle": cycle_index,
+            "source": source,
+            "api": api,
+            "labels": labels,
+            "world_revision": int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        },
+        length=8,
+    )
+    api_short = {
+        "plan_batch_start_goal_pairs": "pbsgp",
+        "plan_batch_to_poses": "pbtp",
+        "plan_goalset_to_poses": "pgsp",
+        "plan_to_joint_state": "ptjs",
+        "plan_to_pose": "ptp",
+    }.get(api, re.sub(r"[^A-Za-z0-9_]+", "_", api)[:16] or "motiongen")
+    out_path = out_dir / f"replay_{counter:04d}_{api_short}_{name_hash}.json"
+    planner_config_payload = _materialize_planner_config_for_replay(
+        _planner_config_replay_payload(planner),
+        out_dir,
+    )
+    start_q_items = _replay_sequence(start_qs)
+    goal_pose_items = _replay_sequence(goal_poses)
+    goal_q_items = _replay_sequence(goal_qs)
+    goal_pose_payload = []
+    for pose in goal_pose_items:
+        try:
+            goal_pose_payload.append(_planner_pose_to_replay_dict(planner, pose))
+        except Exception as exc:
+            goal_pose_payload.append({"error": f"{type(exc).__name__}: {exc}", "raw": _json_safe_for_replay(pose)})
+    payload = {
+        "schema_version": 1,
+        "created_at_s": time.time(),
+        "motiongen_api": api,
+        "native_stage": str(native_stage),
+        "cycle_index": cycle_index,
+        "source_role": source,
+        "asset_family": _native_stage_asset_family(args, source),
+        "target_floor_xy": _native_stage_target_floor_xy(args),
+        "candidate_labels": labels,
+        "candidate_count": int(max(len(start_q_items), len(goal_pose_payload), len(goal_q_items), len(labels))),
+        "selected_obstacle_names": [str(x) for x in list(getattr(args, "selected_obstacle_object_names", []) or [])],
+        "world_revision": int(getattr(planner, "_jimu_world_revision", 0) or 0),
+        "planner_config": planner_config_payload,
+        "world": {
+            "cuboids_in_base": _json_safe_for_replay(getattr(planner, "_jimu_last_world_cuboids_in_base", []) or []),
+            "meshes_in_base": _json_safe_for_replay(getattr(planner, "_jimu_last_world_meshes_in_base", []) or []),
+            "signature": _json_safe_for_replay(getattr(planner, "_persistent_world_signature", None)),
+        },
+        "attached_payload": _json_safe_for_replay(getattr(planner, "_jimu_last_attach_payload_artifact", None)),
+        "disabled_links_tuple": tuple(sorted(str(x) for x in list(getattr(planner, "_disabled_collision_links", set()) or set()) if str(x))),
+        "motiongen_instance_id": id(getattr(planner, "motion_gen", None)),
+        "start_qs": _json_safe_for_replay(start_q_items),
+        "goal_poses": goal_pose_payload,
+        "goal_qs": _json_safe_for_replay(goal_q_items),
+        "call_kwargs": _json_safe_for_replay(call_kwargs or {}),
+    }
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        tmp_path.replace(out_path)
+        setattr(args, "_native_motiongen_last_replay_artifact", str(out_path))
+        _write_native_stage_checkpoint(
+            args,
+            "native_motiongen_replay_capture",
+            phase="written",
+            replay_artifact=str(out_path),
+            motiongen_api=api,
+            candidate_count=int(payload["candidate_count"]),
+            selected_candidate_labels=labels,
+            world_revision=int(payload["world_revision"]),
+            motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
+        )
+        return out_path
+    except Exception as exc:
+        _write_native_stage_checkpoint(
+            args,
+            "native_motiongen_replay_capture",
+            phase="write_failed",
+            motiongen_api=api,
+            error=f"{type(exc).__name__}: {exc}",
+        )
         return None
 
 
@@ -948,98 +1063,6 @@ def _write_collision_world_replay_artifact(
             "native_collision_world_replay_capture",
             phase="write_failed",
             label=label,
-            error=f"{type(exc).__name__}: {exc}",
-        )
-        return None
-    out_dir = _motiongen_replay_dir(args)
-    if out_dir is None:
-        return None
-    labels = list(getattr(_PROFILE_THREAD_LOCAL, "native_selected_candidate_labels", []) or [])
-    try:
-        counter = int(getattr(args, "_native_motiongen_replay_counter", 0) or 0) + 1
-        setattr(args, "_native_motiongen_replay_counter", counter)
-    except Exception:
-        counter = int(time.time() * 1000) % 1000000
-    source = curobo_wrapper.normalize_object_name(
-        getattr(args, "_single_scene_active_object_name", None) or getattr(args, "object_name", None)
-    )
-    cycle_index = int(getattr(args, "_single_scene_cycle_idx", 0) or 0)
-    api = str(motiongen_api)
-    name_hash = _stable_short_hash(
-        {
-            "cycle": cycle_index,
-            "source": source,
-            "api": api,
-            "labels": labels,
-            "world_revision": int(getattr(planner, "_jimu_world_revision", 0) or 0),
-        },
-        length=8,
-    )
-    out_path = out_dir / f"replay_{counter:04d}_cycle{cycle_index:02d}_{source or 'unknown'}_{api}_{name_hash}.json"
-    planner_config_payload = _materialize_planner_config_for_replay(
-        _planner_config_replay_payload(planner),
-        out_dir,
-    )
-    start_q_items = _replay_sequence(start_qs)
-    goal_pose_items = _replay_sequence(goal_poses)
-    goal_q_items = _replay_sequence(goal_qs)
-    goal_pose_payload = []
-    for pose in goal_pose_items:
-        try:
-            goal_pose_payload.append(_planner_pose_to_replay_dict(planner, pose))
-        except Exception as exc:
-            goal_pose_payload.append({"error": f"{type(exc).__name__}: {exc}", "raw": _json_safe_for_replay(pose)})
-    payload = {
-        "schema_version": 1,
-        "created_at_s": time.time(),
-        "motiongen_api": api,
-        "native_stage": str(native_stage),
-        "cycle_index": cycle_index,
-        "source_role": source,
-        "asset_family": _native_stage_asset_family(args, source),
-        "target_floor_xy": _native_stage_target_floor_xy(args),
-        "candidate_labels": labels,
-        "candidate_count": int(max(len(start_q_items), len(goal_pose_payload), len(goal_q_items), len(labels))),
-        "selected_obstacle_names": [str(x) for x in list(getattr(args, "selected_obstacle_object_names", []) or [])],
-        "world_revision": int(getattr(planner, "_jimu_world_revision", 0) or 0),
-        "planner_config": planner_config_payload,
-        "world": {
-            "cuboids_in_base": _json_safe_for_replay(getattr(planner, "_jimu_last_world_cuboids_in_base", []) or []),
-            "meshes_in_base": _json_safe_for_replay(getattr(planner, "_jimu_last_world_meshes_in_base", []) or []),
-            "signature": _json_safe_for_replay(getattr(planner, "_persistent_world_signature", None)),
-        },
-        "attached_payload": _json_safe_for_replay(getattr(planner, "_jimu_last_attach_payload_artifact", None)),
-        "disabled_links_tuple": tuple(sorted(str(x) for x in list(getattr(planner, "_disabled_collision_links", set()) or set()) if str(x))),
-        "motiongen_instance_id": id(getattr(planner, "motion_gen", None)),
-        "start_qs": _json_safe_for_replay(start_q_items),
-        "goal_poses": goal_pose_payload,
-        "goal_qs": _json_safe_for_replay(goal_q_items),
-        "call_kwargs": _json_safe_for_replay(call_kwargs or {}),
-    }
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = out_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        tmp_path.replace(out_path)
-        setattr(args, "_native_motiongen_last_replay_artifact", str(out_path))
-        _write_native_stage_checkpoint(
-            args,
-            "native_motiongen_replay_capture",
-            phase="written",
-            replay_artifact=str(out_path),
-            motiongen_api=api,
-            candidate_count=int(payload["candidate_count"]),
-            selected_candidate_labels=labels,
-            world_revision=int(payload["world_revision"]),
-            motiongen_instance_id=id(getattr(planner, "motion_gen", None)),
-        )
-        return out_path
-    except Exception as exc:
-        _write_native_stage_checkpoint(
-            args,
-            "native_motiongen_replay_capture",
-            phase="write_failed",
-            motiongen_api=api,
             error=f"{type(exc).__name__}: {exc}",
         )
         return None
@@ -1335,6 +1358,51 @@ def _detach_curobo_plan_result(result):
     return result
 
 
+def _sanitize_floor_edge_drop_transport_winner(item: dict) -> dict:
+    """Return a native-free floor transport winner for the caller.
+
+    Floor edge-drop transport may run MotionGen through a subprocess replay, but
+    the candidate dictionary can still carry native-heavy result/debug objects.
+    The floor release/settle gates only need the poses, copied joint path, and
+    scalar metrics, so strip planner result handles before crossing the function
+    return boundary.
+    """
+    if not isinstance(item, dict) or not bool(item.get("jimu_floor_edge_drop", False)):
+        return item
+    cleaned = dict(item)
+    for key in ("result", "raw_result", "planner_pose", "terminal_align"):
+        cleaned.pop(key, None)
+    for key in (
+        "q_path",
+        "q_pre_place_path",
+        "q_place_path",
+        "q_post_place_clearance_path",
+    ):
+        value = cleaned.get(key)
+        if value is not None:
+            cleaned[key] = [np.asarray(q, dtype=np.float32).reshape(-1)[:7].copy() for q in list(value or [])]
+    for key in (
+        "q_goal",
+        "q_hover",
+        "q_release",
+        "fast_chain_hover_q",
+        "fast_chain_release_q",
+        "prefilter_q_goal",
+        "prefilter_start_q",
+    ):
+        value = cleaned.get(key)
+        if value is not None:
+            try:
+                cleaned[key] = np.asarray(value, dtype=np.float32).reshape(-1)[:7].copy()
+            except Exception:
+                cleaned.pop(key, None)
+    if isinstance(cleaned.get("metrics"), dict):
+        cleaned["metrics"] = dict(cleaned["metrics"])
+    if isinstance(cleaned.get("selected_transport_cheap_score_terms"), dict):
+        cleaned["selected_transport_cheap_score_terms"] = dict(cleaned["selected_transport_cheap_score_terms"])
+    return cleaned
+
+
 def _should_detach_native_motiongen_result(planner) -> bool:
     if getattr(planner, "_jimu_motiongen_planner_view_key", None) is not None:
         return True
@@ -1401,8 +1469,9 @@ def _subprocess_failure_plan_results(status: str, count: int) -> list[CuRoboPlan
 
 def _run_native_motiongen_replay_subprocess(args, replay_path: Path, *, expected_count: int) -> list[CuRoboPlanResult]:
     replay_path = replay_path.expanduser().resolve()
-    result_path = replay_path.with_name(replay_path.stem + "_result.json")
-    log_path = replay_path.with_name(replay_path.stem + "_subprocess.log")
+    short_name = _stable_short_hash(str(replay_path), length=12)
+    result_path = replay_path.with_name(f"replay_result_{short_name}.json")
+    log_path = replay_path.with_name(f"replay_log_{short_name}.txt")
     task_path = Path(__file__).resolve().with_name("four_wall_task.py")
     cmd = [
         sys.executable,
@@ -1410,6 +1479,8 @@ def _run_native_motiongen_replay_subprocess(args, replay_path: Path, *, expected
         str(task_path),
         "--jimu-replay-native-motiongen-case",
         str(replay_path),
+        "--jimu-replay-native-motiongen-result-path",
+        str(result_path),
     ]
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1425,6 +1496,7 @@ def _run_native_motiongen_replay_subprocess(args, replay_path: Path, *, expected
         candidate_count=int(expected_count),
     )
     try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("w", encoding="utf-8") as log_file:
             completed = subprocess.run(
                 cmd,
@@ -1620,7 +1692,7 @@ def _profile_plan_to_pose(planner, *args, **kwargs):
         _bump_profile_counter("graph_call_count")
     native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
     native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_to_pose")
-    _write_native_motiongen_replay_artifact(
+    replay_artifact = _write_native_motiongen_replay_artifact(
         planner,
         native_args,
         native_stage,
@@ -1629,6 +1701,23 @@ def _profile_plan_to_pose(planner, *args, **kwargs):
         goal_poses=[args[1]] if len(args) > 1 else [],
         call_kwargs=kwargs,
     )
+    if (
+        replay_artifact is not None
+        and _should_use_stable_native_subprocess_motiongen(
+            native_args,
+            native_stage,
+            "plan_to_pose",
+            candidate_count=1,
+        )
+    ):
+        results = _run_native_motiongen_replay_subprocess(
+            native_args,
+            replay_artifact,
+            expected_count=1,
+        )
+        result = results[0] if results else CuRoboPlanResult(success=False, status="V14_SUBPROCESS_NO_RESULT")
+        _count_motiongen_result(result)
+        return result
     with _native_stage_checkpoint(
         native_args,
         native_stage,
@@ -1721,7 +1810,7 @@ def _profile_plan_goalset_to_poses(planner, *args, **kwargs):
         _bump_profile_counter("graph_call_count")
     native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
     native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_goalset_to_poses")
-    _write_native_motiongen_replay_artifact(
+    replay_artifact = _write_native_motiongen_replay_artifact(
         planner,
         native_args,
         native_stage,
@@ -1730,6 +1819,27 @@ def _profile_plan_goalset_to_poses(planner, *args, **kwargs):
         goal_poses=args[1] if len(args) > 1 else [],
         call_kwargs=kwargs,
     )
+    try:
+        candidate_count = len(args[1] if len(args) > 1 else kwargs.get("goal_poses", []) or [])
+    except Exception:
+        candidate_count = 0
+    if (
+        replay_artifact is not None
+        and _should_use_stable_native_subprocess_motiongen(
+            native_args,
+            native_stage,
+            "plan_goalset_to_poses",
+            candidate_count=max(int(candidate_count), 1),
+        )
+    ):
+        results = _run_native_motiongen_replay_subprocess(
+            native_args,
+            replay_artifact,
+            expected_count=1,
+        )
+        result = results[0] if results else CuRoboPlanResult(success=False, status="V14_SUBPROCESS_NO_RESULT")
+        _count_motiongen_result(result)
+        return result
     with _native_stage_checkpoint(
         native_args,
         native_stage,
@@ -1753,7 +1863,7 @@ def _profile_plan_batch_to_poses(planner, *args, **kwargs):
         _bump_profile_counter("graph_call_count")
     native_args = getattr(_PROFILE_THREAD_LOCAL, "native_args", None)
     native_stage = str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or "plan_batch_to_poses")
-    _write_native_motiongen_replay_artifact(
+    replay_artifact = _write_native_motiongen_replay_artifact(
         planner,
         native_args,
         native_stage,
@@ -1762,10 +1872,29 @@ def _profile_plan_batch_to_poses(planner, *args, **kwargs):
         goal_poses=args[1] if len(args) > 1 else [],
         call_kwargs=kwargs,
     )
+    try:
+        candidate_count = len(args[1] if len(args) > 1 else kwargs.get("goal_poses", []) or [])
+    except Exception:
+        candidate_count = 0
+    if (
+        replay_artifact is not None
+        and _should_use_stable_native_subprocess_motiongen(
+            native_args,
+            native_stage,
+            "plan_batch_to_poses",
+            candidate_count=int(candidate_count),
+        )
+    ):
+        return _run_native_motiongen_replay_subprocess(
+            native_args,
+            replay_artifact,
+            expected_count=int(candidate_count),
+        )
     with _native_stage_checkpoint(
         native_args,
         native_stage,
         motiongen_api="plan_batch_to_poses",
+        candidate_count=int(candidate_count),
         **_motiongen_planner_view_checkpoint_fields(planner),
     ):
         with _CUROBO_GPU_LOCK:
@@ -2451,6 +2580,14 @@ def _profile_stage(args, stage_name: str, **fields):
         rec.setdefault("traceback_tail", traceback.format_exc()[-4000:])
         raise
     finally:
+        if str(stage_name) == "transport_to_hover":
+            _write_native_stage_checkpoint(
+                args,
+                "profile_stage_exit",
+                phase="enter",
+                profiled_stage=str(stage_name),
+                source_role=str(_current_source_object_name(args) or ""),
+            )
         rec["elapsed_ms"] = round((time.perf_counter() - start_t) * 1000.0, 3)
         if not bool(getattr(_PROFILE_THREAD_LOCAL, "suspend_counters", False)):
             for key, value in _profile_counter_delta(counter_start).items():
@@ -2460,7 +2597,23 @@ def _profile_stage(args, stage_name: str, **fields):
                 rec.setdefault("ik_batch_size_hist", ik_batch_size_hist)
         if "candidate_count" in rec and "candidate_count_in" not in rec:
             rec["candidate_count_in"] = rec.get("candidate_count")
+        if str(stage_name) == "transport_to_hover":
+            _write_native_stage_checkpoint(
+                args,
+                "profile_stage_exit",
+                phase="before_record",
+                profiled_stage=str(stage_name),
+                source_role=str(_current_source_object_name(args) or ""),
+            )
         _record_profile(args, stage_name, **rec)
+        if str(stage_name) == "transport_to_hover":
+            _write_native_stage_checkpoint(
+                args,
+                "profile_stage_exit",
+                phase="after_record",
+                profiled_stage=str(stage_name),
+                source_role=str(_current_source_object_name(args) or ""),
+            )
         if prev_native_args is None:
             try:
                 delattr(_PROFILE_THREAD_LOCAL, "native_args")
@@ -2475,6 +2628,14 @@ def _profile_stage(args, stage_name: str, **fields):
                 pass
         else:
             _PROFILE_THREAD_LOCAL.native_stage = prev_native_stage
+        if str(stage_name) == "transport_to_hover":
+            _write_native_stage_checkpoint(
+                args,
+                "profile_stage_exit",
+                phase="exit",
+                profiled_stage=str(stage_name),
+                source_role=str(_current_source_object_name(args) or ""),
+            )
 
 
 def _print_profile_summary() -> None:
@@ -2803,8 +2964,14 @@ def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
     report_path = report_dir / f"{run_name}_{timestamp}_full_roof_fast_v7_report.json"
     first_roles = {"right_wall", "back_wall", "left_wall", "front_wall"}
     second_roles = {"right_second_wall", "back_second_wall", "left_second_wall", "front_second_wall"}
+    center_floor_expanded = bool(getattr(args, "jimu_center_floor_expanded_roof", False))
     stage_rows: list[dict[str, object]] = []
-    layer_elapsed = {"init_elapsed_s": 0.0, "square_layer_elapsed_s": 0.0, "triangle_layer_elapsed_s": 0.0}
+    layer_elapsed = {
+        "init_elapsed_s": 0.0,
+        "floor_expansion_elapsed_s": 0.0,
+        "square_layer_elapsed_s": 0.0,
+        "triangle_layer_elapsed_s": 0.0,
+    }
     execution_elapsed_s = 0.0
     planning_elapsed_s = 0.0
     cycle_outer_elapsed_s = 0.0
@@ -2819,6 +2986,13 @@ def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
     transport_dedup_removed_count = 0
     selected_transport_ranks: list[int] = []
     selected_transport_score_terms: list[dict[str, object]] = []
+    completed_objects: set[str] = set()
+    partial_open_objects: set[str] = set()
+    partial_open_width_targets: list[dict[str, object]] = []
+    floor_edge_drop_retreat_records: list[dict[str, object]] = []
+    floor_edge_drop_release_records: list[dict[str, object]] = []
+    floor_edge_drop_settle_records: list[dict[str, object]] = []
+    winner_chain_ik_preselect_records: list[dict[str, object]] = []
     execution_tokens = ("execute", "gripper", "playback", "place_hover_release", "post_gripper_close")
     motiongen_tokens = ("transport", "final_contact", "motiongen", "post_place_clearance")
     stage_summary: dict[str, dict[str, object]] = {}
@@ -2829,49 +3003,80 @@ def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
         stage = str(rec.get("stage_name", "") or "")
         obj = str(rec.get("object_name", "") or "")
         elapsed_s = float(rec.get("elapsed_ms", 0.0) or 0.0) / 1000.0
-        if elapsed_s <= 0.0:
-            continue
-        summary = stage_summary.setdefault(
-            stage,
-            {"count": 0, "success": 0, "total_s": 0.0, "max_s": 0.0, "objects": {}},
-        )
-        summary["count"] = int(summary["count"]) + 1
-        summary["success"] = int(summary["success"]) + (1 if bool(rec.get("success", False)) else 0)
-        summary["total_s"] = float(summary["total_s"]) + elapsed_s
-        summary["max_s"] = max(float(summary["max_s"]), elapsed_s)
-        objects = summary.setdefault("objects", {})
-        if isinstance(objects, dict) and obj:
-            objects[obj] = round(float(objects.get(obj, 0.0) or 0.0) + elapsed_s, 3)
-        is_outer_cycle_stage = stage in {
-            "cycle_create_or_activate_wall",
-            "cycle_run_episode_wall",
-            "cycle_total_wall",
-        }
-        if is_outer_cycle_stage:
-            cycle_outer_elapsed_s += elapsed_s
-            if stage == "cycle_total_wall" and obj:
-                cycle_total_by_object[obj] = max(cycle_total_by_object.get(obj, 0.0), elapsed_s)
-            elif stage == "cycle_run_episode_wall" and obj:
-                cycle_episode_by_object[obj] = max(cycle_episode_by_object.get(obj, 0.0), elapsed_s)
-        else:
-            planning_elapsed_s += elapsed_s
-            if obj:
-                object_profile_elapsed[obj] = object_profile_elapsed.get(obj, 0.0) + elapsed_s
-            if stage == "scene_capture":
-                layer_elapsed["init_elapsed_s"] += elapsed_s
-            elif obj in first_roles:
-                layer_elapsed["square_layer_elapsed_s"] += elapsed_s
-            elif obj in second_roles or _is_jimu_triangle_source(args, obj):
-                layer_elapsed["triangle_layer_elapsed_s"] += elapsed_s
-            if "ik" in stage:
-                graph_ik_elapsed_s += elapsed_s
-            if any(token in stage for token in motiongen_tokens):
-                motiongen_elapsed_s += elapsed_s
-            if any(token in stage for token in execution_tokens):
-                execution_elapsed_s += elapsed_s
-            if "clearance" in stage:
-                clearance_elapsed_s += elapsed_s
+        if elapsed_s > 0.0:
+            summary = stage_summary.setdefault(
+                stage,
+                {"count": 0, "success": 0, "total_s": 0.0, "max_s": 0.0, "objects": {}},
+            )
+            summary["count"] = int(summary["count"]) + 1
+            summary["success"] = int(summary["success"]) + (1 if bool(rec.get("success", False)) else 0)
+            summary["total_s"] = float(summary["total_s"]) + elapsed_s
+            summary["max_s"] = max(float(summary["max_s"]), elapsed_s)
+            objects = summary.setdefault("objects", {})
+            if isinstance(objects, dict) and obj:
+                objects[obj] = round(float(objects.get(obj, 0.0) or 0.0) + elapsed_s, 3)
+            is_outer_cycle_stage = stage in {
+                "cycle_create_or_activate_wall",
+                "cycle_run_episode_wall",
+                "cycle_total_wall",
+            }
+            if is_outer_cycle_stage:
+                cycle_outer_elapsed_s += elapsed_s
+                if stage == "cycle_total_wall" and obj:
+                    cycle_total_by_object[obj] = max(cycle_total_by_object.get(obj, 0.0), elapsed_s)
+                    if bool(rec.get("success", False)):
+                        completed_objects.add(obj)
+                elif stage == "cycle_run_episode_wall" and obj:
+                    cycle_episode_by_object[obj] = max(cycle_episode_by_object.get(obj, 0.0), elapsed_s)
+            else:
+                planning_elapsed_s += elapsed_s
+                if obj:
+                    object_profile_elapsed[obj] = object_profile_elapsed.get(obj, 0.0) + elapsed_s
+                if stage == "scene_capture":
+                    layer_elapsed["init_elapsed_s"] += elapsed_s
+                elif "_floor_" in obj:
+                    layer_elapsed["floor_expansion_elapsed_s"] += elapsed_s
+                elif obj in first_roles:
+                    layer_elapsed["square_layer_elapsed_s"] += elapsed_s
+                elif obj in second_roles or _is_jimu_triangle_source(args, obj):
+                    layer_elapsed["triangle_layer_elapsed_s"] += elapsed_s
+                if "ik" in stage:
+                    graph_ik_elapsed_s += elapsed_s
+                if any(token in stage for token in motiongen_tokens):
+                    motiongen_elapsed_s += elapsed_s
+                if any(token in stage for token in execution_tokens):
+                    execution_elapsed_s += elapsed_s
+                if "clearance" in stage:
+                    clearance_elapsed_s += elapsed_s
         if stage == "winner_chain_ik_preselect":
+            winner_chain_ik_preselect_records.append(
+                {
+                    "object_name": obj,
+                    "success": bool(rec.get("success", False)),
+                    "status": str(rec.get("status", "")),
+                    "candidate_count": rec.get("candidate_count", None),
+                    "pregrasp_ok_count": rec.get("pregrasp_ok_count", None),
+                    "grasp_ik_success_count": rec.get("grasp_ik_success_count", None),
+                    "grasp_approach_valid_count": rec.get("grasp_approach_valid_count", None),
+                    "candidate_count_after_ik": rec.get("candidate_count_after_ik", None),
+                    "paired_relation_count": rec.get("paired_paired_relation_count", rec.get("paired_relation_count", None)),
+                    "paired_hover_success_count": rec.get("paired_paired_hover_success_count", rec.get("paired_hover_success_count", None)),
+                    "paired_release_success_count": rec.get("paired_paired_release_success_count", rec.get("paired_release_success_count", None)),
+                    "paired_both_success_count": rec.get("paired_paired_both_success_count", rec.get("paired_both_success_count", None)),
+                    "paired_pair_count": rec.get("paired_paired_pair_count", rec.get("paired_pair_count", None)),
+                    "paired_missing_place_count": rec.get("paired_missing_place_count", None),
+                    "paired_missing_relation_count": rec.get("paired_missing_relation_count", None),
+                    "pregrasp_success_relations": rec.get("pregrasp_success_relations", []),
+                    "grasp_success_relations": rec.get("grasp_success_relations", []),
+                    "paired_hover_success_relations": rec.get("paired_paired_hover_success_relations", rec.get("paired_hover_success_relations", [])),
+                    "paired_release_success_relations": rec.get("paired_paired_release_success_relations", rec.get("paired_release_success_relations", [])),
+                    "paired_full_relation_relations": rec.get("paired_paired_full_relation_relations", rec.get("paired_full_relation_relations", [])),
+                    "paired_floor_edge_drop_ik_diag_samples": rec.get(
+                        "paired_paired_floor_edge_drop_ik_diag_samples",
+                        rec.get("paired_floor_edge_drop_ik_diag_samples", []),
+                    ),
+                }
+            )
             graph_ik_input_count += int(rec.get("graph_ik_input_count", rec.get("candidate_count", 0)) or 0)
             graph_ik_after_geometry_gate_count += int(
                 rec.get("graph_ik_after_geometry_gate_count", rec.get("candidate_count", 0)) or 0
@@ -2902,6 +3107,71 @@ def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
                         "terms": dict(selected_terms),
                     }
                 )
+        if stage == "jimu_partial_open_before_retreat":
+            partial_open_objects.add(obj)
+            partial_open_width_targets.append(
+                {
+                    "object_name": obj,
+                    "partial_open_width_before_retreat": rec.get("partial_open_width_before_retreat", "a"),
+                    "partial_open_width_target": rec.get("partial_open_width_target", ""),
+                    "partial_open_width_factor": rec.get("partial_open_width_factor", None),
+                    "partial_gripper_value": rec.get("partial_gripper_value", None),
+                }
+            )
+        if stage == "jimu_floor_edge_drop_retreat_direction":
+            floor_edge_drop_retreat_records.append(
+                {
+                    "object_name": obj,
+                    "success": bool(rec.get("success", False)),
+                    "status": str(rec.get("status", "")),
+                    "retreat_direction_source": str(rec.get("retreat_direction_source", "")),
+                    "retreat_distance_m": rec.get("retreat_distance_m", None),
+                    "retreat_direction_world": rec.get("retreat_direction_world", []),
+                    "partial_open_required": bool(rec.get("partial_open_required", False)),
+                }
+            )
+        if stage == "jimu_floor_edge_drop_release_gate":
+            floor_edge_drop_release_records.append(
+                {
+                    "object_name": obj,
+                    "success": bool(rec.get("success", False)),
+                    "status": str(rec.get("status", "")),
+                    "grasped_edge_id": str(rec.get("grasped_edge_id", "")),
+                    "selected_contact_edge_id": str(rec.get("selected_contact_edge_id", "")),
+                    "contact_edge_is_not_grasped_edge": bool(rec.get("contact_edge_is_not_grasped_edge", False)),
+                    "release_tilt_deg": rec.get("release_tilt_deg", None),
+                    "release_edge_gap_m": rec.get("release_edge_gap_m", None),
+                    "release_edge_parallel_error_deg": rec.get("release_edge_parallel_error_deg", None),
+                    "release_edge_axis_offset_m": rec.get("release_edge_axis_offset_m", None),
+                    "release_edge_overlap_ratio": rec.get("release_edge_overlap_ratio", None),
+                    "release_edge_min_overlap_ratio": rec.get("release_edge_min_overlap_ratio", None),
+                    "floor_edge_drop_axis_sample_m": rec.get("floor_edge_drop_axis_sample_m", None),
+                    "floor_edge_drop_gap_sample_m": rec.get("floor_edge_drop_gap_sample_m", None),
+                    "floor_edge_drop_target_deviation_m": rec.get("floor_edge_drop_target_deviation_m", None),
+                    "settle_final_edge_gap_m": rec.get("settle_final_edge_gap_m", None),
+                    "settle_final_edge_overlap_ratio": rec.get("settle_final_edge_overlap_ratio", None),
+                    "settle_final_flatness_error_deg": rec.get("settle_final_flatness_error_deg", None),
+                    "existing_floor_role": str(rec.get("existing_floor_role", "")),
+                    "matched_existing_edge": str(rec.get("matched_existing_edge", "")),
+                    "edge_metrics_recomputed": bool(rec.get("edge_metrics_recomputed", False)),
+                    "candidate_label": str(rec.get("candidate_label", "")),
+                    "candidate_variant_label": str(rec.get("candidate_variant_label", "")),
+                }
+            )
+        if stage == "jimu_floor_edge_drop_settle_correction":
+            floor_edge_drop_settle_records.append(
+                {
+                    "object_name": obj,
+                    "success": bool(rec.get("success", False)),
+                    "status": str(rec.get("status", "")),
+                    "settle_correction_used": bool(rec.get("settle_correction_used", False)),
+                    "settle_correction_valid": bool(rec.get("settle_correction_valid", False)),
+                    "release_tilt_deg": rec.get("release_tilt_deg", None),
+                    "settle_final_edge_gap_m": rec.get("settle_final_edge_gap_m", None),
+                    "settle_final_edge_overlap_ratio": rec.get("settle_final_edge_overlap_ratio", None),
+                    "settle_final_flatness_error_deg": rec.get("settle_final_flatness_error_deg", None),
+                }
+            )
         stage_rows.append(
             {
                 "stage_name": stage,
@@ -2976,6 +3246,24 @@ def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
                 "slow_objects": slow_objects,
             }
         )
+    partial_open_by_object = {
+        str(row.get("object_name", "")): dict(row)
+        for row in partial_open_width_targets
+        if str(row.get("object_name", "") or "")
+    }
+    for rows in (floor_edge_drop_release_records, floor_edge_drop_retreat_records):
+        for row in rows:
+            obj_name = str(row.get("object_name", "") or "")
+            partial_row = partial_open_by_object.get(obj_name)
+            if not partial_row:
+                continue
+            row.setdefault(
+                "partial_open_width_before_retreat",
+                partial_row.get("partial_open_width_before_retreat", "a"),
+            )
+            row.setdefault("partial_open_width_target", partial_row.get("partial_open_width_target", ""))
+            row.setdefault("partial_open_width_factor", partial_row.get("partial_open_width_factor", None))
+            row.setdefault("partial_gripper_value", partial_row.get("partial_gripper_value", None))
     report = {
         "run_name": raw_run_name,
         "created_at": timestamp,
@@ -2984,6 +3272,8 @@ def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
         "jimu_full_roof_robust_fast_v10": bool(getattr(args, "jimu_full_roof_robust_fast_v10", False)),
         "jimu_full_roof_robust_reliable_v11": bool(getattr(args, "jimu_full_roof_robust_reliable_v11", False)),
         "jimu_full_roof_robust_reliable_v12": bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)),
+        "jimu_center_floor_expanded_roof": center_floor_expanded,
+        "jimu_build_stage": str(getattr(args, "jimu_build_stage", "all") or "all"),
         "jimu_stable_native_v14_hard_refresh": bool(getattr(args, "jimu_stable_native_v14_hard_refresh", False)),
         "jimu_stable_native_v14_subprocess_motiongen": bool(
             getattr(args, "jimu_stable_native_v14_subprocess_motiongen", False)
@@ -3020,7 +3310,89 @@ def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
         "effective_square_top_pairs": int(getattr(args, "jimu_square_wall_robust_fast_top_pairs", 0) or 0),
         "effective_max_complete_chains": int(getattr(args, "jimu_batch_fast_max_complete_chains", 0) or 0),
         "effective_fast_chain_top_pairs": int(getattr(args, "fast_chain_top_pairs", 0) or 0),
+        "center_floor_initial_present": True if center_floor_expanded else None,
+        "floor_expansion_targets": 4 if center_floor_expanded else 0,
+        "floor_expansion_success_count": sum(1 for name in completed_objects if "_floor_" in name),
+        "horizontal_floor_tilt_deg": [20.0, 30.0, 40.0] if center_floor_expanded else [],
+        "floor_edge_drop_sampler": (
+            {
+                "expanded_sampler": _jimu_floor_edge_drop_expanded_sampler_enabled(args),
+                "tilt_degs": _jimu_floor_edge_drop_tilt_degs(args),
+                "axis_offsets_m": _jimu_floor_edge_drop_axis_offsets_m(args),
+                "gap_offsets_m": _jimu_floor_edge_drop_gap_offsets_m(args),
+                "pre_place_distances_m": _jimu_floor_edge_drop_pre_place_distances_m(args),
+                "min_edge_overlap_ratio": float(getattr(args, "jimu_floor_edge_drop_min_edge_overlap_ratio", 0.85) or 0.85),
+                "max_target_deviation_m": _jimu_floor_edge_drop_max_target_deviation_m(args),
+                "primary_contact_limit": _jimu_floor_edge_drop_primary_contact_limit(args),
+                "expanded_contact_limit": _jimu_floor_edge_drop_expanded_contact_limit(args),
+                "max_release_variants": _jimu_floor_edge_drop_max_release_variants(args),
+                "transport_batch_size": _jimu_floor_edge_drop_transport_batch_size(args),
+            }
+            if center_floor_expanded
+            else None
+        ),
+        "floor_edge_drop_release_records": floor_edge_drop_release_records[:32],
+        "floor_edge_drop_settle_records": floor_edge_drop_settle_records[:32],
+        "floor_edge_drop_retreat_records": floor_edge_drop_retreat_records[:32],
+        "floor_release_pose_is_tilted": (
+            bool(floor_edge_drop_release_records)
+            and all(bool(row.get("success", False)) for row in floor_edge_drop_release_records)
+            if center_floor_expanded
+            else None
+        ),
+        "floor_edge_contact_success": (
+            bool(floor_edge_drop_release_records)
+            and all(bool(row.get("success", False)) and bool(row.get("contact_edge_is_not_grasped_edge", False)) for row in floor_edge_drop_release_records)
+            if center_floor_expanded
+            else None
+        ),
+        "floor_flatten_correction_used": (
+            bool(floor_edge_drop_settle_records)
+            and all(bool(row.get("settle_correction_used", False)) for row in floor_edge_drop_settle_records)
+            if center_floor_expanded
+            else None
+        ),
+        "floor_flatten_correction_valid": (
+            bool(floor_edge_drop_settle_records)
+            and all(bool(row.get("settle_correction_valid", False)) for row in floor_edge_drop_settle_records)
+            and bool(final_ok)
+            if center_floor_expanded
+            else None
+        ),
+        "floor_final_edge_gap_max_m": (
+            max(
+                [
+                    float(row.get("settle_final_edge_gap_m", 999.0) or 999.0)
+                    for row in floor_edge_drop_settle_records
+                ]
+                or [None]
+            )
+            if center_floor_expanded and floor_edge_drop_settle_records
+            else None
+        ),
+        "floor_final_flatness_error_max_deg": (
+            max(
+                [
+                    float(row.get("settle_final_flatness_error_deg", 999.0) or 999.0)
+                    for row in floor_edge_drop_settle_records
+                ]
+                or [None]
+            )
+            if center_floor_expanded and floor_edge_drop_settle_records
+            else None
+        ),
+        "partial_open_width_before_retreat": "a" if partial_open_objects else None,
+        "partial_open_width_target": (
+            f"{float(getattr(args, 'jimu_partial_open_target_width_factor', 2.0) or 2.0):g}a"
+            if partial_open_objects
+            else None
+        ),
+        "partial_open_width_targets": partial_open_width_targets[:32],
+        "triangle_partial_open_retreat_used": any(name in second_roles for name in partial_open_objects),
+        "center_shared_wall_success_count": sum(1 for name in completed_objects if name in first_roles),
+        "triangle_second_layer_success_count": sum(1 for name in completed_objects if name in second_roles),
         "init_elapsed_s": round(float(layer_elapsed["init_elapsed_s"]), 3),
+        "floor_expansion_elapsed_s": round(float(layer_elapsed["floor_expansion_elapsed_s"]), 3),
         "square_layer_elapsed_s": round(float(layer_elapsed["square_layer_elapsed_s"]), 3),
         "triangle_layer_elapsed_s": round(float(layer_elapsed["triangle_layer_elapsed_s"]), 3),
         "planning_elapsed_s": round(float(planning_elapsed_s), 3),
@@ -3040,6 +3412,7 @@ def _write_jimu_full_roof_fast_report(args, final_ok: bool) -> None:
         "selected_transport_ranks": selected_transport_ranks[:64],
         "selected_transport_cheap_score_terms": selected_transport_score_terms[:32],
         "motiongen_variance_hotspots": motiongen_variance_hotspots[:16],
+        "winner_chain_ik_preselect_records": winner_chain_ik_preselect_records[:16],
         "profile_counters": {str(k): int(v) for k, v in sorted(_PROFILE_COUNTERS.items())},
         "native_session_reset_count": int(_PROFILE_COUNTERS.get("v15_native_session_reset_count", 0)),
         "native_session_reset_reasons": list(getattr(args, "_jimu_v15_native_session_reset_reasons", []) or [])[:32],
@@ -3347,6 +3720,12 @@ def build_arg_parser():
         help="Replay a captured Jimu native MotionGen case JSON and exit without running an episode.",
     )
     parser.add_argument(
+        "--jimu-replay-native-motiongen-result-path",
+        type=Path,
+        default=None,
+        help="Optional result JSON path for --jimu-replay-native-motiongen-case.",
+    )
+    parser.add_argument(
         "--jimu-replay-collision-world-update-case",
         type=Path,
         default=None,
@@ -3370,7 +3749,7 @@ def build_arg_parser():
         dest="jimu_stable_native_v14_subprocess_motiongen",
         action="store_true",
         default=False,
-        help="Experimental: run small triangle transport-hover MotionGen replay artifacts in a fresh subprocess to isolate process-level native CuRobo crashes.",
+        help="Experimental: run small floor/triangle transport-hover MotionGen replay artifacts in a fresh subprocess to isolate process-level native CuRobo crashes.",
     )
     parser.add_argument(
         "--no-jimu-stable-native-v14-subprocess-motiongen",
@@ -3382,7 +3761,7 @@ def build_arg_parser():
         "--jimu-stable-native-v14-subprocess-motiongen-max-candidates",
         type=int,
         default=1,
-        help="Maximum candidate count eligible for v14 subprocess-isolated triangle transport-hover MotionGen.",
+        help="Maximum candidate count eligible for v14 subprocess-isolated floor/triangle transport-hover MotionGen.",
     )
     parser.add_argument(
         "--jimu-stable-native-v14-subprocess-motiongen-timeout-s",
@@ -3433,7 +3812,7 @@ def build_arg_parser():
         dest="jimu_stable_native_v15_session_reset_before_triangle_transport",
         action="store_true",
         default=False,
-        help="Experimental v15: rebuild the active CuRobo native session before triangle transport-hover without changing candidates or strict gates.",
+        help="Experimental v15: rebuild the active CuRobo native session before floor/triangle transport-hover without changing candidates or strict gates.",
     )
     parser.add_argument(
         "--no-jimu-stable-native-v15-session-reset-before-triangle-transport",
@@ -5855,7 +6234,8 @@ def _build_replay_planner(payload: dict):
 
 def _run_native_motiongen_replay_case(args, replay_path: Path) -> int:
     replay_path = replay_path.expanduser().resolve()
-    report_path = replay_path.with_name(replay_path.stem + "_result.json")
+    result_override = getattr(args, "jimu_replay_native_motiongen_result_path", None)
+    report_path = Path(result_override).expanduser().resolve() if result_override else replay_path.with_name(replay_path.stem + "_result.json")
     payload = json.loads(replay_path.read_text(encoding="utf-8"))
     result_payload = {
         "schema_version": 1,
@@ -5921,6 +6301,7 @@ def _run_native_motiongen_replay_case(args, replay_path: Path) -> int:
     finally:
         result_payload["finished_at_s"] = time.time()
         result_payload["elapsed_s"] = float(result_payload["finished_at_s"] - result_payload["started_at_s"])
+        report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(result_payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         print(f"[native-replay] classification={result_payload['classification']} report={report_path}")
     return return_code
@@ -12968,6 +13349,24 @@ def _precheck_transport_winner_release_endpoint(
     disabled_world_collision_links: list[str] | None = None,
 ) -> bool:
     """Cheaply reject transport winners whose final contact endpoint is already impossible."""
+    if bool(item.get("jimu_floor_edge_drop", False)):
+        _record_profile(
+            args,
+            "release_endpoint_precheck",
+            success=True,
+            status="SKIPPED_FLOOR_EDGE_DROP_STRICT_GATE_LATER",
+            label=str(label),
+            source_role=str(_current_source_object_name(args) or ""),
+            candidate_is_floor_edge_drop=True,
+        )
+        _write_native_stage_checkpoint(
+            args,
+            "release_endpoint_precheck",
+            phase="skip_floor_edge_drop",
+            candidate_label=str(label),
+            source_role=str(_current_source_object_name(args) or ""),
+        )
+        return True
     if not _transport_candidate_needs_release_precheck(args, item):
         return True
     q_hover = _q7_or_none(q_hover)
@@ -12988,6 +13387,13 @@ def _precheck_transport_winner_release_endpoint(
     base_disabled.update(set(getattr(planner, "_disabled_collision_links", set()) or set()))
     contact_disabled = set(_final_contact_disabled_world_links(planner, place_mode))
     extra_disabled = sorted(contact_disabled - base_disabled)
+    _write_native_stage_checkpoint(
+        args,
+        "release_endpoint_precheck",
+        phase="enter",
+        candidate_label=str(label),
+        disabled_links_tuple=tuple(sorted(str(x) for x in extra_disabled)),
+    )
     disabled_extra = _set_world_collision_for_links(
         planner,
         extra_disabled,
@@ -13059,6 +13465,12 @@ def _precheck_transport_winner_release_endpoint(
         ]
         item["_release_endpoint_precheck"] = True
         _bump_profile_counter("release_endpoint_precheck_success_count")
+        _write_native_stage_checkpoint(
+            args,
+            "release_endpoint_precheck",
+            phase="success",
+            candidate_label=str(label),
+        )
         return True
     finally:
         _set_world_collision_for_links(
@@ -13066,6 +13478,12 @@ def _precheck_transport_winner_release_endpoint(
             disabled_extra,
             enabled=True,
             label=f"{label}_release_precheck",
+        )
+        _write_native_stage_checkpoint(
+            args,
+            "release_endpoint_precheck",
+            phase="exit",
+            candidate_label=str(label),
         )
 
 
@@ -13092,6 +13510,16 @@ def _evaluate_curobo_pose_candidates_goalset(
 ):
     start_q = np.asarray(start_q, dtype=np.float32).reshape(-1)[:7]
     _refresh_curobo_world(planner, demo, args, label=label, include_active_object=include_active_object, include_table=include_table, exclude_object_names=exclude_object_names)
+    planner = _stable_native_v15_session_reset(
+        planner,
+        demo,
+        args,
+        label=label,
+        include_active_object=include_active_object,
+        include_table=include_table,
+        exclude_object_names=exclude_object_names,
+        disabled_world_collision_links=disabled_world_collision_links,
+    )
     remaining = list(candidates or [])
     if not remaining:
         return []
@@ -13133,6 +13561,14 @@ def _evaluate_curobo_pose_candidates_goalset(
     chunk_size = int(getattr(args, "curobo_batch_chunk_size", 64))
     if chunk_size <= 0:
         chunk_size = len(remaining)
+    if _is_jimu_floor_source_name(_current_source_object_name(args)) and "transport" in str(label).lower():
+        floor_chunk_size = _jimu_floor_edge_drop_transport_batch_size(args)
+        if chunk_size > floor_chunk_size:
+            print(
+                f"[floor-edge-drop] {label}: limiting transport MotionGen batch "
+                f"{chunk_size}->{floor_chunk_size} for native stability"
+            )
+            chunk_size = floor_chunk_size
 
     disabled_world_collision_links = _set_world_collision_for_links(
         planner,
@@ -13155,103 +13591,130 @@ def _evaluate_curobo_pose_candidates_goalset(
         ik_prefilter_pos_thresh = float(getattr(args, "curobo_ik_prefilter_position_threshold", 0.01) or 0.0)
         ik_prefilter_rot_thresh = float(getattr(args, "curobo_ik_prefilter_rotation_threshold", 0.25) or 0.0)
         use_soft_prefilter = ik_prefilter_pos_thresh > 0.0 and ik_prefilter_rot_thresh > 0.0
-        for start_idx in range(0, len(remaining), chunk_size):
-            chunk = remaining[start_idx : start_idx + chunk_size]
-            need_ik = []
-            for candidate in chunk:
-                reused_q = _candidate_reusable_prefilter_q(candidate, start_q=start_q)
-                if reused_q is None:
-                    need_ik.append(candidate)
-                    continue
-                reused_prefilter_count += 1
-                pos_err = float(candidate.get("_prefilter_ik_pos_error", np.nan))
-                rot_err = float(candidate.get("_prefilter_ik_rot_error", np.nan))
-                ik_error_records.append(
-                    {
-                        "label": str(candidate["label"]),
-                        "position_error": pos_err,
-                        "rotation_error": rot_err,
-                        "success": True,
-                        "reused": True,
-                    }
-                )
-                ik_screened.append(candidate)
-                strict_pass_count += 1
-            if not need_ik:
-                continue
-            planner_poses = [
-                _convert_demo_tcp_pose_to_curobo_ee_pose(
-                    demo,
-                    item["pose"],
-                    ee_link_name=ee_link_name,
-                )
-                for item in need_ik
-            ]
-            start_qs = [start_q for _ in need_ik]
-            ik_results = _profile_solve_batch_start_goal_ik(
-                planner,
-                start_qs,
-                planner_poses,
-                num_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
+        floor_transport_single_native = bool(
+            _is_jimu_floor_source_name(_current_source_object_name(args))
+            and "transport" in str(label).lower()
+            and _jimu_floor_edge_drop_transport_batch_size(args) <= 1
+            and _should_use_stable_native_subprocess_motiongen(
+                args,
+                str(getattr(_PROFILE_THREAD_LOCAL, "native_stage", "") or label),
+                "plan_to_pose",
+                candidate_count=1,
             )
-            for candidate, planner_pose, ik_result in zip(need_ik, planner_poses, ik_results):
-                status_key = str(ik_result.status)
-                ik_status_counts[status_key] = int(ik_status_counts.get(status_key, 0)) + 1
-                pos_err, rot_err = _ik_debug_errors(ik_result)
-                ik_error_records.append(
-                    {
-                        "label": str(candidate["label"]),
-                        "position_error": pos_err,
-                        "rotation_error": rot_err,
-                        "success": bool(ik_result.success),
-                    }
-                )
-                if bool(getattr(args, "curobo_debug", False)) and "lvmukuai_vertical_gripper" in str(candidate.get("label", "")).lower():
-                    print(
-                        f"[curobo][diag] {label} {candidate['label']} IK "
-                        f"success={bool(ik_result.success)} status={ik_result.status} "
-                        f"pos_err={pos_err:.5f} rot_err={rot_err:.5f}"
-                    )
-                if ik_result.success:
-                    _store_candidate_prefilter_record(
-                        candidate,
-                        q_goal=getattr(ik_result, "goal_joint", None),
-                        start_q=start_q,
-                        pos_err=pos_err,
-                        rot_err=rot_err,
+        )
+        if floor_transport_single_native:
+            ik_screened = list(remaining)
+            strict_pass_count = len(ik_screened)
+            print(
+                f"[floor-edge-drop] {label}: skipping main-process IK prefilter; "
+                "subprocess MotionGen will strictly validate ordered candidates"
+            )
+            _write_native_stage_checkpoint(
+                args,
+                "floor_edge_drop_transport_prefilter",
+                phase="skip_main_process_ik",
+                label=str(label),
+                source_role=str(_current_source_object_name(args) or ""),
+                candidate_count=int(len(ik_screened)),
+            )
+        else:
+            for start_idx in range(0, len(remaining), chunk_size):
+                chunk = remaining[start_idx : start_idx + chunk_size]
+                need_ik = []
+                for candidate in chunk:
+                    reused_q = _candidate_reusable_prefilter_q(candidate, start_q=start_q)
+                    if reused_q is None:
+                        need_ik.append(candidate)
+                        continue
+                    reused_prefilter_count += 1
+                    pos_err = float(candidate.get("_prefilter_ik_pos_error", np.nan))
+                    rot_err = float(candidate.get("_prefilter_ik_rot_error", np.nan))
+                    ik_error_records.append(
+                        {
+                            "label": str(candidate["label"]),
+                            "position_error": pos_err,
+                            "rotation_error": rot_err,
+                            "success": True,
+                            "reused": True,
+                        }
                     )
                     ik_screened.append(candidate)
                     strict_pass_count += 1
+                if not need_ik:
                     continue
-                if (
-                    use_soft_prefilter
-                    and pos_err is not None
-                    and rot_err is not None
-                    and float(pos_err) <= ik_prefilter_pos_thresh
-                    and float(rot_err) <= ik_prefilter_rot_thresh
-                ):
-                    _store_candidate_prefilter_record(
-                        candidate,
-                        q_goal=getattr(ik_result, "goal_joint", None),
-                        start_q=start_q,
-                        pos_err=pos_err,
-                        rot_err=rot_err,
+                planner_poses = [
+                    _convert_demo_tcp_pose_to_curobo_ee_pose(
+                        demo,
+                        item["pose"],
+                        ee_link_name=ee_link_name,
                     )
-                    ik_screened.append(candidate)
-                    soft_pass_count += 1
-                    continue
-                rank_key = (
-                    pos_err if np.isfinite(pos_err) else np.inf,
-                    rot_err if np.isfinite(rot_err) else np.inf,
-                    str(candidate["label"]),
+                    for item in need_ik
+                ]
+                start_qs = [start_q for _ in need_ik]
+                ik_results = _profile_solve_batch_start_goal_ik(
+                    planner,
+                    start_qs,
+                    planner_poses,
+                    num_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
                 )
-                ranked_failed_candidates.append(
-                    {
-                        "candidate": candidate,
-                        "planner_pose": planner_pose,
-                        "rank_key": rank_key,
-                    }
-                )
+                for candidate, planner_pose, ik_result in zip(need_ik, planner_poses, ik_results):
+                    status_key = str(ik_result.status)
+                    ik_status_counts[status_key] = int(ik_status_counts.get(status_key, 0)) + 1
+                    pos_err, rot_err = _ik_debug_errors(ik_result)
+                    ik_error_records.append(
+                        {
+                            "label": str(candidate["label"]),
+                            "position_error": pos_err,
+                            "rotation_error": rot_err,
+                            "success": bool(ik_result.success),
+                        }
+                    )
+                    if bool(getattr(args, "curobo_debug", False)) and "lvmukuai_vertical_gripper" in str(candidate.get("label", "")).lower():
+                        print(
+                            f"[curobo][diag] {label} {candidate['label']} IK "
+                            f"success={bool(ik_result.success)} status={ik_result.status} "
+                            f"pos_err={pos_err:.5f} rot_err={rot_err:.5f}"
+                        )
+                    if ik_result.success:
+                        _store_candidate_prefilter_record(
+                            candidate,
+                            q_goal=getattr(ik_result, "goal_joint", None),
+                            start_q=start_q,
+                            pos_err=pos_err,
+                            rot_err=rot_err,
+                        )
+                        ik_screened.append(candidate)
+                        strict_pass_count += 1
+                        continue
+                    if (
+                        use_soft_prefilter
+                        and pos_err is not None
+                        and rot_err is not None
+                        and float(pos_err) <= ik_prefilter_pos_thresh
+                        and float(rot_err) <= ik_prefilter_rot_thresh
+                    ):
+                        _store_candidate_prefilter_record(
+                            candidate,
+                            q_goal=getattr(ik_result, "goal_joint", None),
+                            start_q=start_q,
+                            pos_err=pos_err,
+                            rot_err=rot_err,
+                        )
+                        ik_screened.append(candidate)
+                        soft_pass_count += 1
+                        continue
+                    rank_key = (
+                        pos_err if np.isfinite(pos_err) else np.inf,
+                        rot_err if np.isfinite(rot_err) else np.inf,
+                        str(candidate["label"]),
+                    )
+                    ranked_failed_candidates.append(
+                        {
+                            "candidate": candidate,
+                            "planner_pose": planner_pose,
+                            "rank_key": rank_key,
+                        }
+                    )
         remaining = ik_screened
         planner._last_candidate_count_after_ik = int(len(remaining))
         status_summary = ", ".join(f"{k}={v}" for k, v in sorted(ik_status_counts.items()))
@@ -13287,7 +13750,12 @@ def _evaluate_curobo_pose_candidates_goalset(
             f"in {num_chunks} batch chunk(s) of size <= {chunk_size}"
         )
         planner._last_candidate_count_motiongen = int(len(remaining))
-        if use_max_winners == 1 and len(remaining) > 1:
+        floor_transport_single_native = bool(
+            _is_jimu_floor_source_name(_current_source_object_name(args))
+            and "transport" in str(label).lower()
+            and _jimu_floor_edge_drop_transport_batch_size(args) <= 1
+        )
+        if use_max_winners == 1 and len(remaining) > 1 and not floor_transport_single_native:
             planner_poses = [
                 _convert_demo_tcp_pose_to_curobo_ee_pose(
                     demo,
@@ -13350,7 +13818,6 @@ def _evaluate_curobo_pose_candidates_goalset(
                             clearance_debug,
                         )
                         item["terminal_align"] = terminal_align
-                        item["planner_pose"] = planner_poses[goal_idx]
                         item["q_goal"] = q_path[-1]
                         if "pregrasp" in str(label).lower():
                             item["q_pregrasp"] = q_path[-1]
@@ -13396,21 +13863,46 @@ def _evaluate_curobo_pose_candidates_goalset(
                     f"{len(chunk)} candidate(s)"
                 )
             with _maybe_suppress_triangle_fast_solver_stdout(args, _current_source_object_name(args)):
-                batch_results = _profile_plan_batch_to_poses(
-                    planner,
-                    start_q,
-                    planner_poses,
-                    enable_graph=bool(getattr(args, "curobo_enable_graph", False)),
-                    max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
-                    timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
-                    num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
-                    num_trajopt_seeds=int(
-                        getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
-                    ),
-                    num_graph_seeds=int(
-                        getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
-                    ),
-                )
+                if (
+                    len(chunk) == 1
+                    and _is_jimu_floor_source_name(_current_source_object_name(args))
+                    and "transport" in str(label).lower()
+                    and _jimu_floor_edge_drop_transport_batch_size(args) <= 1
+                ):
+                    print(f"[curobo] {label} floor single-candidate goalset transport uses plan_to_pose")
+                    batch_results = [
+                        _profile_plan_to_pose(
+                            planner,
+                            start_q,
+                            planner_poses[0],
+                            enable_graph=bool(getattr(args, "curobo_enable_graph", False)),
+                            max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
+                            timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
+                            num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
+                            num_trajopt_seeds=int(
+                                getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
+                            ),
+                            num_graph_seeds=int(
+                                getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
+                            ),
+                        )
+                    ]
+                else:
+                    batch_results = _profile_plan_batch_to_poses(
+                        planner,
+                        start_q,
+                        planner_poses,
+                        enable_graph=bool(getattr(args, "curobo_enable_graph", False)),
+                        max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
+                        timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
+                        num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
+                        num_trajopt_seeds=int(
+                            getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
+                        ),
+                        num_graph_seeds=int(
+                            getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
+                        ),
+                    )
             for candidate, planner_pose, result in zip(chunk, planner_poses, batch_results):
                 candidate_label = str(candidate["label"])
                 if not result.success or result.joint_path is None:
@@ -13454,7 +13946,6 @@ def _evaluate_curobo_pose_candidates_goalset(
                     clearance_debug,
                 )
                 item["terminal_align"] = terminal_align
-                item["planner_pose"] = planner_pose
                 item["q_goal"] = q_path[-1]
                 if "pregrasp" in str(label).lower():
                     item["q_pregrasp"] = q_path[-1]
@@ -13469,7 +13960,15 @@ def _evaluate_curobo_pose_candidates_goalset(
                     label=candidate_label,
                     disabled_world_collision_links=disabled_world_collision_links,
                 ):
-                    continue
+                        continue
+                _write_native_stage_checkpoint(
+                    args,
+                    "transport_winner_accept",
+                    phase="after_release_precheck",
+                    candidate_label=str(candidate_label),
+                    source_role=str(_current_source_object_name(args) or ""),
+                    path_waypoints=int(metrics.get("waypoint_count", len(q_path)) or len(q_path)),
+                )
                 print(
                     f"[curobo] {candidate_label} success: score={score:.3f}, "
                     f"selection_penalty={selection_penalty:.3f}, "
@@ -13482,17 +13981,47 @@ def _evaluate_curobo_pose_candidates_goalset(
                     f"realized_pos_err={terminal_align['realized_after']['pos_err']:.4f} m, "
                     f"realized_rot_err={terminal_align['realized_after']['rot_err_deg']:.2f} deg"
                 )
+                _write_native_stage_checkpoint(
+                    args,
+                    "transport_winner_accept",
+                    phase="before_append",
+                    candidate_label=str(candidate_label),
+                    source_role=str(_current_source_object_name(args) or ""),
+                )
                 winners.append(item)
+                _write_native_stage_checkpoint(
+                    args,
+                    "transport_winner_accept",
+                    phase="after_append",
+                    candidate_label=str(candidate_label),
+                    source_role=str(_current_source_object_name(args) or ""),
+                    winner_count=int(len(winners)),
+                )
                 if len(winners) >= use_max_winners:
                     break
             if len(winners) >= use_max_winners:
                 break
     finally:
+        _write_native_stage_checkpoint(
+            args,
+            "transport_world_collision_restore",
+            phase="enter",
+            label=str(label),
+            source_role=str(_current_source_object_name(args) or ""),
+            disabled_links_tuple=tuple(sorted(str(x) for x in list(disabled_world_collision_links or []))),
+        )
         _set_world_collision_for_links(
             planner,
             disabled_world_collision_links,
             enabled=True,
             label=label,
+        )
+        _write_native_stage_checkpoint(
+            args,
+            "transport_world_collision_restore",
+            phase="exit",
+            label=str(label),
+            source_role=str(_current_source_object_name(args) or ""),
         )
 
     if not winners and saw_invalid_start:
@@ -13508,10 +14037,28 @@ def _evaluate_curobo_pose_candidates_goalset(
         return []
     winners.sort(key=_candidate_sort_key)
     best = winners[0]
+    _write_native_stage_checkpoint(
+        args,
+        "transport_to_hover_select",
+        phase="after_sort",
+        label=str(label),
+        source_role=str(_current_source_object_name(args) or ""),
+        winner_count=int(len(winners)),
+        selected_label=str(best.get("label", "")),
+    )
     print(
         f"[curobo] selected {best['label']}: score={best['score']:.3f}, "
         f"tcp_verticality={float(best.get('tcp_verticality', 0.0)):.3f}, "
         f"waypoints={best['metrics']['waypoint_count']}"
+    )
+    _write_native_stage_checkpoint(
+        args,
+        "transport_to_hover_select",
+        phase="return",
+        label=str(label),
+        source_role=str(_current_source_object_name(args) or ""),
+        winner_count=int(len(winners)),
+        selected_label=str(best.get("label", "")),
     )
     return winners
 
@@ -13838,6 +14385,14 @@ def _evaluate_curobo_pose_candidates_multi_start(
     chunk_size = int(getattr(args, "curobo_batch_chunk_size", 64))
     if chunk_size <= 0:
         chunk_size = len(remaining)
+    if _is_jimu_floor_source_name(_current_source_object_name(args)) and "transport" in str(label).lower():
+        floor_chunk_size = _jimu_floor_edge_drop_transport_batch_size(args)
+        if chunk_size > floor_chunk_size:
+            print(
+                f"[floor-edge-drop] {label}: limiting multi-start transport MotionGen batch "
+                f"{chunk_size}->{floor_chunk_size} for native stability"
+            )
+            chunk_size = floor_chunk_size
     stage_size = int(getattr(args, "curobo_multistart_stage_size", 128) or 0)
     if (
         stage_size > 0
@@ -14325,22 +14880,46 @@ def _evaluate_curobo_pose_candidates_multi_start(
                     f"[curobo] {label} batch chunk {chunk_idx}/{num_chunks}: "
                     f"{len(chunk)} pair(s)"
                 )
+            use_floor_single_pose_api = bool(
+                len(chunk) == 1
+                and _is_jimu_floor_source_name(_current_source_object_name(args))
+            )
             with _native_selected_candidate_labels([str(item["label"]) for item in chunk]):
-                batch_results = _profile_plan_batch_start_goal_pairs(
-                    planner,
-                    start_qs,
-                    planner_poses,
-                    enable_graph=bool(getattr(args, "curobo_enable_graph", False) if enable_graph is None else enable_graph),
-                    max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
-                    timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
-                    num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
-                    num_trajopt_seeds=int(
-                        getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
-                    ),
-                    num_graph_seeds=int(
-                        getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
-                    ),
-                )
+                if use_floor_single_pose_api:
+                    print(f"[curobo] {label} floor single-candidate transport uses plan_to_pose")
+                    batch_results = [
+                        _profile_plan_to_pose(
+                            planner,
+                            start_qs[0],
+                            planner_poses[0],
+                            enable_graph=bool(getattr(args, "curobo_enable_graph", False) if enable_graph is None else enable_graph),
+                            max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
+                            timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
+                            num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
+                            num_trajopt_seeds=int(
+                                getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
+                            ),
+                            num_graph_seeds=int(
+                                getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
+                            ),
+                        )
+                    ]
+                else:
+                    batch_results = _profile_plan_batch_start_goal_pairs(
+                        planner,
+                        start_qs,
+                        planner_poses,
+                        enable_graph=bool(getattr(args, "curobo_enable_graph", False) if enable_graph is None else enable_graph),
+                        max_attempts=int(getattr(args, "curobo_max_attempts", 2) if max_attempts is None else max_attempts),
+                        timeout=float(getattr(args, "curobo_timeout", 5.0) if timeout is None else timeout),
+                        num_ik_seeds=int(getattr(args, "curobo_num_ik_seeds", 64) if num_ik_seeds is None else num_ik_seeds),
+                        num_trajopt_seeds=int(
+                            getattr(args, "curobo_num_trajopt_seeds", 1) if num_trajopt_seeds is None else num_trajopt_seeds
+                        ),
+                        num_graph_seeds=int(
+                            getattr(args, "curobo_num_graph_seeds", 1) if num_graph_seeds is None else num_graph_seeds
+                        ),
+                    )
             batch_failures: list[tuple[str, str]] = []
             for candidate, planner_pose, result in zip(chunk, planner_poses, batch_results):
                 candidate_label = str(candidate["label"])
@@ -17326,6 +17905,8 @@ def _fixed_tabletop_release_tilt_degs(args, source_name: str | None) -> list[flo
         source = str(source_name or "").strip().lower()
         if _is_jimu_triangle_source(args, source):
             values = [0.0, -15.0, 15.0, -30.0, 30.0, -45.0, 45.0, -60.0, 60.0]
+        elif _is_jimu_floor_source_name(source):
+            values = [0.0, -15.0, 15.0, -30.0, 30.0, -40.0, 40.0]
         elif _is_jimu_wall_source_name(source):
             values = [0.0]
         elif source == "lvmukuai":
@@ -17379,7 +17960,7 @@ def _fixed_tabletop_has_nonzero_tilt(label: str) -> bool:
 
 
 def _fixed_tabletop_relation_long_signs(source_name: str | None) -> tuple[float, ...]:
-    if _is_jimu_wall_source_name(source_name):
+    if _is_jimu_wall_source_name(source_name) or _is_jimu_floor_source_name(source_name):
         return (1.0, -1.0)
     return (1.0,)
 
@@ -17512,10 +18093,702 @@ def _filter_fixed_tabletop_release_candidates(candidates, source_name: str | Non
     return list(candidates or [])
 
 
-def _fixed_tabletop_contact_axis_shifts(args, object_dims: np.ndarray | None) -> list[float]:
+def _fixed_tabletop_contact_axis_shifts(args, object_dims: np.ndarray | None, source_name: str | None = None) -> list[float]:
     # Ordinary tabletop objects keep a fixed grasp/place relation.  Do not move
     # the contact point along the object axis; only tilt variants are allowed.
+    if _is_jimu_floor_source_name(source_name):
+        half_long = 0.037
+        try:
+            dims = np.asarray(object_dims, dtype=np.float32).reshape(3)
+            half_long = 0.5 * float(np.max(dims))
+        except Exception:
+            pass
+        max_shift = max(0.0, half_long - 0.008)
+        requested = [0.0, -0.012, 0.012, -0.020, 0.020, -0.028, 0.028]
+        shifts: list[float] = []
+        seen: set[int] = set()
+        for value in requested:
+            clipped = float(np.clip(float(value), -max_shift, max_shift))
+            key = int(round(clipped * 1000.0))
+            if key in seen:
+                continue
+            seen.add(key)
+            shifts.append(clipped)
+        return shifts or [0.0]
     return [0.0]
+
+
+def _jimu_floor_edge_drop_tilt_degs(args) -> list[float]:
+    values = _unique_finite_float_list(getattr(args, "jimu_floor_edge_drop_tilt_degs", [30.0, 20.0, 40.0]))
+    out = [float(v) for v in values if 1.0 <= abs(float(v)) < 45.0]
+    return out or [30.0, 20.0, 40.0]
+
+
+def _jimu_floor_edge_drop_expanded_sampler_enabled(args) -> bool:
+    return bool(getattr(args, "jimu_floor_edge_drop_expanded_sampler", False))
+
+
+def _jimu_floor_edge_drop_axis_offsets_m(args) -> list[float]:
+    default = [0.0, 0.003, -0.003, 0.006, -0.006] if _jimu_floor_edge_drop_expanded_sampler_enabled(args) else [0.0]
+    values = _unique_finite_float_list(getattr(args, "jimu_floor_edge_drop_axis_offsets_m", default))
+    if _jimu_floor_edge_drop_expanded_sampler_enabled(args) and values == [0.0]:
+        values = default
+    return values or [0.0]
+
+
+def _jimu_floor_edge_drop_gap_offsets_m(args) -> list[float]:
+    default = [0.0, 0.001, 0.002] if _jimu_floor_edge_drop_expanded_sampler_enabled(args) else [0.0]
+    values = _unique_finite_float_list(getattr(args, "jimu_floor_edge_drop_gap_offsets_m", default), min_value=0.0)
+    if _jimu_floor_edge_drop_expanded_sampler_enabled(args) and values == [0.0]:
+        values = default
+    return values or [0.0]
+
+
+def _jimu_floor_edge_drop_pre_place_distances_m(args) -> list[float]:
+    default = [0.050, 0.035, 0.065] if _jimu_floor_edge_drop_expanded_sampler_enabled(args) else [0.050]
+    values = _unique_finite_float_list(getattr(args, "jimu_floor_edge_drop_pre_place_distances_m", default), min_value=0.005)
+    if _jimu_floor_edge_drop_expanded_sampler_enabled(args) and values == [0.050]:
+        values = default
+    return values or [0.050]
+
+
+def _jimu_floor_edge_drop_max_target_deviation_m(args) -> float:
+    try:
+        default = 0.040 if _jimu_floor_edge_drop_expanded_sampler_enabled(args) else 0.020
+        value = float(max(getattr(args, "jimu_floor_edge_drop_max_target_deviation_m", default), 0.0))
+        if _jimu_floor_edge_drop_expanded_sampler_enabled(args) and value <= 0.020 + 1e-9:
+            return 0.040
+        return value
+    except Exception:
+        return 0.040 if _jimu_floor_edge_drop_expanded_sampler_enabled(args) else 0.020
+
+
+def _jimu_floor_edge_drop_primary_contact_limit(args) -> int:
+    try:
+        return max(1, int(getattr(args, "jimu_floor_edge_drop_primary_contact_limit", 1) or 1))
+    except Exception:
+        return 1
+
+
+def _jimu_floor_edge_drop_expanded_contact_limit(args) -> int:
+    try:
+        return max(1, int(getattr(args, "jimu_floor_edge_drop_expanded_contact_limit", 6) or 6))
+    except Exception:
+        return 6
+
+
+def _jimu_floor_edge_drop_max_release_variants(args) -> int:
+    default = 48 if _jimu_floor_edge_drop_expanded_sampler_enabled(args) else 12
+    try:
+        value = max(1, int(getattr(args, "jimu_floor_edge_drop_max_release_variants", default) or default))
+        if _jimu_floor_edge_drop_expanded_sampler_enabled(args) and value <= 12:
+            return 48
+        return value
+    except Exception:
+        return default
+
+
+def _jimu_floor_edge_drop_transport_batch_size(args) -> int:
+    try:
+        return max(1, int(getattr(args, "jimu_floor_edge_drop_transport_batch_size", 1) or 1))
+    except Exception:
+        return 1
+
+
+_JIMU_LOCAL_AXIS_NAMES = ("x", "y", "z")
+
+
+def _jimu_floor_axis_info(object_dims: np.ndarray | None) -> tuple[np.ndarray, tuple[int, int], int]:
+    dims = np.asarray([0.074, 0.0065, 0.074], dtype=np.float32)
+    try:
+        raw = np.asarray(object_dims, dtype=np.float32).reshape(3)
+        if np.all(np.isfinite(raw)) and float(np.min(raw)) > 1e-5:
+            dims = raw.astype(np.float32)
+    except Exception:
+        pass
+    thin_axis = int(np.argmin(dims))
+    plane_axes = tuple(idx for idx in range(3) if idx != thin_axis)
+    if len(plane_axes) != 2:
+        plane_axes = (0, 2)
+        thin_axis = 1
+    return dims, (int(plane_axes[0]), int(plane_axes[1])), thin_axis
+
+
+def _jimu_floor_edge_ids(object_dims: np.ndarray | None) -> list[str]:
+    _dims, plane_axes, _thin_axis = _jimu_floor_axis_info(object_dims)
+    return [f"{_JIMU_LOCAL_AXIS_NAMES[idx]}{suffix}" for idx in plane_axes for suffix in ("p", "n")]
+
+
+def _jimu_floor_parse_edge_id(edge_id: str, object_dims: np.ndarray | None) -> tuple[int, float] | None:
+    text = str(edge_id or "").strip().lower()
+    if len(text) != 2 or text[0] not in _JIMU_LOCAL_AXIS_NAMES or text[1] not in {"p", "n"}:
+        return None
+    axis_idx = _JIMU_LOCAL_AXIS_NAMES.index(text[0])
+    _dims, plane_axes, _thin_axis = _jimu_floor_axis_info(object_dims)
+    if axis_idx not in plane_axes:
+        return None
+    sign = 1.0 if text[1] == "p" else -1.0
+    return int(axis_idx), float(sign)
+
+
+def _jimu_floor_edge_local_frame(edge_id: str, object_dims: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    parsed = _jimu_floor_parse_edge_id(edge_id, object_dims)
+    if parsed is None:
+        return None
+    axis_idx, sign = parsed
+    dims, plane_axes, _thin_axis = _jimu_floor_axis_info(object_dims)
+    edge_axis_idx = plane_axes[1] if axis_idx == plane_axes[0] else plane_axes[0]
+    local_point = np.zeros(3, dtype=np.float32)
+    local_point[axis_idx] = float(sign) * 0.5 * float(dims[axis_idx])
+    local_normal = np.zeros(3, dtype=np.float32)
+    local_normal[axis_idx] = float(sign)
+    local_axis = np.zeros(3, dtype=np.float32)
+    local_axis[edge_axis_idx] = 1.0
+    edge_half_extent = 0.5 * float(dims[edge_axis_idx])
+    return local_point, local_normal, local_axis, edge_half_extent
+
+
+def _jimu_floor_grasped_edge_id(T_tcp_obj: np.ndarray | None, object_dims: np.ndarray | None) -> str:
+    if T_tcp_obj is None:
+        return "unknown"
+    try:
+        T_obj_tcp = np.linalg.inv(np.asarray(T_tcp_obj, dtype=np.float32).reshape(4, 4)).astype(np.float32)
+        p = T_obj_tcp[:3, 3].astype(np.float32)
+        dims, plane_axes, _thin_axis = _jimu_floor_axis_info(object_dims)
+        best_axis = plane_axes[0]
+        best_score = -float("inf")
+        for axis_idx in plane_axes:
+            score = abs(float(p[axis_idx])) / max(0.5 * float(dims[axis_idx]), 1e-6)
+            if score > best_score:
+                best_score = score
+                best_axis = axis_idx
+        suffix = "p" if float(p[best_axis]) >= 0.0 else "n"
+        return f"{_JIMU_LOCAL_AXIS_NAMES[best_axis]}{suffix}"
+    except Exception:
+        return "unknown"
+
+
+def _jimu_floor_edge_world_geometry(T_world_obj: np.ndarray, edge_id: str, object_dims: np.ndarray | None) -> dict[str, np.ndarray] | None:
+    edge = _jimu_floor_edge_local_frame(edge_id, object_dims)
+    if edge is None:
+        return None
+    local_point, local_normal, local_axis, half_extent = edge
+    T = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+    center = T[:3, 3].astype(np.float32)
+    point = (T[:3, :3] @ local_point + center).astype(np.float32)
+    normal = _normalize((T[:3, :3] @ local_normal).astype(np.float32))
+    axis = _normalize((T[:3, :3] @ local_axis).astype(np.float32))
+    if normal is None or axis is None:
+        return None
+    normal[2] = 0.0
+    normal = _normalize(normal)
+    axis[2] = 0.0
+    axis = _normalize(axis)
+    if normal is None or axis is None:
+        return None
+    return {
+        "center": center,
+        "point": point,
+        "normal": normal.astype(np.float32),
+        "axis": axis.astype(np.float32),
+        "half_extent": np.asarray([half_extent], dtype=np.float32),
+    }
+
+
+def _jimu_floor_edge_gap_and_parallel_error(
+    new_T_world_obj_flat: np.ndarray,
+    new_edge_id: str,
+    existing_T_world_obj: np.ndarray,
+    existing_edge_id: str,
+    object_dims: np.ndarray | None,
+) -> dict[str, float] | None:
+    new_geom = _jimu_floor_edge_world_geometry(new_T_world_obj_flat, new_edge_id, object_dims)
+    existing_geom = _jimu_floor_edge_world_geometry(existing_T_world_obj, existing_edge_id, object_dims)
+    if new_geom is None or existing_geom is None:
+        return None
+    new_axis = np.asarray(new_geom["axis"], dtype=np.float32).reshape(3)
+    old_axis = np.asarray(existing_geom["axis"], dtype=np.float32).reshape(3)
+    new_normal = np.asarray(new_geom["normal"], dtype=np.float32).reshape(3)
+    old_normal = np.asarray(existing_geom["normal"], dtype=np.float32).reshape(3)
+    axis_dot = abs(float(np.dot(new_axis, old_axis)))
+    normal_dot = float(np.dot(new_normal, old_normal))
+    if normal_dot > -0.5:
+        return None
+    parallel_error_deg = float(np.degrees(np.arccos(np.clip(axis_dot, -1.0, 1.0))))
+    delta = np.asarray(new_geom["point"], dtype=np.float32).reshape(3) - np.asarray(existing_geom["point"], dtype=np.float32).reshape(3)
+    delta[2] = 0.0
+    normal_gap = abs(float(np.dot(delta, old_normal)))
+    axis_offset = abs(float(np.dot(delta, old_axis)))
+    new_half = float(np.asarray(new_geom["half_extent"]).reshape(-1)[0])
+    old_half = float(np.asarray(existing_geom["half_extent"]).reshape(-1)[0])
+    overlap_m = float(max(min(new_half, old_half) * 2.0 - axis_offset, 0.0))
+    overlap_ratio = float(overlap_m / max(min(new_half, old_half) * 2.0, 1e-6))
+    if overlap_m <= 0.0:
+        normal_gap += abs(axis_offset - (new_half + old_half))
+    return {
+        "edge_gap_m": float(normal_gap),
+        "edge_parallel_error_deg": float(parallel_error_deg),
+        "edge_axis_offset_m": float(axis_offset),
+        "edge_overlap_m": float(overlap_m),
+        "edge_overlap_ratio": float(overlap_ratio),
+    }
+
+
+def _jimu_floor_recompute_edge_drop_metrics(
+    demo,
+    args,
+    choice: dict,
+    final_flat_T: np.ndarray | None,
+    contact_edge: str,
+) -> dict[str, object]:
+    out: dict[str, object] = {}
+    if final_flat_T is None or not contact_edge:
+        return out
+    try:
+        object_dims = targeted.base.get_asset_box_size(
+            getattr(args, "sim_asset_file", ""),
+            getattr(args, "sim_asset_scale", 1.0),
+        )
+    except Exception:
+        object_dims = None
+    scene_capture_cache = getattr(demo, "scene_capture_cache_ref", None)
+    objects = scene_capture_cache.get("objects") if isinstance(scene_capture_cache, dict) else None
+    if not isinstance(objects, dict):
+        return out
+    requested_existing = curobo_wrapper.normalize_object_name(choice.get("jimu_floor_existing_floor_role"))
+    best: tuple[float, dict[str, float], str] | None = None
+    for existing_name, entry in objects.items():
+        normalized = curobo_wrapper.normalize_object_name(existing_name) or str(existing_name)
+        if requested_existing and normalized != requested_existing:
+            continue
+        if normalized != "floor" and not _is_jimu_floor_source_name(normalized):
+            continue
+        if normalized != "floor" and not bool(entry.get("placed", False) if isinstance(entry, dict) else False):
+            continue
+        if not isinstance(entry, dict) or entry.get("T_world_obj") is None:
+            continue
+        try:
+            existing_T = np.asarray(entry["T_world_obj"], dtype=np.float32).reshape(4, 4)
+        except Exception:
+            continue
+        for existing_edge_id in _jimu_floor_edge_ids(object_dims):
+            metrics = _jimu_floor_edge_gap_and_parallel_error(
+                final_flat_T,
+                contact_edge,
+                existing_T,
+                existing_edge_id,
+                object_dims,
+            )
+            if metrics is None:
+                continue
+            gap_m = float(metrics.get("edge_gap_m", 999.0))
+            parallel_deg = float(metrics.get("edge_parallel_error_deg", 999.0))
+            overlap_ratio = float(metrics.get("edge_overlap_ratio", 0.0))
+            score = float(gap_m) + 0.001 * float(parallel_deg) + max(0.0, 1.0 - overlap_ratio) * 0.010
+            if best is None or score < best[0]:
+                best = (score, dict(metrics), f"{normalized}:{existing_edge_id}")
+    if best is not None:
+        metrics = best[1]
+        out["release_edge_gap_m"] = metrics["edge_gap_m"]
+        out["release_edge_parallel_error_deg"] = metrics["edge_parallel_error_deg"]
+        out["release_edge_axis_offset_m"] = metrics["edge_axis_offset_m"]
+        out["release_edge_overlap_m"] = metrics["edge_overlap_m"]
+        out["release_edge_overlap_ratio"] = metrics["edge_overlap_ratio"]
+        out["settle_final_edge_gap_m"] = metrics["edge_gap_m"]
+        out["settle_final_edge_overlap_ratio"] = metrics["edge_overlap_ratio"]
+        out["matched_existing_edge"] = best[2]
+    return out
+
+
+def _jimu_floor_flatness_error_deg(T_world_obj: np.ndarray, object_dims: np.ndarray | None = None) -> float:
+    try:
+        T = np.asarray(T_world_obj, dtype=np.float32).reshape(4, 4)
+        _dims, _plane_axes, thin_axis = _jimu_floor_axis_info(object_dims)
+        normal = _normalize(T[:3, thin_axis].astype(np.float32))
+        if normal is None:
+            return 999.0
+        return float(
+            np.degrees(
+                np.arccos(
+                    np.clip(
+                        abs(float(np.dot(normal, np.asarray([0.0, 0.0, 1.0], dtype=np.float32)))),
+                        -1.0,
+                        1.0,
+                    )
+                )
+            )
+        )
+    except Exception:
+        return 999.0
+
+
+def _jimu_floor_existing_pose_candidates(scene_capture_cache: dict | None, source_name: str | None) -> list[tuple[str, np.ndarray]]:
+    objects = scene_capture_cache.get("objects") if isinstance(scene_capture_cache, dict) else None
+    if not isinstance(objects, dict):
+        return []
+    source = curobo_wrapper.normalize_object_name(source_name) or str(source_name or "")
+    out: list[tuple[str, np.ndarray]] = []
+    for name, entry in objects.items():
+        normalized = curobo_wrapper.normalize_object_name(name) or str(name)
+        if normalized == source:
+            continue
+        if not _is_jimu_floor_source_name(normalized) and normalized != "floor":
+            continue
+        if normalized != "floor" and not bool(entry.get("placed", False) if isinstance(entry, dict) else False):
+            continue
+        if not isinstance(entry, dict) or entry.get("T_world_obj") is None:
+            continue
+        try:
+            out.append((normalized, np.asarray(entry["T_world_obj"], dtype=np.float32).reshape(4, 4).copy()))
+        except Exception:
+            continue
+    return out
+
+
+def _jimu_floor_nearest_existing_contact(
+    T_world_obj_flat: np.ndarray,
+    scene_capture_cache: dict | None,
+    source_name: str | None,
+) -> tuple[str, np.ndarray, float] | None:
+    T_flat = np.asarray(T_world_obj_flat, dtype=np.float32).reshape(4, 4)
+    center = T_flat[:3, 3].astype(np.float32)
+    best: tuple[float, str, np.ndarray, float] | None = None
+    for name, T_existing in _jimu_floor_existing_pose_candidates(scene_capture_cache, source_name):
+        existing_center = np.asarray(T_existing[:3, 3], dtype=np.float32)
+        delta = existing_center - center
+        delta[2] = 0.0
+        dist = float(np.linalg.norm(delta))
+        if dist <= 1e-5:
+            continue
+        normal = _normalize(delta)
+        if normal is None:
+            continue
+        key = (dist, name, normal.astype(np.float32), float(existing_center[2]))
+        if best is None or dist < best[0]:
+            best = key
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
+def _jimu_floor_existing_edge_contacts(
+    scene_capture_cache: dict | None,
+    source_name: str | None,
+    object_dims: np.ndarray | None,
+    target_flat_pose: np.ndarray | None = None,
+) -> list[dict[str, object]]:
+    contacts: list[dict[str, object]] = []
+    target_center = None
+    try:
+        target_center = np.asarray(target_flat_pose, dtype=np.float32).reshape(4, 4)[:3, 3].copy()
+        target_center[2] = 0.0
+    except Exception:
+        target_center = None
+    for name, T_existing in _jimu_floor_existing_pose_candidates(scene_capture_cache, source_name):
+        existing_center = np.asarray(T_existing[:3, 3], dtype=np.float32).reshape(3)
+        existing_center_xy = existing_center.copy()
+        existing_center_xy[2] = 0.0
+        center_delta = None
+        if target_center is not None:
+            center_delta = target_center - existing_center_xy
+            center_delta[2] = 0.0
+        for edge_id in _jimu_floor_edge_ids(object_dims):
+            geom = _jimu_floor_edge_world_geometry(T_existing, edge_id, object_dims)
+            if geom is None:
+                continue
+            normal = np.asarray(geom["normal"], dtype=np.float32).reshape(3)
+            axis = np.asarray(geom["axis"], dtype=np.float32).reshape(3)
+            point = np.asarray(geom["point"], dtype=np.float32).reshape(3)
+            outward = _normalize(normal)
+            if outward is None:
+                continue
+            center_direction_score = 0.0
+            edge_distance_score = 0.0
+            if center_delta is not None:
+                center_direction_score = -float(np.dot(center_delta, outward))
+                expected_contact_point = existing_center_xy + outward * (2.0 * float(np.asarray(geom["half_extent"]).reshape(-1)[0]))
+                edge_distance_score = float(np.linalg.norm((target_center - expected_contact_point)[:2]))
+            contacts.append(
+                {
+                    "existing_floor_role": str(name),
+                    "existing_edge_id": str(edge_id),
+                    "existing_T_world_obj": np.asarray(T_existing, dtype=np.float32).reshape(4, 4).copy(),
+                    "contact_normal_world": (-outward).astype(np.float32),
+                    "outward_normal_world": outward.astype(np.float32),
+                    "edge_axis_world": axis.astype(np.float32),
+                    "edge_point_world": point.astype(np.float32),
+                    "center_direction_score": float(center_direction_score),
+                    "edge_distance_score": float(edge_distance_score),
+                }
+            )
+    contacts.sort(
+        key=lambda item: (
+            float(item.get("edge_distance_score", 0.0) or 0.0),
+            float(item.get("center_direction_score", 0.0) or 0.0),
+            str(item.get("existing_floor_role", "")),
+            str(item.get("existing_edge_id", "")),
+        )
+    )
+    return contacts
+
+
+def _axis_angle_rotation_matrix(axis: np.ndarray, angle_rad: float) -> np.ndarray:
+    axis_n = _normalize(np.asarray(axis, dtype=np.float32).reshape(3))
+    if axis_n is None:
+        return np.eye(3, dtype=np.float32)
+    x, y, z = [float(v) for v in axis_n]
+    c = float(np.cos(float(angle_rad)))
+    s = float(np.sin(float(angle_rad)))
+    C = 1.0 - c
+    return np.asarray(
+        [
+            [c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+            [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+            [z * x * C - y * s, z * y * C + x * s, c + z * z * C],
+        ],
+        dtype=np.float32,
+    )
+
+
+def _yaw_align_floor_contact_edge(
+    T_world_obj_flat: np.ndarray,
+    edge_id: str,
+    desired_contact_normal_world: np.ndarray,
+    object_dims: np.ndarray | None,
+) -> np.ndarray | None:
+    T_flat = np.asarray(T_world_obj_flat, dtype=np.float32).reshape(4, 4).copy()
+    geom = _jimu_floor_edge_world_geometry(T_flat, edge_id, object_dims)
+    desired = np.asarray(desired_contact_normal_world, dtype=np.float32).reshape(3)
+    desired[2] = 0.0
+    desired = _normalize(desired)
+    if geom is None or desired is None:
+        return None
+    current = np.asarray(geom["normal"], dtype=np.float32).reshape(3)
+    current[2] = 0.0
+    current = _normalize(current)
+    if current is None:
+        return None
+    yaw = float(np.arctan2(current[0] * desired[1] - current[1] * desired[0], current[0] * desired[0] + current[1] * desired[1]))
+    Rz = _axis_angle_rotation_matrix(np.asarray([0.0, 0.0, 1.0], dtype=np.float32), yaw)
+    T_flat[:3, :3] = (Rz @ T_flat[:3, :3]).astype(np.float32)
+    return T_flat
+
+
+def _tilt_floor_pose_about_contact_edge(
+    T_world_obj_flat: np.ndarray,
+    edge_id: str,
+    tilt_deg: float,
+    object_dims: np.ndarray | None,
+    focus_local_point: np.ndarray | None = None,
+) -> np.ndarray | None:
+    T_flat = np.asarray(T_world_obj_flat, dtype=np.float32).reshape(4, 4)
+    geom = _jimu_floor_edge_world_geometry(T_flat, edge_id, object_dims)
+    if geom is None:
+        return None
+    axis = np.asarray(geom["axis"], dtype=np.float32).reshape(3)
+    hinge = np.asarray(geom["point"], dtype=np.float32).reshape(3)
+    center = T_flat[:3, 3].astype(np.float32)
+    theta = np.deg2rad(abs(float(tilt_deg)))
+    best_T = None
+    best_score = -float("inf")
+    focus_local = None
+    if focus_local_point is not None:
+        try:
+            focus_local = np.asarray(focus_local_point, dtype=np.float32).reshape(3)
+        except Exception:
+            focus_local = None
+    for sign in (1.0, -1.0):
+        R_delta = _axis_angle_rotation_matrix(axis, theta * sign)
+        tilted_center = (hinge + R_delta @ (center - hinge)).astype(np.float32)
+        T_tilt = T_flat.copy()
+        T_tilt[:3, :3] = (R_delta @ T_flat[:3, :3]).astype(np.float32)
+        T_tilt[:3, 3] = tilted_center
+        if focus_local is not None:
+            focus_world = (T_tilt[:3, :3] @ focus_local + tilted_center).astype(np.float32)
+            score = float(focus_world[2]) + 0.01 * float(tilted_center[2])
+        else:
+            score = float(tilted_center[2])
+        if score > best_score:
+            best_score = score
+            best_T = T_tilt
+    return best_T.astype(np.float32) if best_T is not None else None
+
+
+def _build_jimu_floor_edge_drop_release_variants(
+    demo,
+    args,
+    source_name: str | None,
+    T_world_obj_flat: np.ndarray,
+    T_tcp_obj: np.ndarray | None,
+    object_dims: np.ndarray | None,
+    scene_capture_cache: dict | None,
+) -> list[dict]:
+    if T_tcp_obj is None:
+        return []
+    T_world_obj_flat_arr = np.asarray(T_world_obj_flat, dtype=np.float32).reshape(4, 4)
+    contacts = _jimu_floor_existing_edge_contacts(scene_capture_cache, source_name, object_dims, T_world_obj_flat_arr)
+    if not contacts:
+        contact = _jimu_floor_nearest_existing_contact(T_world_obj_flat_arr, scene_capture_cache, source_name)
+        if contact is None:
+            return []
+        existing_name, contact_normal_world, _existing_z = contact
+        contacts = [
+            {
+                "existing_floor_role": existing_name,
+                "existing_edge_id": "",
+                "contact_normal_world": np.asarray(contact_normal_world, dtype=np.float32).reshape(3),
+                "outward_normal_world": -np.asarray(contact_normal_world, dtype=np.float32).reshape(3),
+                "edge_axis_world": np.asarray([0.0, 1.0, 0.0], dtype=np.float32),
+                "edge_point_world": np.asarray(T_world_obj_flat, dtype=np.float32).reshape(4, 4)[:3, 3],
+            }
+        ]
+    if not _jimu_floor_edge_drop_expanded_sampler_enabled(args):
+        contacts = contacts[: _jimu_floor_edge_drop_primary_contact_limit(args)]
+    else:
+        contacts = contacts[: _jimu_floor_edge_drop_expanded_contact_limit(args)]
+    grasped_edge = _jimu_floor_grasped_edge_id(T_tcp_obj, object_dims)
+    edge_ids = [edge_id for edge_id in _jimu_floor_edge_ids(object_dims) if edge_id != grasped_edge]
+    if not edge_ids:
+        edge_ids = _jimu_floor_edge_ids(object_dims)
+    _dims, plane_axes, thin_axis = _jimu_floor_axis_info(object_dims)
+    plane_axis_labels = [_JIMU_LOCAL_AXIS_NAMES[idx] for idx in plane_axes]
+    thin_axis_label = _JIMU_LOCAL_AXIS_NAMES[thin_axis]
+    variants: list[dict] = []
+    seen: set[tuple] = set()
+    inv_T_tcp_obj = np.linalg.inv(np.asarray(T_tcp_obj, dtype=np.float32).reshape(4, 4)).astype(np.float32)
+    tcp_local_point = inv_T_tcp_obj[:3, 3].astype(np.float32)
+    for contact in contacts:
+        contact_normal_world = np.asarray(contact.get("contact_normal_world"), dtype=np.float32).reshape(3)
+        outward_normal_world = np.asarray(contact.get("outward_normal_world"), dtype=np.float32).reshape(3)
+        edge_axis_world = np.asarray(contact.get("edge_axis_world"), dtype=np.float32).reshape(3)
+        edge_point_world = np.asarray(contact.get("edge_point_world"), dtype=np.float32).reshape(3)
+        existing_name = str(contact.get("existing_floor_role", ""))
+        existing_edge_id = str(contact.get("existing_edge_id", ""))
+        for edge_id in edge_ids:
+            T_base = _yaw_align_floor_contact_edge(T_world_obj_flat, edge_id, contact_normal_world, object_dims)
+            if T_base is None:
+                continue
+            flat_geom0 = _jimu_floor_edge_world_geometry(T_base, edge_id, object_dims)
+            if flat_geom0 is None:
+                continue
+            new_point0 = np.asarray(flat_geom0["point"], dtype=np.float32).reshape(3)
+            delta_to_existing = edge_point_world - new_point0
+            delta_to_existing[2] = 0.0
+            base_shift = (
+                contact_normal_world * float(np.dot(delta_to_existing, contact_normal_world))
+                + edge_axis_world * float(np.dot(delta_to_existing, edge_axis_world))
+            ).astype(np.float32)
+            for axis_offset_m in _jimu_floor_edge_drop_axis_offsets_m(args):
+                for gap_offset_m in _jimu_floor_edge_drop_gap_offsets_m(args):
+                    T_flat = T_base.copy()
+                    T_flat[:3, 3] = (
+                        T_flat[:3, 3]
+                        + base_shift
+                        + edge_axis_world * float(axis_offset_m)
+                        + outward_normal_world * float(gap_offset_m)
+                    ).astype(np.float32)
+                    target_dev_m = float(np.linalg.norm((T_flat[:3, 3] - T_world_obj_flat_arr[:3, 3])[:2]))
+                    if target_dev_m > _jimu_floor_edge_drop_max_target_deviation_m(args):
+                        continue
+                    flat_geom = _jimu_floor_edge_world_geometry(T_flat, edge_id, object_dims)
+                    if flat_geom is None:
+                        continue
+                    for tilt_deg in _jimu_floor_edge_drop_tilt_degs(args):
+                        T_tilt = _tilt_floor_pose_about_contact_edge(
+                            T_flat,
+                            edge_id,
+                            float(tilt_deg),
+                            object_dims,
+                            focus_local_point=tcp_local_point,
+                        )
+                        if T_tilt is None:
+                            continue
+                        release_metrics = None
+                        settle_metrics = None
+                        existing_T = contact.get("existing_T_world_obj")
+                        if existing_T is not None and existing_edge_id:
+                            try:
+                                release_metrics = _jimu_floor_edge_gap_and_parallel_error(
+                                    T_tilt,
+                                    edge_id,
+                                    np.asarray(existing_T, dtype=np.float32).reshape(4, 4),
+                                    existing_edge_id,
+                                    object_dims,
+                                )
+                                settle_metrics = _jimu_floor_edge_gap_and_parallel_error(
+                                    T_flat,
+                                    edge_id,
+                                    np.asarray(existing_T, dtype=np.float32).reshape(4, 4),
+                                    existing_edge_id,
+                                    object_dims,
+                                )
+                            except Exception:
+                                release_metrics = None
+                                settle_metrics = None
+                        if release_metrics is None or settle_metrics is None:
+                            continue
+                        T_world_tcp_release = (T_tilt @ inv_T_tcp_obj).astype(np.float32)
+                        release_pose = _pose_from_world_matrix(T_world_tcp_release)
+                        key = (
+                            existing_name,
+                            existing_edge_id,
+                            edge_id,
+                            int(round(float(axis_offset_m) * 1000.0)),
+                            int(round(float(gap_offset_m) * 1000.0)),
+                            int(round(float(tilt_deg))),
+                            tuple(np.round(T_world_tcp_release[:3, 3], 5).tolist()),
+                            tuple(np.round(T_world_tcp_release[:3, :3].reshape(-1), 4).tolist()),
+                        )
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        variants.append(
+                            {
+                                "release_pose": release_pose,
+                                "release_T_world_obj": T_tilt.astype(np.float32),
+                                "final_flat_T_world_obj": T_flat.astype(np.float32),
+                                "variant_label": (
+                                    f"edge_drop_{edge_id}_to_{existing_name}_{existing_edge_id}"
+                                    f"_axis_{int(round(float(axis_offset_m) * 1000.0))}mm"
+                                    f"_gap_{int(round(float(gap_offset_m) * 1000.0))}mm"
+                                    f"_tilt_{int(round(float(tilt_deg)))}deg"
+                                ),
+                                "grasped_edge_id": grasped_edge,
+                                "selected_contact_edge_id": edge_id,
+                                "existing_floor_role": existing_name,
+                                "existing_floor_edge_id": existing_edge_id,
+                                "release_tilt_deg": float(abs(float(tilt_deg))),
+                                "release_edge_gap_m": float(release_metrics.get("edge_gap_m", 999.0)),
+                                "release_edge_parallel_error_deg": float(release_metrics.get("edge_parallel_error_deg", 999.0)),
+                                "release_edge_axis_offset_m": float(release_metrics.get("edge_axis_offset_m", abs(float(axis_offset_m)))),
+                                "release_edge_overlap_ratio": float(release_metrics.get("edge_overlap_ratio", 0.0)),
+                                "settle_final_edge_gap_m": float(settle_metrics.get("edge_gap_m", 999.0)),
+                                "settle_final_edge_parallel_error_deg": float(settle_metrics.get("edge_parallel_error_deg", 999.0)),
+                                "settle_final_edge_axis_offset_m": float(settle_metrics.get("edge_axis_offset_m", abs(float(axis_offset_m)))),
+                                "settle_final_edge_overlap_ratio": float(settle_metrics.get("edge_overlap_ratio", 0.0)),
+                                "floor_plane_axis_ids": plane_axis_labels,
+                                "floor_thin_axis_id": thin_axis_label,
+                                "floor_edge_drop_axis_sample_m": float(axis_offset_m),
+                                "floor_edge_drop_gap_sample_m": float(gap_offset_m),
+                                "floor_edge_drop_target_deviation_m": float(target_dev_m),
+                                "release_tcp_xyz": [float(v) for v in T_world_tcp_release[:3, 3].tolist()],
+                                "release_tcp_z": float(T_world_tcp_release[2, 3]),
+                                "release_obj_xyz": [float(v) for v in T_tilt[:3, 3].tolist()],
+                                "final_flat_obj_xyz": [float(v) for v in T_flat[:3, 3].tolist()],
+                            }
+                        )
+    variants.sort(
+        key=lambda item: (
+            float(item.get("floor_edge_drop_target_deviation_m", 0.0) or 0.0),
+            abs(float(item.get("floor_edge_drop_axis_sample_m", 0.0) or 0.0)),
+            abs(float(item.get("floor_edge_drop_gap_sample_m", 0.0) or 0.0)),
+            abs(float(item.get("release_tilt_deg", 30.0)) - 30.0),
+            str(item.get("selected_contact_edge_id", "")),
+            -float(item.get("release_tcp_z", 0.0) or 0.0),
+            str(item.get("variant_label", "")),
+        )
+    )
+    return variants[: _jimu_floor_edge_drop_max_release_variants(args)]
 
 
 def _build_fixed_tabletop_place_first_grasp_candidates(
@@ -17577,7 +18850,7 @@ def _build_fixed_tabletop_place_first_grasp_candidates(
             object_axis_local = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
     object_axis_world = _normalize(T_world_obj_current[:3, :3] @ object_axis_local)
 
-    axis_shifts = _fixed_tabletop_contact_axis_shifts(args, object_dims)
+    axis_shifts = _fixed_tabletop_contact_axis_shifts(args, object_dims, source_name)
     # Fixed-tabletop fast-chain relations should be pure TCP/object relations.
     # Do not multiply the relation graph by contact-height tweaks; if a lifted
     # contact needs to be tested later it should be a separate explicit retry.
@@ -17814,7 +19087,7 @@ def classify_place_mode(args, rule, object_dims=None) -> str:
         return "surface_place"
 
     if _is_jimu_floor_source_name(_current_source_object_name(args)):
-        return "drop_place"
+        return "surface_place"
 
     if bool(getattr(rule, "preserve_long_axis_vertical", False)):
         return "vertical_place"
@@ -17828,6 +19101,8 @@ def classify_place_mode(args, rule, object_dims=None) -> str:
 
 
 def _place_mode_release_lift_m(args, rule, place_mode: str) -> float:
+    if _is_jimu_floor_source_name(_current_source_object_name(args)):
+        return 0.0
     if place_mode == "drop_place":
         lift = float(max(getattr(args, "drop_place_release_lift_m", 0.030), 0.0))
         if _is_sphere_category(args, rule):
@@ -18259,6 +19534,8 @@ def set_payload_collision_mode(
 
 def _place_choice_has_horizontal_final_contact(place_choice) -> bool:
     if not isinstance(place_choice, dict):
+        return False
+    if bool(place_choice.get("jimu_floor_edge_drop", False)):
         return False
     pre_pose = place_choice.get("pre_place_pose") or place_choice.get("hover_pose")
     place_pose = place_choice.get("place_pose") or place_choice.get("pose")
@@ -18697,6 +19974,30 @@ def _prevalidate_jimu_triangle_post_place_clearance_chain(
 
 
 def _retreat_pose_for_place_mode(demo, place_mode: str, args, place_choice=None):
+    if isinstance(place_choice, dict) and bool(place_choice.get("jimu_floor_edge_drop", False)):
+        hover_pose = place_choice.get("retreat_pose") or place_choice.get("hover_pose") or place_choice.get("pre_place_pose")
+        if hover_pose is not None:
+            try:
+                current_p = targeted.base.flatten_np(demo.tcp.pose.p)[:3].astype(np.float32)
+                retreat_p = targeted.base.flatten_np(hover_pose.p)[:3].astype(np.float32)
+                delta = retreat_p - current_p
+                dist = float(np.linalg.norm(delta))
+                direction = (delta / max(dist, 1e-6)).astype(float).tolist()
+            except Exception:
+                dist = 0.0
+                direction = []
+            _record_profile(
+                args,
+                "jimu_floor_edge_drop_retreat_direction",
+                success=True,
+                status="Success",
+                object_name=curobo_wrapper.normalize_object_name(getattr(args, "object_name", None)),
+                retreat_direction_source="floor_edge_drop_release_to_hover",
+                retreat_distance_m=float(dist),
+                retreat_direction_world=direction,
+                partial_open_required=True,
+            )
+            return hover_pose
     if (
         bool(getattr(args, "jimu_post_place_lift_after_horizontal_approach", True))
         and _place_choice_has_horizontal_final_contact(place_choice)
@@ -18959,19 +20260,46 @@ def _build_direct_place_candidates(demo, bridge_mod, scene_capture_cache, rule, 
                 object_center_p = np.asarray(candidate.T_world_obj_desired, dtype=np.float32).reshape(4, 4)[:3, 3]
             except Exception:
                 object_center_p = None
-        release_pose_variants = (
-            _make_sphere_free_release_pose_variants(
-                demo,
-                raw_release_pose,
-                candidate.variant_label,
-                args,
-                object_center_p=object_center_p,
-                tcp_object_distance_m=center_tcp_object_distance,
+        floor_edge_drop_variants: list[dict] = []
+        if _is_jimu_floor_source_name(source_name) and T_tcp_obj_override is not None and getattr(candidate, "T_world_obj_desired", None) is not None:
+            try:
+                floor_edge_drop_variants = _build_jimu_floor_edge_drop_release_variants(
+                    demo,
+                    args,
+                    source_name,
+                    np.asarray(candidate.T_world_obj_desired, dtype=np.float32).reshape(4, 4),
+                    np.asarray(T_tcp_obj_override, dtype=np.float32).reshape(4, 4),
+                    object_dims,
+                    scene_capture_cache,
+                )
+            except Exception as exc:
+                print(f"[floor-edge-drop] failed to build tilted release variants for {source_name}: {type(exc).__name__}: {exc}")
+                floor_edge_drop_variants = []
+        if floor_edge_drop_variants:
+            release_pose_variants = [
+                (str(item["variant_label"]), item["release_pose"], item)
+                for item in floor_edge_drop_variants
+            ]
+        elif _is_jimu_floor_source_name(source_name):
+            print(f"[floor-edge-drop] {source_name}: no non-grasped-edge tilted release variant; rejecting flat floor release")
+            release_pose_variants = []
+        else:
+            release_pose_variants = (
+                [
+                    (label, pose, None)
+                    for label, pose in _make_sphere_free_release_pose_variants(
+                        demo,
+                        raw_release_pose,
+                        candidate.variant_label,
+                        args,
+                        object_center_p=object_center_p,
+                        tcp_object_distance_m=center_tcp_object_distance,
+                    )
+                ]
+                if (sphere_category or center_only_orientation_free)
+                else [(None, raw_release_pose, None)]
             )
-            if (sphere_category or center_only_orientation_free)
-            else [(None, raw_release_pose)]
-        )
-        for release_variant_label, base_release_pose in release_pose_variants:
+        for release_variant_label, base_release_pose, floor_edge_drop_meta in release_pose_variants:
             for insert_release_offset in insert_release_height_offsets:
                 release_pose = base_release_pose
                 release_height_label = None
@@ -19031,6 +20359,40 @@ def _build_direct_place_candidates(demo, bridge_mod, scene_capture_cache, rule, 
                                 None,
                             )
                         ]
+                    if isinstance(floor_edge_drop_meta, dict):
+                        release_p = _get_pose_position(release_pose).astype(np.float32)
+                        floor_hover_entries = []
+                        for retreat_dist in _jimu_floor_edge_drop_pre_place_distances_m(args):
+                            direction = None
+                            if "jimu_approach_direction_world" in floor_edge_drop_meta:
+                                try:
+                                    direction = _normalize(
+                                        np.asarray(floor_edge_drop_meta["jimu_approach_direction_world"], dtype=np.float32).reshape(3)
+                                    )
+                                except Exception:
+                                    direction = None
+                            if direction is None:
+                                try:
+                                    default_hover_p = _get_pose_position(base_hover_entries[0][1]).astype(np.float32)
+                                    direction = _normalize(default_hover_p - release_p)
+                                except Exception:
+                                    direction = None
+                            if direction is None:
+                                direction = np.asarray([0.0, 0.0, 1.0], dtype=np.float32)
+                            hover_pose_floor = targeted.base.make_pose_with_position(
+                                release_pose,
+                                (release_p + direction * float(retreat_dist)).astype(np.float32),
+                            )
+                            floor_hover_entries.append(
+                                (
+                                    f"edge_drop_retreat_{int(round(float(retreat_dist) * 1000.0))}mm",
+                                    hover_pose_floor,
+                                    direction,
+                                    float(retreat_dist),
+                                    "floor_edge_drop",
+                                )
+                            )
+                        base_hover_entries = floor_hover_entries
                 pad_tilt = _tcp_pad_tilt_z(release_pose)
                 place_z = float(_get_pose_position(release_pose)[2])
                 if place_z < min_place_tcp_z:
@@ -19087,6 +20449,64 @@ def _build_direct_place_candidates(demo, bridge_mod, scene_capture_cache, rule, 
                             "insert_release_height_offset_m": float(insert_release_offset),
                             "hover_extra_height_m": float(hover_extra),
                         }
+                        if isinstance(floor_edge_drop_meta, dict):
+                            final_flat_T = np.asarray(
+                                floor_edge_drop_meta["final_flat_T_world_obj"],
+                                dtype=np.float32,
+                            ).reshape(4, 4)
+                            release_T = np.asarray(
+                                floor_edge_drop_meta["release_T_world_obj"],
+                                dtype=np.float32,
+                            ).reshape(4, 4)
+                            item.update(
+                                {
+                                    "T_world_obj_desired": final_flat_T.copy(),
+                                    "jimu_floor_edge_drop": True,
+                                    "jimu_floor_release_pose_is_tilted": True,
+                                    "jimu_floor_grasped_edge_id": str(floor_edge_drop_meta.get("grasped_edge_id", "")),
+                                    "jimu_floor_selected_contact_edge_id": str(
+                                        floor_edge_drop_meta.get("selected_contact_edge_id", "")
+                                    ),
+                                    "jimu_floor_existing_floor_role": str(floor_edge_drop_meta.get("existing_floor_role", "")),
+                                    "jimu_floor_contact_edge_is_not_grasped_edge": (
+                                        str(floor_edge_drop_meta.get("grasped_edge_id", ""))
+                                        != str(floor_edge_drop_meta.get("selected_contact_edge_id", ""))
+                                    ),
+                                    "jimu_floor_release_tilt_deg": float(floor_edge_drop_meta.get("release_tilt_deg", 0.0) or 0.0),
+                                    "jimu_floor_release_edge_gap_m": float(floor_edge_drop_meta.get("release_edge_gap_m", 0.0) or 0.0),
+                                    "jimu_floor_release_edge_parallel_error_deg": float(
+                                        floor_edge_drop_meta.get("release_edge_parallel_error_deg", 999.0) or 999.0
+                                    ),
+                                    "jimu_floor_settle_final_edge_gap_m": float(
+                                        floor_edge_drop_meta.get("settle_final_edge_gap_m", 0.0) or 0.0
+                                    ),
+                                    "jimu_floor_release_edge_axis_offset_m": float(
+                                        floor_edge_drop_meta.get("release_edge_axis_offset_m", 999.0)
+                                    ),
+                                    "jimu_floor_release_edge_overlap_ratio": float(
+                                        floor_edge_drop_meta.get("release_edge_overlap_ratio", 0.0)
+                                    ),
+                                    "floor_edge_drop_target_deviation_m": float(
+                                        floor_edge_drop_meta.get("floor_edge_drop_target_deviation_m", 0.0)
+                                    ),
+                                    "floor_edge_drop_axis_sample_m": float(
+                                        floor_edge_drop_meta.get("floor_edge_drop_axis_sample_m", 0.0)
+                                    ),
+                                    "floor_edge_drop_gap_sample_m": float(
+                                        floor_edge_drop_meta.get("floor_edge_drop_gap_sample_m", 0.0)
+                                    ),
+                                    "jimu_floor_release_tcp_z": float(
+                                        floor_edge_drop_meta.get("release_tcp_z", _get_pose_position(release_pose)[2]) or 0.0
+                                    ),
+                                    "jimu_floor_release_tcp_xyz": list(
+                                        floor_edge_drop_meta.get("release_tcp_xyz", _get_pose_position(release_pose).astype(float).tolist())
+                                    ),
+                                    "jimu_floor_tilted_T_world_obj_release": release_T.copy(),
+                                    "jimu_floor_final_flat_T_world_obj": final_flat_T.copy(),
+                                    "jimu_floor_retreat_direction_source": "grasp_tilt_release_to_hover",
+                                    "jimu_floor_retreat_requires_partial_open": True,
+                                }
+                            )
                         if hover_direction is not None and hover_distance > 1e-6:
                             item["jimu_approach_direction_world"] = np.asarray(hover_direction, dtype=np.float32).reshape(3).astype(float).tolist()
                             item["jimu_approach_distance_m"] = float(hover_distance)
@@ -19131,6 +20551,8 @@ def _build_direct_place_candidates(demo, bridge_mod, scene_capture_cache, rule, 
     candidates = _filter_place_candidates_by_tcp_verticality_target(candidates, args, label="transport_hover")
     if _is_jimu_triangle_source(args, source_name):
         candidates = _jimu_triangle_sort_place_candidates(candidates)
+    if _is_jimu_floor_source_name(source_name):
+        candidates = _jimu_floor_sort_place_candidates(candidates)
     return candidates
 
 
@@ -19184,6 +20606,60 @@ def _jimu_triangle_place_priority_key(candidate: dict) -> tuple:
 def _jimu_triangle_sort_place_candidates(candidates) -> list[dict]:
     items = [dict(item) for item in list(candidates or [])]
     items.sort(key=_jimu_triangle_place_priority_key)
+    return items
+
+
+def _jimu_floor_edge_drop_place_priority_key(candidate: dict) -> tuple:
+    if not bool(candidate.get("jimu_floor_edge_drop", False)):
+        return (9, 999.0, 999.0, 999.0, str(candidate.get("label", "")))
+    tilt = float(candidate.get("jimu_floor_release_tilt_deg", 999.0) or 999.0)
+    gap = float(candidate.get("jimu_floor_release_edge_gap_m", 999.0) or 999.0)
+    parallel = float(candidate.get("jimu_floor_release_edge_parallel_error_deg", 999.0) or 999.0)
+    axis_sample = abs(float(candidate.get("floor_edge_drop_axis_sample_m", 0.0) or 0.0))
+    gap_sample = abs(float(candidate.get("floor_edge_drop_gap_sample_m", 0.0) or 0.0))
+    target_deviation = float(candidate.get("floor_edge_drop_target_deviation_m", 0.0) or 0.0)
+    approach_distance = float(candidate.get("jimu_approach_distance_m", 0.050) or 0.050)
+    yaw_abs = _variant_abs_yaw_deg_from_labels(candidate.get("variant_label", ""), candidate.get("label", ""))
+    edge = str(candidate.get("jimu_floor_selected_contact_edge_id", ""))
+    grasped = str(candidate.get("jimu_floor_grasped_edge_id", ""))
+    release_tcp_z = float(candidate.get("jimu_floor_release_tcp_z", 0.0) or 0.0)
+    try:
+        release_tcp_xyz = np.asarray(candidate.get("jimu_floor_release_tcp_xyz", _get_pose_position(candidate.get("release_pose"))), dtype=np.float32).reshape(3)
+    except Exception:
+        release_tcp_xyz = np.zeros(3, dtype=np.float32)
+    release_tcp_xy = release_tcp_xyz[:2]
+    release_lateral_abs = abs(float(release_tcp_xyz[0]))
+    source_xy = np.asarray([-0.615, -0.25], dtype=np.float32)
+    try:
+        source_xy = np.asarray(getattr(candidate.get("place_plan", None), "source_xy", source_xy), dtype=np.float32).reshape(2)
+    except Exception:
+        pass
+    source_distance = float(np.linalg.norm(release_tcp_xy - source_xy))
+    robot_reach_xy = float(np.linalg.norm(release_tcp_xy))
+    contact_ok_rank = 0 if bool(candidate.get("jimu_floor_contact_edge_is_not_grasped_edge", False)) else 1
+    return (
+        0,
+        contact_ok_rank,
+        axis_sample,
+        gap_sample,
+        release_lateral_abs,
+        abs(approach_distance - 0.050),
+        abs(tilt - 30.0),
+        robot_reach_xy,
+        source_distance,
+        target_deviation,
+        yaw_abs,
+        -release_tcp_z,
+        gap,
+        parallel,
+        edge,
+        str(candidate.get("label", "")),
+    )
+
+
+def _jimu_floor_sort_place_candidates(candidates) -> list[dict]:
+    items = [dict(item) for item in list(candidates or [])]
+    items.sort(key=_jimu_floor_edge_drop_place_priority_key)
     return items
 
 
@@ -19570,6 +21046,14 @@ def _fast_chain_relation_match_key(item: dict | None, source_name: str | None) -
     if _is_fixed_tabletop_source(source):
         tilt = float(_fixed_tabletop_signed_tilt_from_label(label))
         long_side = "flip" if "long_flip" in label.lower() else "base"
+        if _is_jimu_floor_source_name(source):
+            shift_m = 0.0
+            if isinstance(item, dict):
+                try:
+                    shift_m = float(item.get("grasp_axis_shift_m", 0.0) or 0.0)
+                except Exception:
+                    shift_m = 0.0
+            return ("fixed_floor_tilt_signed_long_shift", round(tilt, 3), long_side, round(shift_m, 3))
         if _is_jimu_wall_source_name(source):
             return ("fixed_tabletop_tilt_signed_long", round(tilt, 3), long_side)
         if source == "lvmukuai":
@@ -19596,6 +21080,12 @@ def _fast_chain_relation_match_text(key: tuple) -> str:
             if abs(tilt) <= 1.0:
                 return f"0deg{suffix}"
             return f"{tilt:+.0f}deg{suffix}"
+        if len(key) >= 4 and key[0] == "fixed_floor_tilt_signed_long_shift":
+            tilt = float(key[1])
+            suffix = "/flip" if str(key[2]) == "flip" else ""
+            shift_mm = int(round(float(key[3]) * 1000.0))
+            tilt_text = "0deg" if abs(tilt) <= 1.0 else f"{tilt:+.0f}deg"
+            return f"{tilt_text}{suffix}@edge{shift_mm:+d}mm"
     except Exception:
         pass
     return str(key[-1] if key else "?")
@@ -20254,6 +21744,70 @@ def _fast_chain_evaluate_paired_relation_records(
         ),
         "paired_place_family_summary": family_summary,
     }
+    if _is_jimu_floor_source_name(source_name) and records and release_success_count == 0:
+        samples = []
+        print(
+            f"[floor_edge_drop_ik_diag] {source_name}: no release IK for {len(records)} candidate(s) "
+            f"(hover_success={hover_success_count}); "
+            "first candidates follow"
+        )
+        for idx, (rec, hover_result, release_result) in enumerate(zip(records, hover_results, release_results)):
+            if idx >= 8:
+                break
+            place_candidate = rec.get("place_candidate", {}) if isinstance(rec, dict) else {}
+            release_pose = place_candidate.get(
+                "release_pose",
+                place_candidate.get("place_pose", place_candidate.get("pose")),
+            )
+            hover_pose = place_candidate.get("pose")
+            try:
+                T_release = _pose_to_matrix_from_pose_obj(release_pose).astype(np.float32)
+                rel_p = T_release[:3, 3]
+                rel_x = T_release[:3, 0]
+                rel_y = T_release[:3, 1]
+                rel_z = T_release[:3, 2]
+            except Exception:
+                rel_p = rel_x = rel_y = rel_z = np.asarray([np.nan, np.nan, np.nan], dtype=np.float32)
+            try:
+                T_hover = _pose_to_matrix_from_pose_obj(hover_pose).astype(np.float32)
+                hover_p = T_hover[:3, 3]
+            except Exception:
+                hover_p = np.asarray([np.nan, np.nan, np.nan], dtype=np.float32)
+            hover_debug = getattr(hover_result, "debug", None)
+            release_debug = getattr(release_result, "debug", None)
+            hover_status = str(
+                getattr(hover_result, "status", "")
+                or (hover_debug.get("status", "") if isinstance(hover_debug, dict) else "")
+            )
+            release_status = str(
+                getattr(release_result, "status", "")
+                or (release_debug.get("status", "") if isinstance(release_debug, dict) else "")
+            )
+            sample = {
+                "idx": int(idx),
+                "label": str(place_candidate.get("label", "")),
+                "grasped_edge_id": str(place_candidate.get("jimu_floor_grasped_edge_id", "")),
+                "contact_edge_id": str(place_candidate.get("jimu_floor_selected_contact_edge_id", "")),
+                "tilt_deg": float(place_candidate.get("jimu_floor_release_tilt_deg", 0.0) or 0.0),
+                "hover_p": [float(v) for v in np.round(hover_p.astype(float), 5).tolist()],
+                "release_p": [float(v) for v in np.round(rel_p.astype(float), 5).tolist()],
+                "tcp_x": [float(v) for v in np.round(rel_x.astype(float), 4).tolist()],
+                "tcp_y": [float(v) for v in np.round(rel_y.astype(float), 4).tolist()],
+                "tcp_z": [float(v) for v in np.round(rel_z.astype(float), 4).tolist()],
+                "hover_status": hover_status,
+                "release_status": release_status,
+            }
+            samples.append(sample)
+            print(
+                "[floor_edge_drop_ik_diag] "
+                f"idx={idx} label={sample['label']} "
+                f"grasped={sample['grasped_edge_id']} contact={sample['contact_edge_id']} "
+                f"tilt={sample['tilt_deg']:.1f} "
+                f"hover_p={sample['hover_p']} release_p={sample['release_p']} "
+                f"tcp_x={sample['tcp_x']} tcp_y={sample['tcp_y']} tcp_z={sample['tcp_z']} "
+                f"hover_status={hover_status} release_status={release_status}"
+            )
+        debug["paired_floor_edge_drop_ik_diag_samples"] = samples
     if (
         _is_jimu_triangle_source(args, source_name)
         and records
@@ -20649,6 +22203,8 @@ def _fast_chain_rank_paired_relation_candidates(
         if getattr(rule, "primitive", None) == "insert_vertical":
             place_candidates = _filter_pre_place_candidates_by_verticality(place_candidates, place_build_args)
         place_candidates = sorted(list(place_candidates or []), key=_pre_place_screen_sort_key)
+        if _is_jimu_floor_source_name(source_name):
+            place_candidates = _jimu_floor_sort_place_candidates(place_candidates)
         if _is_jimu_triangle_source(args, source_name):
             place_candidates = _jimu_triangle_sort_place_candidates(place_candidates)
         if source_name == "bi":
@@ -20663,7 +22219,13 @@ def _fast_chain_rank_paired_relation_candidates(
             missing_place_count += 1
             continue
         selected_place_candidates = [place_candidates[0]]
-        if _is_jimu_triangle_source(args, source_name):
+        if _is_jimu_floor_source_name(source_name):
+            try:
+                per_grasp_place_limit = int(getattr(args, "jimu_floor_edge_drop_parallel_place_sources_per_grasp", 9) or 9)
+            except Exception:
+                per_grasp_place_limit = 9
+            selected_place_candidates = list(place_candidates[: max(1, min(per_grasp_place_limit, 9))])
+        elif _is_jimu_triangle_source(args, source_name):
             try:
                 per_grasp_place_limit = int(getattr(args, "jimu_triangle_parallel_place_sources_per_grasp", 16) or 0)
             except Exception:
@@ -21451,6 +23013,7 @@ def plan_transport_to_hover(
         f"[place_state] transport_to_hover evaluating {candidate_count} "
         f"candidate(s), max_winners={max_winners}"
     )
+    return_winners = []
     with _profile_stage(
         args,
         "transport_to_hover",
@@ -21473,7 +23036,21 @@ def plan_transport_to_hover(
             exclude_object_names=exclude_object_names,
             disabled_world_collision_links=disabled_world_collision_links,
         )
+        _write_native_stage_checkpoint(
+            args,
+            "transport_to_hover_profile",
+            phase="after_evaluate",
+            source_role=str(_current_source_object_name(args) or ""),
+            winner_count=int(len(winners or [])),
+        )
         _copy_last_candidate_counts_to_profile(prof, planner)
+        _write_native_stage_checkpoint(
+            args,
+            "transport_to_hover_profile",
+            phase="after_copy_counts",
+            source_role=str(_current_source_object_name(args) or ""),
+            winner_count=int(len(winners or [])),
+        )
         prof["winner_count"] = len(winners)
         prof["success"] = bool(winners)
         prof["status"] = "Success" if winners else "NO_WINNERS"
@@ -21482,7 +23059,116 @@ def plan_transport_to_hover(
         if winners:
             prof["path_waypoints"] = int((winners[0].get("metrics") or {}).get("waypoint_count", 0) or 0)
             prof["path_score"] = float(winners[0].get("score", 0.0) or 0.0)
-        return winners
+        if (
+            _is_jimu_floor_source_name(_current_source_object_name(args))
+            and _jimu_floor_edge_drop_transport_batch_size(args) <= 1
+            and winners
+        ):
+            winners = [_sanitize_floor_edge_drop_transport_winner(item) for item in winners[:1]]
+            prof["winner_count_returned"] = 1
+            _write_native_stage_checkpoint(
+                args,
+                "transport_to_hover_profile",
+                phase="floor_native_cleanup_enter",
+                source_role=str(_current_source_object_name(args) or ""),
+                winner_count=int(len(winners or [])),
+            )
+            try:
+                planner_poses = []
+                batch_results = []
+                chunk = []
+                result = None
+                planner_pose = None
+                goalset_result = None
+                ik_results = []
+                ik_result = None
+                start_qs = []
+                planner_pose = None
+                planner_poses = []
+                need_ik = []
+                ik_screened = []
+                remaining = []
+            except Exception:
+                pass
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+            try:
+                gc.collect()
+            except Exception:
+                pass
+            _write_native_stage_checkpoint(
+                args,
+                "transport_to_hover_profile",
+                phase="floor_native_cleanup_exit",
+                source_role=str(_current_source_object_name(args) or ""),
+                winner_count=int(len(winners or [])),
+            )
+        _write_native_stage_checkpoint(
+            args,
+            "transport_to_hover_profile",
+            phase="before_return",
+            source_role=str(_current_source_object_name(args) or ""),
+            winner_count=int(len(winners or [])),
+        )
+        return_winners = list(winners or [])
+    _write_native_stage_checkpoint(
+        args,
+        "transport_to_hover_return_boundary",
+        phase="after_profile_context",
+        source_role=str(_current_source_object_name(args) or ""),
+        winner_count=int(len(return_winners or [])),
+    )
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    except Exception:
+        pass
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    _write_native_stage_checkpoint(
+        args,
+        "transport_to_hover_return_boundary",
+        phase="before_return_to_caller",
+        source_role=str(_current_source_object_name(args) or ""),
+        winner_count=int(len(return_winners or [])),
+    )
+    try:
+        winners = []
+        hover_candidates = []
+        prof = None
+    except Exception:
+        pass
+    _write_native_stage_checkpoint(
+        args,
+        "transport_to_hover_return_boundary",
+        phase="after_reference_clear",
+        source_role=str(_current_source_object_name(args) or ""),
+        winner_count=int(len(return_winners or [])),
+    )
+    if (
+        _is_jimu_floor_source_name(_current_source_object_name(args))
+        and _jimu_floor_edge_drop_transport_batch_size(args) <= 1
+    ):
+        setattr(args, "_jimu_floor_transport_to_hover_successes", list(return_winners or []))
+        _write_native_stage_checkpoint(
+            args,
+            "transport_to_hover_return_boundary",
+            phase="stored_floor_successes",
+            source_role=str(_current_source_object_name(args) or ""),
+            winner_count=int(len(return_winners or [])),
+        )
+        return_winners = []
+        return []
+    return return_winners
 
 
 def plan_final_contact_approach(
@@ -23636,7 +25322,32 @@ def _evaluate_joint_grasp_place_chains(
                                 and isinstance(grasp_choice, dict)
                                 and bool(grasp_choice.get("jimu_triangle_side_flat_grasp", False))
                             )
+                            if _is_jimu_floor_source_name(source_name):
+                                cached_approach = [
+                                    np.asarray(q, dtype=np.float32).reshape(-1)[:7]
+                                    for q in list(grasp_choice.get("_winner_preselect_grasp_approach_q_path") or [])
+                                ]
+                                if len(cached_approach) >= 2:
+                                    cached_retreat = list(reversed(cached_approach))
+                                    if float(np.linalg.norm(cached_retreat[0] - grasp_terminal_q)) > 1e-4:
+                                        cached_retreat.insert(0, grasp_terminal_q.copy())
+                                    if _validate_jimu_held_piece_geometry_path_if_needed(
+                                        demo,
+                                        args,
+                                        grasp_terminal_q,
+                                        cached_retreat,
+                                        label=f"floor_start_cached_pregrasp_retreat_{safe_label}_{pass_label}",
+                                        T_tcp_obj_override=grasp_choice.get("T_tcp_obj"),
+                                    ):
+                                        _remember_lift_path("cached pregrasp retreat", cached_retreat)
+                                    else:
+                                        print(
+                                            f"[joint_search] rejected cached floor start retreat for {grasp_label} "
+                                            f"({pass_label}): held Jimu geometry would overlap an already placed piece"
+                                        )
                             for lift_m in lift_distances:
+                                if lift_path is not None:
+                                    break
                                 lift_m = float(max(lift_m, 0.0))
                                 attempted_lifts.append(lift_m)
                                 if square_robust_lift and square_clearance_directions:
@@ -25151,6 +26862,15 @@ def run_targeted_place_episode_curobo_direct(
     direct_place_disabled_links = _direct_place_contact_tolerant_disabled_links(planner)
     place_start_q = np.asarray(demo.current_arm_qpos(), dtype=np.float32).reshape(-1)[:7]
     transport_screen_args = _transport_screen_args_for_object(args, _current_source_object_name(args))
+    try:
+        transport_screen_args.object_name = getattr(args, "object_name", None)
+        transport_screen_args._single_scene_active_object_name = getattr(
+            args,
+            "_single_scene_active_object_name",
+            getattr(args, "object_name", None),
+        )
+    except Exception:
+        pass
     transport_successes = None
     joint_search_validated_place_choice = None
     pair_first_selected_chain = bool(
@@ -25245,6 +26965,13 @@ def run_targeted_place_episode_curobo_direct(
             )
             transport_successes = []
         else:
+            _write_native_stage_checkpoint(
+                args,
+                "place_transport_to_hover_call",
+                phase="enter",
+                source_role=str(_current_source_object_name(args) or ""),
+                candidate_count=int(len(direct_place_candidates or [])),
+            )
             transport_successes = plan_transport_to_hover(
                 planner,
                 demo,
@@ -25254,6 +26981,27 @@ def run_targeted_place_episode_curobo_direct(
                 include_table=bool(getattr(args, "curobo_table_collision", True)),
                 exclude_object_names=exclude_names_place,
                 disabled_world_collision_links=direct_place_disabled_links,
+            )
+            floor_slot_successes = getattr(transport_screen_args, "_jimu_floor_transport_to_hover_successes", None)
+            if floor_slot_successes is not None:
+                transport_successes = list(floor_slot_successes or [])
+                try:
+                    delattr(transport_screen_args, "_jimu_floor_transport_to_hover_successes")
+                except Exception:
+                    pass
+                _write_native_stage_checkpoint(
+                    args,
+                    "place_transport_to_hover_call",
+                    phase="floor_successes_from_slot",
+                    source_role=str(_current_source_object_name(args) or ""),
+                    winner_count=int(len(transport_successes or [])),
+                )
+            _write_native_stage_checkpoint(
+                args,
+                "place_transport_to_hover_call",
+                phase="exit",
+                source_role=str(_current_source_object_name(args) or ""),
+                winner_count=int(len(transport_successes or [])),
             )
     if not transport_successes:
         if pair_first_selected_chain:
@@ -25736,6 +27484,13 @@ def run_targeted_place_episode_curobo_direct(
                 prof["status"] = type(exc).__name__
                 prof["error"] = str(exc)
                 print(f"[jimu-pre-release-snap] warning: pre-release visual snap failed: {type(exc).__name__}: {exc}")
+
+    if not _jimu_floor_edge_drop_release_gate(demo, args, place_choice):
+        if planner.attached_object_active:
+            planner.detach_object_from_robot()
+        if relaxed_target_collision:
+            targeted._set_scene_obstacle_planner_box_scale(demo, place_choice["target_name"], 1.0)
+        return False
 
     print("\n[open gripper at place]")
     if not targeted.base.confirm_simple_action("open the real gripper at the targeted place", args, bridge_mod=bridge_mod, env=demo.env, repeats=6):
@@ -26225,6 +27980,180 @@ def _single_scene_actor_pose_matrix(actor) -> np.ndarray | None:
         return targeted.base.pose_to_matrix(p, q).astype(np.float32)
     except Exception:
         return None
+
+
+def _jimu_floor_edge_drop_release_gate(demo, args, place_choice: dict | None) -> bool:
+    source_name = _current_source_object_name(args)
+    choice = place_choice if isinstance(place_choice, dict) else {}
+    if not _is_jimu_floor_source_name(source_name) and not bool(choice.get("jimu_floor_edge_drop", False)):
+        return True
+    object_name = curobo_wrapper.normalize_object_name(getattr(args, "object_name", None)) or str(source_name or "")
+    status = "Success"
+    success = True
+    if not bool(choice.get("jimu_floor_edge_drop", False)):
+        status = "MISSING_FLOOR_EDGE_DROP_CANDIDATE"
+        success = False
+    grasped_edge = str(choice.get("jimu_floor_grasped_edge_id", ""))
+    contact_edge = str(choice.get("jimu_floor_selected_contact_edge_id", ""))
+    contact_is_not_grasped = bool(choice.get("jimu_floor_contact_edge_is_not_grasped_edge", False))
+    try:
+        tilt_deg = float(choice.get("jimu_floor_release_tilt_deg", 0.0) or 0.0)
+    except Exception:
+        tilt_deg = 0.0
+    try:
+        edge_gap_m = float(choice.get("jimu_floor_release_edge_gap_m", 999.0) or 999.0)
+    except Exception:
+        edge_gap_m = 999.0
+    try:
+        edge_parallel_error_deg = float(choice.get("jimu_floor_release_edge_parallel_error_deg", 999.0) or 999.0)
+    except Exception:
+        edge_parallel_error_deg = 999.0
+    final_flat_T = choice.get("jimu_floor_final_flat_T_world_obj", choice.get("T_world_obj_desired"))
+    release_T = choice.get("jimu_floor_tilted_T_world_obj_release")
+    final_flatness_error_deg = 999.0
+    if final_flat_T is not None:
+        try:
+            final_flat_T = np.asarray(final_flat_T, dtype=np.float32).reshape(4, 4).copy()
+            final_flatness_error_deg = _jimu_floor_flatness_error_deg(final_flat_T)
+        except Exception:
+            final_flat_T = None
+    if release_T is not None:
+        try:
+            release_T = np.asarray(release_T, dtype=np.float32).reshape(4, 4).copy()
+        except Exception:
+            release_T = None
+    release_recomputed_metrics = {}
+    settle_recomputed_metrics = {}
+    if bool(choice.get("jimu_floor_edge_drop", False)):
+        if release_T is not None:
+            release_recomputed_metrics = _jimu_floor_recompute_edge_drop_metrics(
+                demo,
+                args,
+                choice,
+                release_T,
+                contact_edge,
+            )
+        if final_flat_T is not None:
+            settle_recomputed_metrics = _jimu_floor_recompute_edge_drop_metrics(
+                demo,
+                args,
+                choice,
+                final_flat_T,
+                contact_edge,
+            )
+        if "release_edge_gap_m" in release_recomputed_metrics:
+            try:
+                edge_gap_m = float(release_recomputed_metrics["release_edge_gap_m"])
+            except Exception:
+                pass
+        if "release_edge_parallel_error_deg" in release_recomputed_metrics:
+            try:
+                edge_parallel_error_deg = float(release_recomputed_metrics["release_edge_parallel_error_deg"])
+            except Exception:
+                pass
+    try:
+        edge_axis_offset_value = release_recomputed_metrics.get(
+            "release_edge_axis_offset_m",
+            choice.get("jimu_floor_release_edge_axis_offset_m", 999.0),
+        )
+        edge_axis_offset_m = float(edge_axis_offset_value)
+    except Exception:
+        edge_axis_offset_m = 999.0
+    try:
+        edge_overlap_value = release_recomputed_metrics.get(
+            "release_edge_overlap_ratio",
+            choice.get("jimu_floor_release_edge_overlap_ratio", 0.0),
+        )
+        edge_overlap_ratio = float(edge_overlap_value)
+    except Exception:
+        edge_overlap_ratio = 0.0
+    min_overlap_ratio = float(max(getattr(args, "jimu_floor_edge_drop_min_edge_overlap_ratio", 0.85), 0.0))
+    if success and not contact_is_not_grasped:
+        status = "CONTACT_EDGE_IS_GRASPED_EDGE"
+        success = False
+    if success and not (0.0 < tilt_deg < 45.0):
+        status = "TILT_OUT_OF_RANGE"
+        success = False
+    if success and edge_gap_m > 0.005:
+        status = "EDGE_GAP_TOO_LARGE"
+        success = False
+    if success and edge_parallel_error_deg > 5.0:
+        status = "EDGE_PARALLEL_ERROR_TOO_LARGE"
+        success = False
+    if success and edge_overlap_ratio < min_overlap_ratio:
+        status = "EDGE_OVERLAP_TOO_SMALL"
+        success = False
+    if success and final_flat_T is None:
+        status = "MISSING_FINAL_FLAT_POSE"
+        success = False
+    if success and release_T is None:
+        status = "MISSING_TILTED_RELEASE_POSE"
+        success = False
+    if success and final_flatness_error_deg > 3.0:
+        status = "FINAL_FLATNESS_ERROR_TOO_LARGE"
+        success = False
+    settle_edge_gap_m = settle_recomputed_metrics.get("settle_final_edge_gap_m", None)
+    if settle_edge_gap_m is None:
+        settle_edge_gap_m = choice.get("jimu_floor_settle_final_edge_gap_m", None)
+    try:
+        settle_edge_gap_m = float(settle_edge_gap_m)
+    except Exception:
+        settle_edge_gap_m = 999.0
+    if (not np.isfinite(settle_edge_gap_m)) or settle_edge_gap_m > 0.5:
+        settle_edge_gap_m = float(edge_gap_m)
+    record = {
+        "source_name": str(source_name or ""),
+        "candidate_label": str(choice.get("label", "")),
+        "candidate_variant_label": str(choice.get("variant_label", "")),
+        "candidate_is_floor_edge_drop": bool(choice.get("jimu_floor_edge_drop", False)),
+        "grasped_edge_id": grasped_edge,
+        "selected_contact_edge_id": contact_edge,
+        "contact_edge_is_not_grasped_edge": bool(contact_is_not_grasped),
+        "release_tilt_deg": float(tilt_deg),
+        "release_edge_gap_m": float(edge_gap_m),
+        "release_edge_parallel_error_deg": float(edge_parallel_error_deg),
+        "release_edge_axis_offset_m": float(edge_axis_offset_m),
+        "release_edge_overlap_ratio": float(edge_overlap_ratio),
+        "release_edge_min_overlap_ratio": float(min_overlap_ratio),
+        "settle_final_edge_gap_m": float(settle_edge_gap_m),
+        "settle_final_edge_overlap_ratio": float(
+            settle_recomputed_metrics.get("settle_final_edge_overlap_ratio", edge_overlap_ratio) or edge_overlap_ratio
+        ),
+        "floor_edge_drop_axis_sample_m": choice.get("floor_edge_drop_axis_sample_m", None),
+        "floor_edge_drop_gap_sample_m": choice.get("floor_edge_drop_gap_sample_m", None),
+        "floor_edge_drop_target_deviation_m": choice.get("floor_edge_drop_target_deviation_m", None),
+        "settle_final_flatness_error_deg": float(final_flatness_error_deg),
+        "existing_floor_role": str(choice.get("jimu_floor_existing_floor_role", "")),
+        "matched_existing_edge": str(settle_recomputed_metrics.get("matched_existing_edge", "")),
+        "edge_metrics_recomputed": bool(release_recomputed_metrics or settle_recomputed_metrics),
+    }
+    try:
+        args._jimu_floor_edge_drop_release_gate_ok = bool(success)
+        args._jimu_floor_edge_drop_last_record = dict(record)
+        if success and final_flat_T is not None:
+            args._jimu_floor_edge_drop_settle_final_T_world_obj = final_flat_T.copy()
+            demo._jimu_floor_edge_drop_settle_final_T_world_obj = final_flat_T.copy()
+            args._jimu_last_predicted_place_T_world_obj = final_flat_T.copy()
+            demo._jimu_last_predicted_place_T_world_obj = final_flat_T.copy()
+    except Exception:
+        pass
+    _record_profile(
+        args,
+        "jimu_floor_edge_drop_release_gate",
+        success=bool(success),
+        status=status,
+        object_name=object_name,
+        **record,
+    )
+    if not success:
+        print(f"[floor-edge-drop][FAIL] {object_name}: {status}, metrics={record}")
+        return False
+    print(
+        f"[floor-edge-drop][OK] {object_name}: contact_edge={contact_edge}, grasped_edge={grasped_edge}, "
+        f"tilt={tilt_deg:.1f}deg, edge_gap={edge_gap_m * 1000.0:.1f}mm, "
+        f"parallel_err={edge_parallel_error_deg:.2f}deg"
+    )
+    return True
 
 
 def _single_scene_zero_actor_velocity(actor) -> None:

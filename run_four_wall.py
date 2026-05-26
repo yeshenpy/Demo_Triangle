@@ -49,7 +49,14 @@ PORTABLE_PICK_TASK_REL = Path(
     "maniskill_env/mani_skill/envs/tasks/digital_twins/so101_arm_with_two_cameras/pick_jiaobang.py"
 )
 LEGACY_STRUCTURE_CHOICES = ("two_room_first_layer", "tower_two_layer", "two_room_two_layer", "tower_three_layer")
-STRUCTURE_PRESET_CHOICES = ("four_wall", *jimu_structures.STRUCTURE_PRESET_CHOICES, *LEGACY_STRUCTURE_CHOICES)
+CENTER_FLOOR_EXPANDED_ROOF_PRESET = "center_floor_expanded_roof"
+CENTER_FLOOR_EXPANSION_CELLS = ((0, 0), (-1, 0), (0, 1), (1, 0), (0, -1))
+STRUCTURE_PRESET_CHOICES = (
+    "four_wall",
+    CENTER_FLOOR_EXPANDED_ROOF_PRESET,
+    *jimu_structures.STRUCTURE_PRESET_CHOICES,
+    *LEGACY_STRUCTURE_CHOICES,
+)
 
 
 @dataclass(frozen=True)
@@ -130,6 +137,21 @@ def parse_args() -> argparse.Namespace:
         help="Debug second-layer assembly only: pre-place the first-layer four walls at their target poses and run only second-layer roles.",
     )
     parser.add_argument(
+        "--jimu-center-floor-expanded-roof",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Build the center-floor expanded roof task: one initial center floor, four placed "
+            "surrounding floor panels, four center shared-edge walls, then four second-layer triangles."
+        ),
+    )
+    parser.add_argument(
+        "--jimu-build-stage",
+        choices=["all", "floor_expansion_only"],
+        default="all",
+        help="Restrict the center-floor expanded task to a stage for validation.",
+    )
+    parser.add_argument(
         "--jimu-full-roof-fast-v7",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -188,7 +210,7 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "Experimental v14 diagnostic path: run small triangle transport-hover MotionGen calls "
+            "Experimental v14 diagnostic path: run small floor/triangle transport-hover MotionGen calls "
             "from captured replay artifacts in a fresh subprocess."
         ),
     )
@@ -223,7 +245,7 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help=(
             "Experimental v15 diagnostic path: rebuild the active CuRobo native session before "
-            "triangle transport-hover without changing candidates or strict gates."
+            "floor/triangle transport-hover without changing candidates or strict gates."
         ),
     )
     parser.add_argument(
@@ -641,6 +663,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jimu-release-pos-tol-m", type=float, default=0.005)
     parser.add_argument("--jimu-release-rot-tol-deg", type=float, default=5.0)
     parser.add_argument(
+        "--jimu-partial-open-during-post-place-clearance",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Release with partial opening, retreat, then fully open after clearance.",
+    )
+    parser.add_argument("--jimu-release-partial-open-fraction", type=float, default=0.70)
+    parser.add_argument("--jimu-partial-open-target-width-factor", type=float, default=2.0)
+    parser.add_argument("--jimu-floor-edge-drop-tilt-degs", type=float, nargs="+", default=[30.0, 20.0, 40.0])
+    parser.add_argument("--jimu-floor-edge-drop-axis-offsets-m", type=float, nargs="+", default=[0.0])
+    parser.add_argument("--jimu-floor-edge-drop-gap-offsets-m", type=float, nargs="+", default=[0.0])
+    parser.add_argument("--jimu-floor-edge-drop-pre-place-distances-m", type=float, nargs="+", default=[0.050])
+    parser.add_argument("--jimu-floor-edge-drop-min-edge-overlap-ratio", type=float, default=0.85)
+    parser.add_argument("--jimu-floor-edge-drop-max-target-deviation-m", type=float, default=0.020)
+    parser.add_argument(
+        "--jimu-floor-edge-drop-expanded-sampler",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable wider floor edge-drop edge/offset/pre-place sampling for diagnostics after the stable main sampler fails.",
+    )
+    parser.add_argument("--jimu-floor-edge-drop-primary-contact-limit", type=int, default=1)
+    parser.add_argument("--jimu-floor-edge-drop-expanded-contact-limit", type=int, default=6)
+    parser.add_argument("--jimu-floor-edge-drop-max-release-variants", type=int, default=12)
+    parser.add_argument("--jimu-floor-edge-drop-transport-batch-size", type=int, default=1)
+    parser.add_argument("--jimu-full-open-after-post-place-clearance", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
         "--jimu-fail-on-release-pose-error",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -699,6 +746,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("extra_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if bool(getattr(args, "jimu_center_floor_expanded_roof", False)):
+        args.structure_preset = CENTER_FLOOR_EXPANDED_ROOF_PRESET
+        args.jimu_build_layers = "two"
+        args.jimu_second_layer_triangle_profile = True
+        args.jimu_full_roof_robust_reliable_v11 = True
+        args.jimu_partial_open_during_post_place_clearance = True
+        args.jimu_full_open_after_post_place_clearance = True
     if not bool(getattr(args, "jimu_full_roof_v9_disable_native_fd_stdout_suppression", True)):
         args.jimu_full_roof_disable_native_fd_stdout_suppression = False
     if str(getattr(args, "jimu_robust_scan_grid", "none") or "none").lower() != "none":
@@ -714,7 +768,11 @@ def parse_args() -> argparse.Namespace:
     if bool(getattr(args, "jimu_full_roof_robust_fast_v9", False)):
         args.jimu_full_roof_fast_v7 = True
     if bool(getattr(args, "jimu_full_roof_fast_v7", False)):
-        args.structure_preset = "four_wall"
+        args.structure_preset = (
+            CENTER_FLOOR_EXPANDED_ROOF_PRESET
+            if bool(getattr(args, "jimu_center_floor_expanded_roof", False))
+            else "four_wall"
+        )
         args.jimu_build_layers = "two"
         args.jimu_second_layer_triangle_profile = True
         args.jimu_start_from_built_first_layer = False
@@ -841,6 +899,22 @@ def structure_preset(name: str) -> StructurePreset:
 
 def structure_preset_from_args(args: argparse.Namespace) -> StructurePreset:
     preset = jimu_structures.normalize_structure_preset(args.structure_preset)
+    if bool(getattr(args, "jimu_center_floor_expanded_roof", False)) or preset == CENTER_FLOOR_EXPANDED_ROOF_PRESET:
+        layout = jimu_structures.make_custom_layout(
+            name=CENTER_FLOOR_EXPANDED_ROOF_PRESET,
+            layers=2,
+            cells=CENTER_FLOOR_EXPANSION_CELLS,
+            label="center floor expanded roof",
+            description="Initial center floor plus four surrounding floors, four center shared-edge walls, and four second-layer triangles.",
+        )
+        floor_roles = tuple(
+            jimu_structures.floor_role_name(layout.name, cell, is_anchor=(index == 0))
+            for index, cell in enumerate(layout.cells)
+            if index != 0
+        )
+        first = ("right_wall", "back_wall", "left_wall", "front_wall")
+        second = ("right_second_wall", "back_second_wall", "left_second_wall", "front_second_wall")
+        return StructurePreset(name=CENTER_FLOOR_EXPANDED_ROOF_PRESET, pick_roles=(*floor_roles, *first, *second), custom_layout=layout)
     if preset == "four_wall":
         first = ("right_wall", "back_wall", "left_wall", "front_wall")
         second = ("right_second_wall", "back_second_wall", "left_second_wall", "front_second_wall")
@@ -879,6 +953,8 @@ def filtered_cycle_roles(preset: StructurePreset, args: argparse.Namespace) -> t
     roles = list(preset.pick_roles)
     if preset.name == "four_wall" and bool(getattr(args, "jimu_start_from_built_first_layer", False)):
         roles = [role for role in roles if role in {"right_second_wall", "back_second_wall", "left_second_wall", "front_second_wall"}]
+    if str(getattr(args, "jimu_build_stage", "all") or "all") == "floor_expansion_only":
+        roles = [role for role in roles if is_room_floor_role(role)]
     if bool(getattr(args, "preplace_room_floors", False)):
         roles = [role for role in roles if not is_room_floor_role(role)]
     wall_filter = str(getattr(args, "jimu_wall_cycle_filter", "all") or "all")
@@ -1372,6 +1448,9 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         profile_dir = assets.run_dir / "planning_profile_logs"
     if profile_dir is not None:
         cmd.extend(["--planning-profile-dir", str(profile_dir.expanduser())])
+    if bool(getattr(args, "jimu_center_floor_expanded_roof", False)):
+        cmd.append("--jimu-center-floor-expanded-roof")
+    cmd.extend(["--jimu-build-stage", str(getattr(args, "jimu_build_stage", "all") or "all")])
     cmd.append(
         "--planning-profile-in-memory-only"
         if bool(getattr(args, "planning_profile_in_memory_only", False))
@@ -1891,6 +1970,51 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
             cmd.extend(["--jimu-grid16-motiongen-top-k", str(top_k)])
     cmd.extend(["--jimu-release-pos-tol-m", str(getattr(args, "jimu_release_pos_tol_m", 0.005))])
     cmd.extend(["--jimu-release-rot-tol-deg", str(getattr(args, "jimu_release_rot_tol_deg", 5.0))])
+    cmd.append(
+        "--jimu-partial-open-during-post-place-clearance"
+        if bool(getattr(args, "jimu_partial_open_during_post_place_clearance", False))
+        else "--no-jimu-partial-open-during-post-place-clearance"
+    )
+    cmd.extend(["--jimu-release-partial-open-fraction", str(float(getattr(args, "jimu_release_partial_open_fraction", 0.70) or 0.70))])
+    cmd.extend(["--jimu-partial-open-target-width-factor", str(float(getattr(args, "jimu_partial_open_target_width_factor", 2.0) or 2.0))])
+    for option, attr in (
+        ("--jimu-floor-edge-drop-tilt-degs", "jimu_floor_edge_drop_tilt_degs"),
+        ("--jimu-floor-edge-drop-axis-offsets-m", "jimu_floor_edge_drop_axis_offsets_m"),
+        ("--jimu-floor-edge-drop-gap-offsets-m", "jimu_floor_edge_drop_gap_offsets_m"),
+        ("--jimu-floor-edge-drop-pre-place-distances-m", "jimu_floor_edge_drop_pre_place_distances_m"),
+    ):
+        values = getattr(args, attr, None)
+        if values:
+            cmd.append(option)
+            cmd.extend(str(float(value)) for value in values)
+    cmd.extend([
+        "--jimu-floor-edge-drop-min-edge-overlap-ratio",
+        str(float(getattr(args, "jimu_floor_edge_drop_min_edge_overlap_ratio", 0.85) or 0.85)),
+    ])
+    cmd.extend([
+        "--jimu-floor-edge-drop-max-target-deviation-m",
+        str(float(getattr(args, "jimu_floor_edge_drop_max_target_deviation_m", 0.020) or 0.020)),
+    ])
+    cmd.append(
+        "--jimu-floor-edge-drop-expanded-sampler"
+        if bool(getattr(args, "jimu_floor_edge_drop_expanded_sampler", False))
+        else "--no-jimu-floor-edge-drop-expanded-sampler"
+    )
+    cmd.extend([
+        "--jimu-floor-edge-drop-primary-contact-limit",
+        str(max(1, int(getattr(args, "jimu_floor_edge_drop_primary_contact_limit", 1) or 1))),
+        "--jimu-floor-edge-drop-expanded-contact-limit",
+        str(max(1, int(getattr(args, "jimu_floor_edge_drop_expanded_contact_limit", 6) or 6))),
+        "--jimu-floor-edge-drop-max-release-variants",
+        str(max(1, int(getattr(args, "jimu_floor_edge_drop_max_release_variants", 12) or 12))),
+        "--jimu-floor-edge-drop-transport-batch-size",
+        str(max(1, int(getattr(args, "jimu_floor_edge_drop_transport_batch_size", 1) or 1))),
+    ])
+    cmd.append(
+        "--jimu-full-open-after-post-place-clearance"
+        if bool(getattr(args, "jimu_full_open_after_post_place_clearance", True))
+        else "--no-jimu-full-open-after-post-place-clearance"
+    )
     if bool(getattr(args, "jimu_fail_on_release_pose_error", True)):
         cmd.append("--jimu-fail-on-release-pose-error")
     else:
@@ -2756,6 +2880,14 @@ def _classify_scan_attempt(parent_payload: dict, child_payload: dict) -> str:
         return "no_full_ik_boundary"
     if "clearance" in text and ("fail" in text or "no_safe" in text or "unsafe" in text):
         return "clearance_failure"
+    if "floor_edge_contact_failure" in text or ("floor_edge_contact_success" in text and "false" in text):
+        return "floor_edge_contact_failure"
+    if "floor_flatten_correction_failure" in text or ("floor_flatten_correction_valid" in text and "false" in text):
+        return "floor_flatten_correction_failure"
+    if "triangle_partial_retreat_collision" in text:
+        return "triangle_partial_retreat_collision"
+    if "floor_partial_retreat_collision" in text:
+        return "floor_partial_retreat_collision"
     if (
         "release_pose_error" in text
         or "release gate" in text
@@ -2782,6 +2914,12 @@ def _scan_classification_reason(parent_payload: dict, child_payload: dict, class
         return "release_gate_or_release_pose_error"
     if classification == "clearance_failure":
         return "clearance_gate_failure"
+    if classification == "floor_edge_contact_failure":
+        return "floor_edge_contact_gate_failure"
+    if classification == "floor_flatten_correction_failure":
+        return "floor_flatten_correction_gate_failure"
+    if classification in {"floor_partial_retreat_collision", "triangle_partial_retreat_collision"}:
+        return "partial_open_retreat_collision"
     if classification == "no_full_ik_boundary":
         return "no_complete_pregrasp_grasp_preplace_place_relation"
     if classification == "motiongen_failure":
