@@ -51,6 +51,7 @@ PORTABLE_PICK_TASK_REL = Path(
 LEGACY_STRUCTURE_CHOICES = ("two_room_first_layer", "tower_two_layer", "two_room_two_layer", "tower_three_layer")
 CENTER_FLOOR_EXPANDED_ROOF_PRESET = "center_floor_expanded_roof"
 CENTER_FLOOR_EXPANSION_CELLS = ((0, 0), (-1, 0), (0, 1), (1, 0), (0, -1))
+CENTER_FLOOR_EXPANDED_ROOF_WALL_BOTTOM_CLEARANCE_M = 0.0065
 STRUCTURE_PRESET_CHOICES = (
     "four_wall",
     CENTER_FLOOR_EXPANDED_ROOF_PRESET,
@@ -151,6 +152,117 @@ def parse_args() -> argparse.Namespace:
         default="all",
         help="Restrict the center-floor expanded task to a stage for validation.",
     )
+    parser.add_argument(
+        "--jimu-table-floor-grasp-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Debug the front-face grasp on the existing tabletop center floor only.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-lift-probe",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Debug true physics grasp/lift on the initial tabletop floor in front of the robot, without source refill or attach.",
+    )
+    parser.add_argument("--jimu-table-floor-physics-lift-height-m", type=float, default=0.050)
+    parser.add_argument("--jimu-table-floor-physics-min-object-lift-m", type=float, default=0.015)
+    parser.add_argument("--jimu-table-floor-physics-min-grasp-force-n", type=float, default=0.05)
+    parser.add_argument(
+        "--jimu-table-floor-physics-close-only-probe",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="For the tabletop floor physics probe, stop after the gripper reaches the target pad gap and records a hold.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-sustain-close-force-probe",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="After the tabletop floor close-only probe, keep increasing close command and record pad-object contact forces.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-visual-height-offsets-m",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Optional debug-only ordered TCP Z offsets for tabletop floor front-face grasp probes.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-visual-lateral-offsets-m",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Optional debug-only ordered TCP lateral offsets for tabletop floor front-face grasp probes.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-visual-approach-offsets-m",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Optional debug-only ordered TCP approach offsets for tabletop floor front-face grasp probes.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-object-z-offset-m",
+        type=float,
+        default=0.0,
+        help="Optional debug-only initial active-object Z offset for tabletop floor physics probes.",
+    )
+    parser.add_argument(
+        "--jimu-floor-front-face-flat-place",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "For center-floor expansion, use direct front-face/broad-face floor grasping "
+            "and flat placement instead of the legacy floor edge-drop release."
+        ),
+    )
+    parser.add_argument("--jimu-floor-front-face-pad-gap-tol-m", type=float, default=0.0015)
+    parser.add_argument("--jimu-floor-front-face-pad-origin-inner-offset-m", type=float, default=0.009)
+    parser.add_argument("--jimu-floor-front-face-tip-clearance-tol-m", type=float, default=0.001)
+    parser.add_argument("--jimu-floor-front-face-center-approach-min-dot", type=float, default=0.98)
+    parser.add_argument("--jimu-floor-front-face-pad-half-size-m", type=float, default=0.0030)
+    parser.add_argument("--jimu-floor-front-face-max-sim-close-value", type=float, default=0.98)
+    parser.add_argument("--jimu-floor-front-face-fixed-sim-close-value", type=float, default=None)
+    parser.add_argument("--jimu-floor-front-face-visual-debug-continue-after-grasp-gate", action="store_true", default=False)
+    parser.add_argument(
+        "--jimu-floor-front-face-max-close-fraction",
+        type=float,
+        default=0.85,
+        help=(
+            "Reject floor front-face grasps that visually close too near the fully-closed gripper state. "
+            "The floor grasp should clamp the square face span, not pinch the thin 6.5mm edge."
+        ),
+    )
+    parser.add_argument("--jimu-floor-front-face-real-contact-probe", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-floor-front-face-real-contact-gate", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--jimu-floor-front-face-real-contact-height-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.0],
+        help="Height offsets scanned by the floor front-face true-contact close probe.",
+    )
+    parser.add_argument(
+        "--jimu-floor-front-face-real-contact-close-offsets",
+        type=float,
+        nargs="*",
+        default=[0.0, 0.02, 0.04],
+        help="Sim gripper close-value offsets scanned by the floor front-face true-contact close probe.",
+    )
+    parser.add_argument(
+        "--jimu-floor-front-face-real-contact-approach-offsets-m",
+        type=float,
+        nargs="*",
+        default=[-0.010, -0.008, -0.006, -0.004, -0.002, 0.0, 0.002, 0.004],
+        help="Approach-axis offsets scanned by the floor front-face true-contact close probe.",
+    )
+    parser.add_argument("--jimu-floor-front-face-real-contact-min-force-n", type=float, default=0.05)
+    parser.add_argument("--jimu-floor-front-face-real-contact-max-object-shift-m", type=float, default=0.012)
+    parser.add_argument("--jimu-floor-front-face-real-contact-allow-gap-proxy", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-floor-front-face-real-contact-max-clamp-margin-m", type=float, default=0.0015)
+    parser.add_argument("--jimu-floor-front-face-real-contact-max-air-gap-m", type=float, default=0.00010)
+    parser.add_argument("--jimu-fail-on-robot-table-collision", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-robot-table-collision-z-m", type=float, default=0.0)
+    parser.add_argument("--jimu-robot-table-collision-clearance-m", type=float, default=0.00025)
     parser.add_argument(
         "--jimu-full-roof-fast-v7",
         action=argparse.BooleanOptionalAction,
@@ -494,6 +606,7 @@ def parse_args() -> argparse.Namespace:
         help="After each successful place, continue from the post-place clearance pose instead of returning home.",
     )
     parser.add_argument("--jimu-refill-source-enabled", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-source-stack-mode", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--jimu-refill-slot-xy", type=float, nargs=2, default=[-0.615, -0.25])
     parser.add_argument("--jimu-triangle-refill-slot-xy", type=float, nargs=2, default=None)
     parser.add_argument(
@@ -746,13 +859,41 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("extra_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    wall_bottom_clearance_explicit = "--jimu-wall-bottom-clearance-m" in sys.argv[1:]
+    build_order_explicit = "--jimu-build-order" in sys.argv[1:]
+    floor_pad_gap_tol_explicit = "--jimu-floor-front-face-pad-gap-tol-m" in sys.argv[1:]
+    partial_open_explicit = (
+        "--jimu-partial-open-during-post-place-clearance" in sys.argv[1:]
+        or "--no-jimu-partial-open-during-post-place-clearance" in sys.argv[1:]
+    )
     if bool(getattr(args, "jimu_center_floor_expanded_roof", False)):
         args.structure_preset = CENTER_FLOOR_EXPANDED_ROOF_PRESET
         args.jimu_build_layers = "two"
         args.jimu_second_layer_triangle_profile = True
         args.jimu_full_roof_robust_reliable_v11 = True
-        args.jimu_partial_open_during_post_place_clearance = True
+        if not partial_open_explicit:
+            args.jimu_partial_open_during_post_place_clearance = True
         args.jimu_full_open_after_post_place_clearance = True
+        args.jimu_floor_front_face_flat_place = True
+        args.jimu_floor_front_face_real_contact_probe = False
+        args.jimu_floor_front_face_real_contact_gate = False
+        if not build_order_explicit:
+            args.jimu_build_order = "as_is"
+        if not floor_pad_gap_tol_explicit:
+            args.jimu_floor_front_face_pad_gap_tol_m = 0.0025
+        if getattr(args, "jimu_floor_front_face_fixed_sim_close_value", None) is None:
+            args.jimu_floor_front_face_fixed_sim_close_value = -0.485
+        if getattr(args, "jimu_table_floor_physics_visual_height_offsets_m", None) is None:
+            args.jimu_table_floor_physics_visual_height_offsets_m = [-0.010, -0.006, -0.014, -0.002, -0.018]
+        if getattr(args, "jimu_table_floor_physics_visual_lateral_offsets_m", None) is None:
+            args.jimu_table_floor_physics_visual_lateral_offsets_m = [0.011, 0.006, 0.016, 0.0, -0.006, -0.011]
+        if getattr(args, "jimu_table_floor_physics_visual_approach_offsets_m", None) is None:
+            args.jimu_table_floor_physics_visual_approach_offsets_m = [-0.034, -0.026, -0.042, -0.018]
+        if not wall_bottom_clearance_explicit:
+            args.jimu_wall_bottom_clearance_m = max(
+                float(getattr(args, "jimu_wall_bottom_clearance_m", 0.003) or 0.003),
+                CENTER_FLOOR_EXPANDED_ROOF_WALL_BOTTOM_CLEARANCE_M,
+            )
     if not bool(getattr(args, "jimu_full_roof_v9_disable_native_fd_stdout_suppression", True)):
         args.jimu_full_roof_disable_native_fd_stdout_suppression = False
     if str(getattr(args, "jimu_robust_scan_grid", "none") or "none").lower() != "none":
@@ -939,6 +1080,14 @@ def structure_preset_from_args(args: argparse.Namespace) -> StructurePreset:
 
 def is_room_floor_role(role: str) -> bool:
     return "_floor_" in str(role)
+
+
+def center_floor_expansion_roles() -> tuple[str, ...]:
+    return tuple(
+        jimu_structures.floor_role_name(CENTER_FLOOR_EXPANDED_ROOF_PRESET, cell, is_anchor=False)
+        for index, cell in enumerate(CENTER_FLOOR_EXPANSION_CELLS)
+        if index != 0
+    )
 
 
 def is_shared_wall_role(role: str) -> bool:
@@ -1414,6 +1563,8 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         str(runtime.root / "four_wall_task.py"),
         "--lerobot-root",
         str(runtime.root),
+        "--run-name",
+        str(getattr(args, "run_name", "") or "first_layer"),
         "--render-mode",
         render_mode,
         "--jimu-build-layers",
@@ -1450,6 +1601,7 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         cmd.extend(["--planning-profile-dir", str(profile_dir.expanduser())])
     if bool(getattr(args, "jimu_center_floor_expanded_roof", False)):
         cmd.append("--jimu-center-floor-expanded-roof")
+        cmd.extend(["--curobo-table-z-offset", "0.0"])
     cmd.extend(["--jimu-build-stage", str(getattr(args, "jimu_build_stage", "all") or "all")])
     cmd.append(
         "--planning-profile-in-memory-only"
@@ -1790,6 +1942,8 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         )
         if args.sim_motion_video_capture_human_camera:
             cmd.append("--sim-motion-video-capture-human-camera")
+    if bool(getattr(args, "jimu_table_floor_grasp_only", False)):
+        cmd.append("--skip-goal-motion")
     if bool(getattr(args, "jimu_hide_goal_on_success", True)):
         cmd.append("--jimu-hide-goal-on-success")
     else:
@@ -1808,7 +1962,10 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         cmd.extend(["--cycle-object-names", ",".join(cycle_roles)])
     floor_obstacles = preplaced_floor_roles(preset, args)
     if floor_obstacles:
-        cmd.extend(["--selected-obstacle-object-names", "floor", *floor_obstacles])
+        cycle_role_set = set(cycle_roles)
+        obstacle_names = [name for name in ("floor", *floor_obstacles) if name not in cycle_role_set]
+        if obstacle_names:
+            cmd.extend(["--selected-obstacle-object-names", *obstacle_names])
     if bool(getattr(args, "goal_preview_only", False)):
         cmd.append("--goal-preview-only")
     if bool(getattr(args, "show_goal_preview", False)):
@@ -1816,6 +1973,11 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
 
     if args.save_final_render_path is not None:
         cmd.extend(["--save-final-render-path", str(args.save_final_render_path)])
+    cmd.append(
+        "--jimu-source-stack-mode"
+        if bool(getattr(args, "jimu_source_stack_mode", True))
+        else "--no-jimu-source-stack-mode"
+    )
     if bool(getattr(args, "jimu_refill_source_enabled", False)):
         cmd.append("--jimu-refill-source-enabled")
         cmd.extend(["--jimu-refill-slot-xy", str(args.jimu_refill_slot_xy[0]), str(args.jimu_refill_slot_xy[1])])
@@ -1851,6 +2013,18 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
         cmd.append("--jimu-fail-on-held-piece-placed-piece-overlap")
     else:
         cmd.append("--no-jimu-fail-on-held-piece-placed-piece-overlap")
+    if bool(getattr(args, "jimu_fail_on_robot_table_collision", True)):
+        cmd.append("--jimu-fail-on-robot-table-collision")
+    else:
+        cmd.append("--no-jimu-fail-on-robot-table-collision")
+    cmd.extend(
+        [
+            "--jimu-robot-table-collision-z-m",
+            str(float(getattr(args, "jimu_robot_table_collision_z_m", 0.0) or 0.0)),
+            "--jimu-robot-table-collision-clearance-m",
+            str(float(getattr(args, "jimu_robot_table_collision_clearance_m", 0.00025) or 0.00025)),
+        ]
+    )
     if bool(getattr(args, "jimu_check_held_piece_overlap_during_release", True)):
         cmd.append("--jimu-check-held-piece-overlap-during-release")
     else:
@@ -1977,6 +2151,108 @@ def build_child_command(args: argparse.Namespace, assets: RuntimeAssets, runtime
     )
     cmd.extend(["--jimu-release-partial-open-fraction", str(float(getattr(args, "jimu_release_partial_open_fraction", 0.70) or 0.70))])
     cmd.extend(["--jimu-partial-open-target-width-factor", str(float(getattr(args, "jimu_partial_open_target_width_factor", 2.0) or 2.0))])
+    cmd.append(
+        "--jimu-floor-front-face-flat-place"
+        if bool(getattr(args, "jimu_floor_front_face_flat_place", False))
+        else "--no-jimu-floor-front-face-flat-place"
+    )
+    cmd.extend(
+        [
+            "--jimu-floor-front-face-pad-gap-tol-m",
+            str(float(getattr(args, "jimu_floor_front_face_pad_gap_tol_m", 0.0015) or 0.0015)),
+            "--jimu-floor-front-face-pad-origin-inner-offset-m",
+            str(float(getattr(args, "jimu_floor_front_face_pad_origin_inner_offset_m", 0.009) or 0.009)),
+            "--jimu-floor-front-face-tip-clearance-tol-m",
+            str(float(getattr(args, "jimu_floor_front_face_tip_clearance_tol_m", 0.001) or 0.001)),
+            "--jimu-floor-front-face-center-approach-min-dot",
+            str(float(getattr(args, "jimu_floor_front_face_center_approach_min_dot", 0.98) or 0.98)),
+            "--jimu-floor-front-face-pad-half-size-m",
+            str(float(getattr(args, "jimu_floor_front_face_pad_half_size_m", 0.0030) or 0.0030)),
+            "--jimu-floor-front-face-max-sim-close-value",
+            str(float(getattr(args, "jimu_floor_front_face_max_sim_close_value", 0.98) or 0.98)),
+            "--jimu-floor-front-face-max-close-fraction",
+            str(float(getattr(args, "jimu_floor_front_face_max_close_fraction", 0.85) or 0.85)),
+        ]
+    )
+    fixed_floor_close = getattr(args, "jimu_floor_front_face_fixed_sim_close_value", None)
+    if fixed_floor_close is not None:
+        cmd.extend(["--jimu-floor-front-face-fixed-sim-close-value", str(float(fixed_floor_close))])
+    if bool(getattr(args, "jimu_floor_front_face_visual_debug_continue_after_grasp_gate", False)):
+        cmd.append("--jimu-floor-front-face-visual-debug-continue-after-grasp-gate")
+    cmd.append(
+        "--jimu-floor-front-face-real-contact-probe"
+        if bool(getattr(args, "jimu_floor_front_face_real_contact_probe", True))
+        else "--no-jimu-floor-front-face-real-contact-probe"
+    )
+    cmd.append(
+        "--jimu-floor-front-face-real-contact-gate"
+        if bool(getattr(args, "jimu_floor_front_face_real_contact_gate", True))
+        else "--no-jimu-floor-front-face-real-contact-gate"
+    )
+    for option, attr in (
+        ("--jimu-floor-front-face-real-contact-height-offsets-m", "jimu_floor_front_face_real_contact_height_offsets_m"),
+        ("--jimu-floor-front-face-real-contact-approach-offsets-m", "jimu_floor_front_face_real_contact_approach_offsets_m"),
+        ("--jimu-floor-front-face-real-contact-close-offsets", "jimu_floor_front_face_real_contact_close_offsets"),
+    ):
+        values = getattr(args, attr, None)
+        if values:
+            cmd.append(option)
+            cmd.extend(str(float(v)) for v in values)
+    cmd.extend(
+        [
+            "--jimu-floor-front-face-real-contact-min-force-n",
+            str(float(getattr(args, "jimu_floor_front_face_real_contact_min_force_n", 0.05) or 0.05)),
+            "--jimu-floor-front-face-real-contact-max-object-shift-m",
+            str(float(getattr(args, "jimu_floor_front_face_real_contact_max_object_shift_m", 0.012) or 0.012)),
+        ]
+    )
+    cmd.append(
+        "--jimu-floor-front-face-real-contact-allow-gap-proxy"
+        if bool(getattr(args, "jimu_floor_front_face_real_contact_allow_gap_proxy", True))
+        else "--no-jimu-floor-front-face-real-contact-allow-gap-proxy"
+    )
+    cmd.extend(
+        [
+            "--jimu-floor-front-face-real-contact-max-clamp-margin-m",
+            str(float(getattr(args, "jimu_floor_front_face_real_contact_max_clamp_margin_m", 0.0015) or 0.0015)),
+            "--jimu-floor-front-face-real-contact-max-air-gap-m",
+            str(float(getattr(args, "jimu_floor_front_face_real_contact_max_air_gap_m", 0.00010) or 0.00010)),
+        ]
+    )
+    if bool(getattr(args, "jimu_table_floor_physics_lift_probe", False)):
+        cmd.extend(
+            [
+                "--jimu-table-floor-physics-lift-probe",
+                "--jimu-table-floor-physics-lift-height-m",
+                str(float(getattr(args, "jimu_table_floor_physics_lift_height_m", 0.050) or 0.050)),
+                "--jimu-table-floor-physics-min-object-lift-m",
+                str(float(getattr(args, "jimu_table_floor_physics_min_object_lift_m", 0.015) or 0.015)),
+                "--jimu-table-floor-physics-min-grasp-force-n",
+                str(float(getattr(args, "jimu_table_floor_physics_min_grasp_force_n", 0.05) or 0.05)),
+            ]
+        )
+        if bool(getattr(args, "jimu_table_floor_physics_close_only_probe", False)):
+            cmd.append("--jimu-table-floor-physics-close-only-probe")
+    if bool(getattr(args, "jimu_table_floor_physics_sustain_close_force_probe", False)):
+        cmd.append("--jimu-table-floor-physics-sustain-close-force-probe")
+    values = getattr(args, "jimu_table_floor_physics_visual_height_offsets_m", None)
+    if values:
+        cmd.append("--jimu-table-floor-physics-visual-height-offsets-m")
+        cmd.extend(str(float(v)) for v in values)
+    values = getattr(args, "jimu_table_floor_physics_visual_lateral_offsets_m", None)
+    if values:
+        cmd.append("--jimu-table-floor-physics-visual-lateral-offsets-m")
+        cmd.extend(str(float(v)) for v in values)
+    values = getattr(args, "jimu_table_floor_physics_visual_approach_offsets_m", None)
+    if values:
+        cmd.append("--jimu-table-floor-physics-visual-approach-offsets-m")
+        cmd.extend(str(float(v)) for v in values)
+    cmd.extend(
+        [
+            "--jimu-table-floor-physics-object-z-offset-m",
+            str(float(getattr(args, "jimu_table_floor_physics_object_z_offset_m", 0.0) or 0.0)),
+        ]
+    )
     for option, attr in (
         ("--jimu-floor-edge-drop-tilt-degs", "jimu_floor_edge_drop_tilt_degs"),
         ("--jimu-floor-edge-drop-axis-offsets-m", "jimu_floor_edge_drop_axis_offsets_m"),
@@ -2468,7 +2744,11 @@ def _v16_phase_args(args: argparse.Namespace, phase: str) -> argparse.Namespace:
         phase_args.jimu_second_layer_triangle_profile = True
         phase_args.jimu_start_from_built_first_layer = False
         phase_args.fast_chain_cuda_graph_ik_fixed_batch_size = 32
-        phase_args._force_cycle_object_names = ("right_wall", "back_wall", "left_wall", "front_wall")
+        first_layer_roles = ("right_wall", "back_wall", "left_wall", "front_wall")
+        if bool(getattr(args, "jimu_center_floor_expanded_roof", False)):
+            phase_args._force_cycle_object_names = (*center_floor_expansion_roles(), *first_layer_roles)
+        else:
+            phase_args._force_cycle_object_names = first_layer_roles
         phase_args.run_name = f"{str(getattr(args, 'run_name', '') or 'full_roof_v16')}_layer1"
     elif phase == "layer2":
         phase_args.jimu_build_layers = "two"
@@ -2479,6 +2759,59 @@ def _v16_phase_args(args: argparse.Namespace, phase: str) -> argparse.Namespace:
     else:
         raise ValueError(f"unknown v16 phase: {phase}")
     return phase_args
+
+
+def _read_v16_phase_child_report(
+    args: argparse.Namespace,
+    phase_run_name: str,
+    *,
+    phase_start: float,
+) -> tuple[str, dict[str, object]]:
+    report_dir = Path(getattr(args, "jimu_full_roof_fast_report_dir", Path("D:/codex_media/jimu"))).expanduser()
+    safe_run = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(phase_run_name or "full_roof_v16")).strip("._") or "full_roof_v16"
+    candidates = sorted(
+        report_dir.glob(f"{safe_run}_*_full_roof_fast_v7_report.json"),
+        key=lambda item: item.stat().st_mtime if item.exists() else 0.0,
+        reverse=True,
+    )
+    min_mtime = float(phase_start) - 2.0
+    for candidate in candidates:
+        try:
+            if candidate.stat().st_mtime < min_mtime:
+                continue
+            payload = json.loads(candidate.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(payload, dict):
+            return str(candidate), payload
+    return "", {}
+
+
+def _summarize_v16_phase_child_report(payload: dict[str, object]) -> dict[str, object]:
+    final_collision = payload.get("final_collision")
+    penetration_violations = None
+    if isinstance(final_collision, dict):
+        for key in ("penetration_violations", "violations"):
+            if key in final_collision:
+                try:
+                    penetration_violations = int(final_collision.get(key) or 0)
+                except Exception:
+                    penetration_violations = None
+                break
+    return {
+        "child_final_success": bool(payload.get("final_success", False)),
+        "child_penetration_violations": penetration_violations,
+        "floor_expansion_success_count": payload.get("floor_expansion_success_count"),
+        "center_shared_wall_success_count": payload.get("center_shared_wall_success_count"),
+        "triangle_second_layer_success_count": payload.get("triangle_second_layer_success_count"),
+        "floor_real_contact_probe_record_count": payload.get("floor_real_contact_probe_record_count"),
+        "floor_real_contact_probe_success_count": payload.get("floor_real_contact_probe_success_count"),
+        "floor_real_contact_min_force_min_n": payload.get("floor_real_contact_min_force_min_n"),
+        "floor_real_contact_object_shift_max_m": payload.get("floor_real_contact_object_shift_max_m"),
+        "floor_grasp_pad_gap_error_max_m": payload.get("floor_grasp_pad_gap_error_max_m"),
+        "floor_grasp_tip_clearance_min_m": payload.get("floor_grasp_tip_clearance_min_m"),
+        "floor_grasp_center_approach_dot_min": payload.get("floor_grasp_center_approach_dot_min"),
+    }
 
 
 def _write_v16_layer_process_report(
@@ -2500,12 +2833,30 @@ def _write_v16_layer_process_report(
     phase2 = phase_rows[1] if len(phase_rows) > 1 else {}
     phase1_code = int(phase1.get("returncode", 1) or 0)
     phase2_code = int(phase2.get("returncode", 1) or 0) if phase2 else None
-    strict_success = phase1_code == 0 and phase2_code == 0
+    phase_successes = [
+        bool(row.get("phase_success", int(row.get("returncode", 1) or 0) == 0))
+        for row in phase_rows
+    ]
+    strict_success = len(phase_rows) == 2 and bool(phase_successes) and all(phase_successes)
     failure_class = "success" if strict_success else "child_failed"
     if phase1_code == 3221225477 or phase2_code == 3221225477:
         failure_class = "NATIVE_CUROBO_CRASH"
     elif phase1_code == 124 or phase2_code == 124:
         failure_class = "TIMEOUT"
+    elif not strict_success and any(row.get("child_final_success") is False for row in phase_rows):
+        failure_class = "STRICT_GATE_FAILURE"
+    elif not strict_success and any(
+        row.get("child_penetration_violations") is not None
+        and int(row.get("child_penetration_violations") or 0) > 0
+        for row in phase_rows
+    ):
+        failure_class = "COLLISION_FAILURE"
+    child_penetration_values = [
+        int(row.get("child_penetration_violations") or 0)
+        for row in phase_rows
+        if row.get("child_penetration_violations") is not None
+    ]
+    final_penetration_violations = max(child_penetration_values) if child_penetration_values else (0 if strict_success else None)
     native_checkpoint_path = ""
     native_checkpoint = {}
     native_failure_stage = ""
@@ -2518,6 +2869,8 @@ def _write_v16_layer_process_report(
     path = report_dir / f"{safe_run}_{timestamp}_v16_layer_process_isolation_report.json"
     compatibility_path = report_dir / f"{safe_run}_{timestamp}_parent_wall_clock.json"
     child_returncode = 0 if strict_success else (phase2_code if phase1_code == 0 and phase2_code is not None else phase1_code)
+    if not strict_success and int(child_returncode or 0) == 0:
+        child_returncode = 1
     payload = {
         "run_name": run_name,
         "created_at": timestamp,
@@ -2526,8 +2879,8 @@ def _write_v16_layer_process_report(
         "final_success": bool(strict_success),
         "child_final_success": bool(strict_success),
         "child_returncode": int(child_returncode),
-        "child_penetration_violations": 0 if strict_success else None,
-        "final_penetration_violations": 0 if strict_success else None,
+        "child_penetration_violations": final_penetration_violations,
+        "final_penetration_violations": final_penetration_violations,
         "failure_class": failure_class,
         "native_crash": failure_class == "NATIVE_CUROBO_CRASH",
         "phase1_returncode": phase1_code,
@@ -2621,31 +2974,46 @@ def run_v16_layer_process_isolation(args: argparse.Namespace, assets: RuntimeAss
                     pass
                 code = 124
             phase_elapsed = time.perf_counter() - float(item["phase_start"])
-            phase_rows.append(
-                {
-                    "phase": phase,
-                    "run_name": str(getattr(phase_args, "run_name", "")),
-                    "returncode": int(code),
-                    "video_compose_returncode": None,
-                    "phase_video_path": "",
-                    "phase_frames_dir": "",
-                    "wall_clock_s": round(float(phase_elapsed), 3),
-                    "runtime_root": str(item["runtime"].root),
-                    "command_path": str(item["command_path"]),
-                    "command": subprocess.list2cmdline(item["cmd"]),
-                    "jimu_build_layers": str(getattr(phase_args, "jimu_build_layers", "")),
-                    "jimu_second_layer_triangle_profile": bool(
-                        getattr(phase_args, "jimu_second_layer_triangle_profile", False)
-                    ),
-                    "jimu_start_from_built_first_layer": bool(
-                        getattr(phase_args, "jimu_start_from_built_first_layer", False)
-                    ),
-                    "parallel_phase": True,
-                }
+            child_report_path, child_payload = _read_v16_phase_child_report(
+                phase_args,
+                str(getattr(phase_args, "run_name", "")),
+                phase_start=float(item["phase_start"]),
             )
+            child_summary = _summarize_v16_phase_child_report(child_payload)
+            child_penetration = child_summary.get("child_penetration_violations")
+            phase_success = (
+                int(code) == 0
+                and child_summary.get("child_final_success") is True
+                and (child_penetration is None or int(child_penetration or 0) == 0)
+            )
+            row = {
+                "phase": phase,
+                "run_name": str(getattr(phase_args, "run_name", "")),
+                "returncode": int(code),
+                "phase_success": bool(phase_success),
+                "child_report_path": child_report_path,
+                "video_compose_returncode": None,
+                "phase_video_path": "",
+                "phase_frames_dir": "",
+                "wall_clock_s": round(float(phase_elapsed), 3),
+                "runtime_root": str(item["runtime"].root),
+                "command_path": str(item["command_path"]),
+                "command": subprocess.list2cmdline(item["cmd"]),
+                "jimu_build_layers": str(getattr(phase_args, "jimu_build_layers", "")),
+                "jimu_second_layer_triangle_profile": bool(
+                    getattr(phase_args, "jimu_second_layer_triangle_profile", False)
+                ),
+                "jimu_start_from_built_first_layer": bool(
+                    getattr(phase_args, "jimu_start_from_built_first_layer", False)
+                ),
+                "parallel_phase": True,
+            }
+            row.update(child_summary)
+            phase_rows.append(row)
             print(f"[stable-native-v16] finished parallel {phase}: returncode={int(code)}, wall_clock_s={phase_elapsed:.3f}")
-        final_code = 0 if all(int(row.get("returncode", 1) or 0) == 0 for row in phase_rows) else int(
+        final_code = 0 if all(bool(row.get("phase_success", False)) for row in phase_rows) else int(
             next((row.get("returncode", 1) for row in phase_rows if int(row.get("returncode", 1) or 0) != 0), 1)
+            or 1
         )
         total_elapsed = time.perf_counter() - total_start
         _write_v16_layer_process_report(args, assets, phase_rows=phase_rows, total_wall_clock_s=total_elapsed)
@@ -2686,30 +3054,44 @@ def run_v16_layer_process_isolation(args: argparse.Namespace, assets: RuntimeAss
         if bool(getattr(args, "record_sim_motion_video", False)):
             video_compose_code = finalize_sim_motion_video(runtime, assets, phase_args, env, trace_path, int(code))
             phase_frame_dirs.append(phase_frames_dir)
-        phase_rows.append(
-            {
-                "phase": phase,
-                "run_name": str(getattr(phase_args, "run_name", "")),
-                "returncode": int(code),
-                "video_compose_returncode": video_compose_code,
-                "phase_video_path": str(phase_video_path) if bool(getattr(args, "record_sim_motion_video", False)) else "",
-                "phase_frames_dir": str(phase_frames_dir) if bool(getattr(args, "record_sim_motion_video", False)) else "",
-                "wall_clock_s": round(float(phase_elapsed), 3),
-                "runtime_root": str(runtime.root),
-                "command_path": str(command_path),
-                "command": subprocess.list2cmdline(cmd),
-                "jimu_build_layers": str(getattr(phase_args, "jimu_build_layers", "")),
-                "jimu_second_layer_triangle_profile": bool(
-                    getattr(phase_args, "jimu_second_layer_triangle_profile", False)
-                ),
-                "jimu_start_from_built_first_layer": bool(
-                    getattr(phase_args, "jimu_start_from_built_first_layer", False)
-                ),
-            }
+        child_report_path, child_payload = _read_v16_phase_child_report(
+            phase_args,
+            str(getattr(phase_args, "run_name", "")),
+            phase_start=phase_start,
         )
+        child_summary = _summarize_v16_phase_child_report(child_payload)
+        child_penetration = child_summary.get("child_penetration_violations")
+        phase_success = (
+            int(code) == 0
+            and child_summary.get("child_final_success") is True
+            and (child_penetration is None or int(child_penetration or 0) == 0)
+        )
+        row = {
+            "phase": phase,
+            "run_name": str(getattr(phase_args, "run_name", "")),
+            "returncode": int(code),
+            "phase_success": bool(phase_success),
+            "child_report_path": child_report_path,
+            "video_compose_returncode": video_compose_code,
+            "phase_video_path": str(phase_video_path) if bool(getattr(args, "record_sim_motion_video", False)) else "",
+            "phase_frames_dir": str(phase_frames_dir) if bool(getattr(args, "record_sim_motion_video", False)) else "",
+            "wall_clock_s": round(float(phase_elapsed), 3),
+            "runtime_root": str(runtime.root),
+            "command_path": str(command_path),
+            "command": subprocess.list2cmdline(cmd),
+            "jimu_build_layers": str(getattr(phase_args, "jimu_build_layers", "")),
+            "jimu_second_layer_triangle_profile": bool(
+                getattr(phase_args, "jimu_second_layer_triangle_profile", False)
+            ),
+            "jimu_start_from_built_first_layer": bool(
+                getattr(phase_args, "jimu_start_from_built_first_layer", False)
+            ),
+        }
+        row.update(child_summary)
+        phase_rows.append(row)
         print(f"[stable-native-v16] finished {phase}: returncode={int(code)}, wall_clock_s={phase_elapsed:.3f}")
-        if int(code) != 0:
-            final_code = int(code)
+        if not phase_success:
+            final_code = int(code) if int(code) != 0 else 1
             break
         final_code = 0
     total_elapsed = time.perf_counter() - total_start
@@ -3164,6 +3546,22 @@ def main() -> int:
     if args.list_structure_presets:
         print_structure_presets()
         return 0
+    if bool(getattr(args, "jimu_table_floor_grasp_only", False)):
+        args.jimu_center_floor_expanded_roof = True
+        args.jimu_build_stage = "floor_expansion_only"
+        args.jimu_floor_front_face_flat_place = True
+        args._force_cycle_object_names = ("floor",)
+    if bool(getattr(args, "jimu_table_floor_physics_lift_probe", False)):
+        args.jimu_center_floor_expanded_roof = True
+        args.jimu_build_stage = "floor_expansion_only"
+        args.jimu_floor_front_face_flat_place = True
+        args.jimu_source_stack_mode = False
+        args.jimu_refill_source_enabled = False
+        args.jimu_floor_front_face_real_contact_probe = False
+        args.jimu_floor_front_face_real_contact_gate = False
+        args.sim_motion_mode = "playback"
+        args.sim_motion_playback_kinematic_render_sync = False
+        args._force_cycle_object_names = ("floor",)
     if str(getattr(args, "jimu_robust_scan_grid", "none") or "none").lower() != "none":
         return run_robust_scan(args)
     return run_four_wall(args)

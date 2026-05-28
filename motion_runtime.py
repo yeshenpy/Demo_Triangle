@@ -3031,6 +3031,134 @@ def sync_demo_arm_qpos(demo, arm_q: np.ndarray):
     update_robot_collision_sphere_visuals(demo, getattr(demo, "args", None))
 
 
+_EG2_PAD_BBOX_LEFT_LOCAL = np.asarray(
+    [
+        [-0.003483, -0.003000, -0.005000],
+        [0.017700, 0.015000, 0.028500],
+    ],
+    dtype=np.float32,
+)
+
+
+def _bbox_corners_from_min_max(bounds: np.ndarray) -> np.ndarray:
+    bounds = np.asarray(bounds, dtype=np.float32).reshape(2, 3)
+    lo = bounds[0]
+    hi = bounds[1]
+    return np.asarray(
+        [
+            [x, y, z]
+            for x in (lo[0], hi[0])
+            for y in (lo[1], hi[1])
+            for z in (lo[2], hi[2])
+        ],
+        dtype=np.float32,
+    )
+
+
+def _sim_link_pose_matrix(owner) -> np.ndarray | None:
+    try:
+        pose = getattr(owner, "pose", None)
+        if pose is None:
+            return None
+        if hasattr(pose, "to_transformation_matrix"):
+            mat = flatten_np(pose.to_transformation_matrix())
+            if mat.size >= 16:
+                return mat[:16].reshape(4, 4).astype(np.float32)
+        return pose_to_matrix(flatten_np(pose.p)[:3], flatten_np(pose.q)[:4]).astype(np.float32)
+    except Exception:
+        return None
+
+
+def _sim_gripper_link_by_names(demo, names: tuple[str, ...]):
+    try:
+        agent = demo.base_env.agent
+    except Exception:
+        agent = None
+    if agent is not None:
+        for name in names:
+            try:
+                owner = getattr(agent, name, None)
+                if owner is not None:
+                    return owner
+            except Exception:
+                pass
+        try:
+            links_map = getattr(agent.robot, "links_map", {})
+            for name in names:
+                if name in links_map:
+                    return links_map[name]
+        except Exception:
+            pass
+    try:
+        links_map = getattr(demo.robot, "links_map", {})
+        for name in names:
+            if name in links_map:
+                return links_map[name]
+    except Exception:
+        pass
+    return None
+
+
+def get_sim_gripper_pad_surface_metrics(demo) -> dict[str, object]:
+    try:
+        left = _sim_gripper_link_by_names(demo, ("finger1_pad", "left_pad"))
+        right = _sim_gripper_link_by_names(demo, ("finger2_pad", "right_pad"))
+        T_left = _sim_link_pose_matrix(left)
+        T_right = _sim_link_pose_matrix(right)
+        if T_left is None or T_right is None:
+            return {"success": False, "status": "PAD_LINK_POSE_UNAVAILABLE"}
+        p_left = T_left[:3, 3].astype(np.float32)
+        p_right = T_right[:3, 3].astype(np.float32)
+        axis = (p_right - p_left).astype(np.float32)
+        origin_gap = float(np.linalg.norm(axis))
+        if origin_gap <= 1e-7:
+            return {"success": False, "status": "PAD_ORIGIN_GAP_ZERO", "origin_gap_m": origin_gap}
+        axis = (axis / origin_gap).astype(np.float32)
+
+        left_bounds = _EG2_PAD_BBOX_LEFT_LOCAL
+        right_bounds = _EG2_PAD_BBOX_LEFT_LOCAL.copy()
+        right_bounds[:, 0] *= -1.0
+        right_bounds = np.sort(right_bounds, axis=0).astype(np.float32)
+        left_corners = _bbox_corners_from_min_max(left_bounds)
+        right_corners = _bbox_corners_from_min_max(right_bounds)
+        left_world = (T_left[:3, :3] @ left_corners.T).T + p_left.reshape(1, 3)
+        right_world = (T_right[:3, :3] @ right_corners.T).T + p_right.reshape(1, 3)
+        left_proj = left_world @ axis
+        right_proj = right_world @ axis
+        left_idx = int(np.argmax(left_proj))
+        right_idx = int(np.argmin(right_proj))
+        surface_gap = float(right_proj[right_idx] - left_proj[left_idx])
+        left_surface = left_world[left_idx].astype(np.float32)
+        right_surface = right_world[right_idx].astype(np.float32)
+        surface_mid = ((left_surface + right_surface) * 0.5).astype(np.float32)
+        return {
+            "success": True,
+            "status": "Success",
+            "origin_gap_m": float(origin_gap),
+            "surface_gap_m": float(surface_gap),
+            "surface_abs_gap_m": float(abs(surface_gap)),
+            "pad_axis_world": [float(v) for v in axis.tolist()],
+            "left_surface_world": [float(v) for v in left_surface.tolist()],
+            "right_surface_world": [float(v) for v in right_surface.tolist()],
+            "surface_mid_world": [float(v) for v in surface_mid.tolist()],
+            "left_surface_z_m": float(left_surface[2]),
+            "right_surface_z_m": float(right_surface[2]),
+            "min_surface_z_m": float(min(float(left_surface[2]), float(right_surface[2]))),
+        }
+    except Exception as exc:
+        return {"success": False, "status": type(exc).__name__, "error": str(exc)}
+
+
+def get_sim_gripper_pad_surface_gap(demo) -> float | None:
+    metrics = get_sim_gripper_pad_surface_metrics(demo)
+    try:
+        if bool(metrics.get("success", False)):
+            return float(metrics["surface_abs_gap_m"])
+    except Exception:
+        pass
+    return None
+
+
 def get_sim_gripper_pad_gap(demo):
     try:
         p1 = flatten_np(demo.base_env.agent.finger1_pad.pose.p)[:3]
@@ -3617,6 +3745,7 @@ def _is_strict_jimu_validation_error(exc: Exception) -> bool:
     return (
         "Jimu placed piece drift" in text
         or "Jimu robot contacted placed piece" in text
+        or "Jimu robot collided with table" in text
         or "Jimu held piece overlapped placed piece" in text
         or "Jimu final state has" in text
     )

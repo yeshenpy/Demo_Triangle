@@ -86,6 +86,7 @@ JIMU_PROVIDER_OBJECT_NAME = "red_bricks_cube"
 JIMU_FLOOR_ROLE = "floor"
 CENTER_FLOOR_EXPANDED_ROOF_PRESET = "center_floor_expanded_roof"
 CENTER_FLOOR_EXPANSION_CELLS = ((0, 0), (-1, 0), (0, 1), (1, 0), (0, -1))
+CENTER_FLOOR_EXPANDED_ROOF_WALL_BOTTOM_CLEARANCE_M = 0.0065
 JIMU_FIRST_LAYER_ROLES = ("right_wall", "back_wall", "left_wall", "front_wall")
 JIMU_SECOND_LAYER_ROLES = ("right_second_wall", "back_second_wall", "left_second_wall", "front_second_wall")
 JIMU_PICK_ROLES = (*JIMU_FIRST_LAYER_ROLES, *JIMU_SECOND_LAYER_ROLES)
@@ -506,7 +507,13 @@ def derive_cycle_obstacle_names_jimu_source_stack(
                 continue
             if isinstance(entry, dict) and bool(entry.get("placed", False)):
                 placed_names.append(name)
-    return direct.targeted._dedupe_names(explicit_names + tracked_scene_names + current_rule_target_names + placed_names)
+    return [
+        name
+        for name in direct.targeted._dedupe_names(
+            explicit_names + tracked_scene_names + current_rule_target_names + placed_names
+        )
+        if direct.curobo_wrapper.normalize_object_name(name) != selected_name
+    ]
 
 
 def _is_complex_source_stack_mode(args: argparse.Namespace | None) -> bool:
@@ -1439,6 +1446,7 @@ def _jimu_check_placed_piece_stability(demo, args, *, label: str) -> bool:
 def _jimu_sim_motion_after_step_hook(demo, args, label: str) -> None:
     _jimu_check_placed_piece_stability(demo, args, label=label)
     _jimu_check_placed_piece_robot_contacts(demo, args, label=label)
+    _jimu_check_robot_table_clearance(demo, args, label=label)
     _jimu_check_held_piece_placed_piece_overlap(demo, args, label=label)
 
 
@@ -1567,6 +1575,70 @@ def _jimu_active_object_actor(demo):
     return getattr(getattr(demo, "base_env", None), "obj", None)
 
 
+def _jimu_check_robot_table_clearance(demo, args, *, label: str) -> bool:
+    if not bool(getattr(args, "jimu_fail_on_robot_table_collision", True)):
+        return True
+    specs = getattr(demo, "_jimu_robot_table_collision_sphere_specs", None)
+    if specs is None:
+        try:
+            specs = direct.targeted.base._get_robot_collision_sphere_specs_from_cfg(args)
+        except Exception:
+            specs = []
+        demo._jimu_robot_table_collision_sphere_specs = specs
+    if not specs:
+        return True
+    try:
+        link_map = direct.targeted.base._get_demo_robot_links_map(demo)
+    except Exception:
+        link_map = {}
+    if not isinstance(link_map, dict) or not link_map:
+        return True
+    table_z = float(getattr(args, "jimu_robot_table_collision_z_m", 0.0))
+    clearance = float(max(getattr(args, "jimu_robot_table_collision_clearance_m", 0.00025), 0.0))
+    violations: list[tuple[str, float, float]] = []
+    for spec in list(specs):
+        link_name = str(spec.get("link_name", "") or "")
+        link = link_map.get(link_name)
+        if link is None:
+            continue
+        link_pose = getattr(link, "pose", None)
+        if link_pose is None:
+            continue
+        try:
+            link_p = np.asarray(link_pose.p, dtype=np.float32).reshape(-1)[:3]
+            link_q = np.asarray(link_pose.q, dtype=np.float32).reshape(-1)[:4]
+            center_local = np.asarray(spec["center"], dtype=np.float32).reshape(3)
+            center_world = link_p + direct.targeted.base.quat2mat(link_q).astype(np.float32) @ center_local
+            radius = float(spec.get("radius", 0.0) or 0.0)
+        except Exception:
+            continue
+        bottom_z = float(center_world[2]) - radius
+        limit_z = table_z + clearance
+        if bottom_z < limit_z:
+            violations.append((link_name, bottom_z, limit_z - bottom_z))
+    if not violations:
+        return True
+    violations.sort(key=lambda item: item[1])
+    payload = {
+        "label": str(label or ""),
+        "table_z_m": table_z,
+        "clearance_m": clearance,
+        "violations": [
+            {"link": link_name, "bottom_z_m": bottom_z, "penetration_m": penetration_m}
+            for link_name, bottom_z, penetration_m in violations[:10]
+        ],
+    }
+    demo._jimu_robot_table_collision_violation = payload
+    print(
+        f"[jimu-collision] robot/table collision while {label}: "
+        + ", ".join(
+            f"{link_name} bottom_z={bottom_z:.4f}m penetration={penetration_m * 1000.0:.2f}mm"
+            for link_name, bottom_z, penetration_m in violations[:5]
+        )
+    )
+    raise RuntimeError(f"Jimu robot collided with table during {label}")
+
+
 def _jimu_check_held_piece_placed_piece_overlap(demo, args, *, label: str) -> bool:
     if not bool(getattr(args, "jimu_fail_on_held_piece_placed_piece_overlap", True)):
         return True
@@ -1590,6 +1662,11 @@ def _jimu_check_held_piece_placed_piece_overlap(demo, args, *, label: str) -> bo
         return True
     tol_m = float(max(getattr(args, "jimu_held_piece_overlap_penetration_tol_m", 0.00025), 0.0))
     active_role = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    allow_floor_front_face_held_floor_contact = (
+        bool(_jimu_floor_front_face_flat_place_enabled(args))
+        and bool(direct._is_jimu_floor_source_name(active_role))
+        and "front_face_flat_direct" in label_text
+    )
     active_aabb_min, active_aabb_max = _jimu_role_geometry_world_aabb(args, active_role, T_active)
     violations: list[tuple[str, float]] = []
     for role, placed_actor in list(actor_map.items()):
@@ -1616,6 +1693,19 @@ def _jimu_check_held_piece_placed_piece_overlap(demo, args, *, label: str) -> bo
             T_placed,
         )
         if overlaps and penetration_m > tol_m:
+            if allow_floor_front_face_held_floor_contact and direct._is_jimu_floor_source_name(normalized):
+                tolerated = list(getattr(demo, "_jimu_floor_front_face_tolerated_held_floor_contacts", []) or [])
+                if len(tolerated) < 16:
+                    tolerated.append(
+                        {
+                            "active_role": active_role,
+                            "placed_role": normalized,
+                            "label": label_text,
+                            "penetration_m": float(penetration_m),
+                        }
+                    )
+                    demo._jimu_floor_front_face_tolerated_held_floor_contacts = tolerated
+                continue
             violations.append((normalized, float(penetration_m)))
     if not violations:
         return True
@@ -1853,6 +1943,8 @@ def _jimu_completed_pose_map_from_cache(scene_capture_cache: dict | None) -> dic
         normalized = direct.curobo_wrapper.normalize_object_name(role) or str(role)
         entry = objects.get(normalized)
         if not isinstance(entry, dict) or entry.get("T_world_obj") is None:
+            continue
+        if normalized != JIMU_FLOOR_ROLE and not bool(entry.get("placed", False)):
             continue
         try:
             pose_map[normalized] = np.asarray(entry["T_world_obj"], dtype=np.float32).reshape(4, 4).copy()
@@ -2939,6 +3031,43 @@ def _jimu_set_scene_gravity(demo, args) -> None:
 
 def settle_released_active_object_for_scene_cache_jimu(demo, args) -> np.ndarray | None:
     normalized = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if (
+        normalized is not None
+        and direct._is_jimu_floor_source_name(normalized)
+        and bool(getattr(args, "_jimu_floor_front_face_flat_release_gate_ok", False))
+    ):
+        final_T = getattr(args, "_jimu_last_predicted_place_T_world_obj", None)
+        if final_T is None:
+            final_T = getattr(demo, "_jimu_last_predicted_place_T_world_obj", None)
+        if final_T is not None:
+            try:
+                final_T = np.asarray(final_T, dtype=np.float32).reshape(4, 4).copy()
+                _jimu_sync_completed_piece_pose(demo, args, normalized, final_T, reason="floor_front_face_validated_release")
+                if bool(getattr(args, "jimu_disable_gravity", True)) and _is_complex_source_stack_mode(args):
+                    _jimu_materialize_released_piece_before_clearance(demo, args, final_T)
+                direct._record_profile(
+                    args,
+                    "jimu_floor_front_face_settle_to_validated_release",
+                    success=True,
+                    status="Success",
+                    object_name=normalized,
+                    world_translation=final_T[:3, 3].astype(float).tolist(),
+                )
+                print(
+                    f"[floor-front-face] settled {normalized} to validated flat release pose: "
+                    f"world translation={np.round(final_T[:3, 3], 6).tolist()}"
+                )
+                return final_T
+            except Exception as exc:
+                direct._record_profile(
+                    args,
+                    "jimu_floor_front_face_settle_to_validated_release",
+                    success=False,
+                    status=type(exc).__name__,
+                    object_name=normalized,
+                    error=str(exc),
+                )
+                print(f"[floor-front-face][FAIL] validated-release settle failed for {normalized}: {type(exc).__name__}: {exc}")
     if (
         normalized is not None
         and direct._is_jimu_floor_source_name(normalized)
@@ -4632,6 +4761,24 @@ def install_jimu_place_rules(args: argparse.Namespace | None = None) -> None:
         getattr(args, "jimu_wall_release_retreat_height", 0.08) if args is not None else 0.08
     )
     structure = get_active_jimu_structure()
+    cycle_names = {
+        direct.curobo_wrapper.normalize_object_name(name)
+        for name in list(getattr(args, "cycle_object_names", []) or [])
+        if args is not None
+    }
+    if JIMU_FLOOR_ROLE in cycle_names:
+        place_rules.PLACE_RULES[JIMU_FLOOR_ROLE] = place_rules.PlaceRule(
+            source_object_name=JIMU_FLOOR_ROLE,
+            target_object_name=JIMU_FLOOR_ROLE,
+            primitive="jimu_relative_pose",
+            hover_height=hover_height,
+            release_retreat_height=release_retreat_height,
+            preserve_long_axis_vertical=False,
+            object_pose_local=place_rules.LocalPoseSpec(
+                position=(0.0, 0.0, 0.0),
+                rpy_deg=(0.0, 0.0, 0.0),
+            ),
+        )
     for role, spec in structure.role_specs.items():
         layer_hover_height = hover_height
         layer_release_retreat_height = release_retreat_height
@@ -7512,7 +7659,7 @@ def _jimu_partial_release_required_for_role(args: argparse.Namespace | None) -> 
     if role is None:
         role = direct.curobo_wrapper.normalize_object_name(getattr(args, "_single_scene_active_object_name", None))
     spec = get_active_jimu_structure().role_specs.get(str(role or ""))
-    return _jimu_is_triangle_second_layer_role(args, role) or (spec is not None and _jimu_role_kind(spec) == "floor")
+    return spec is not None and _jimu_role_kind(spec) == "floor"
 
 
 def _jimu_partial_release_enabled(args: argparse.Namespace | None) -> bool:
@@ -7521,6 +7668,810 @@ def _jimu_partial_release_enabled(args: argparse.Namespace | None) -> bool:
         and getattr(args, "jimu_partial_open_during_post_place_clearance", True)
         and _jimu_partial_release_required_for_role(args)
     )
+
+
+def _jimu_floor_front_face_flat_place_enabled(args: argparse.Namespace | None) -> bool:
+    return bool(args is not None and getattr(args, "jimu_floor_front_face_flat_place", False))
+
+
+def _jimu_active_source_name(args: argparse.Namespace | None) -> str | None:
+    if args is None:
+        return None
+    role = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if role is None:
+        role = direct.curobo_wrapper.normalize_object_name(getattr(args, "_single_scene_active_object_name", None))
+    return role
+
+
+def _jimu_floor_front_face_close_applies(args: argparse.Namespace | None, stage: str, closed: bool) -> bool:
+    if not closed or stage != "gripper_close" or not _jimu_floor_front_face_flat_place_enabled(args):
+        return False
+    role = _jimu_active_source_name(args)
+    try:
+        return bool(direct._is_jimu_floor_source_name(role))
+    except Exception:
+        return False
+
+
+def _jimu_floor_front_face_target_pad_gap_m(args: argparse.Namespace | None) -> float:
+    return float(_jimu_floor_front_face_grip_span_m(args))
+
+
+def _jimu_floor_front_face_object_thickness_m(args: argparse.Namespace | None) -> float:
+    thickness = 0.0065
+    if args is not None:
+        try:
+            dims = np.asarray(
+                direct.targeted.base.get_asset_box_size(args.sim_asset_file, args.sim_asset_scale),
+                dtype=np.float32,
+            ).reshape(3)
+            finite_dims = [float(v) for v in dims if np.isfinite(float(v)) and float(v) > 1e-6]
+            if finite_dims:
+                thickness = float(min(finite_dims))
+        except Exception:
+            pass
+    return float(thickness)
+
+
+def _jimu_floor_front_face_grip_span_m(args: argparse.Namespace | None) -> float:
+    span = 0.074
+    if args is not None:
+        try:
+            dims = np.asarray(
+                direct.targeted.base.get_asset_box_size(args.sim_asset_file, args.sim_asset_scale),
+                dtype=np.float32,
+            ).reshape(3)
+            finite_dims = [float(v) for v in dims if np.isfinite(float(v)) and float(v) > 1e-6]
+            if finite_dims:
+                span = float(max(finite_dims))
+        except Exception:
+            pass
+    return float(span)
+
+
+def _jimu_floor_front_face_max_close_fraction(args: argparse.Namespace | None) -> float:
+    try:
+        return float(np.clip(getattr(args, "jimu_floor_front_face_max_close_fraction", 0.85), 0.0, 1.0))
+    except Exception:
+        return 0.85
+
+
+def _jimu_floor_front_face_real_contact_probe_enabled(args: argparse.Namespace | None) -> bool:
+    return bool(args is not None and getattr(args, "jimu_floor_front_face_real_contact_probe", True))
+
+
+def _jimu_floor_front_face_probe_float_list(args: argparse.Namespace | None, attr: str, default: list[float]) -> list[float]:
+    values = list(getattr(args, attr, None) or default) if args is not None else list(default)
+    parsed: list[float] = []
+    for value in values:
+        try:
+            f_value = float(value)
+        except Exception:
+            continue
+        if np.isfinite(f_value):
+            parsed.append(f_value)
+    return parsed or list(default)
+
+
+def _jimu_floor_front_face_object_pose_snapshot(demo) -> tuple[np.ndarray, np.ndarray] | None:
+    try:
+        pose = demo.base_env.obj.pose
+        p = direct.targeted.base.flatten_np(pose.p)[:3].astype(np.float32).copy()
+        q = direct.targeted.base.flatten_np(pose.q)[:4].astype(np.float32).copy()
+        return p, q
+    except Exception:
+        return None
+
+
+def _jimu_floor_front_face_set_object_pose(demo, p: np.ndarray, q: np.ndarray) -> None:
+    obj = getattr(getattr(demo, "base_env", None), "obj", None)
+    if obj is None:
+        return
+    obj.set_pose(
+        direct.targeted.Pose.create_from_pq(
+            p=np.asarray(p, dtype=np.float32).reshape(3),
+            q=np.asarray(q, dtype=np.float32).reshape(4),
+        )
+    )
+    zero_vel = np.zeros(3, dtype=np.float32)
+    for method_name in ("set_linear_velocity", "set_velocity"):
+        method = getattr(obj, method_name, None)
+        if callable(method):
+            try:
+                method(zero_vel)
+            except Exception:
+                pass
+    ang_method = getattr(obj, "set_angular_velocity", None)
+    if callable(ang_method):
+        try:
+            ang_method(zero_vel)
+        except Exception:
+            pass
+
+
+def _jimu_floor_front_face_contact_force_metrics(demo) -> dict[str, object]:
+    try:
+        env = demo.base_env
+        agent = env.agent
+        obj = env.obj
+        scene = getattr(agent, "scene", None) or getattr(env, "scene", None)
+        if scene is None:
+            return {"floor_real_contact_force_available": False, "floor_real_contact_status": "MISSING_SCENE"}
+
+        def _force_for(*link_attrs: str) -> tuple[float | None, list[float] | None, str | None]:
+            best_norm = None
+            best_vec = None
+            best_attr = None
+            for link_attr in link_attrs:
+                link = getattr(agent, link_attr, None)
+                if link is None:
+                    continue
+                try:
+                    force = scene.get_pairwise_contact_forces(link, obj)
+                    arr = direct.targeted.base.flatten_np(force).astype(np.float32).reshape(-1)
+                    if arr.size < 3:
+                        continue
+                    vec = arr[:3].copy()
+                    norm = float(np.linalg.norm(vec))
+                except Exception:
+                    continue
+                if best_norm is None or norm > best_norm:
+                    best_norm = norm
+                    best_vec = [float(v) for v in vec.tolist()]
+                    best_attr = link_attr
+            return best_norm, best_vec, best_attr
+
+        left_force, left_vec, left_attr = _force_for("finger1_pad", "finger1_link")
+        right_force, right_vec, right_attr = _force_for("finger2_pad", "finger2_link")
+        min_force = min(float(left_force or 0.0), float(right_force or 0.0))
+        return {
+            "floor_real_contact_force_available": True,
+            "floor_real_contact_left_force_n": None if left_force is None else float(left_force),
+            "floor_real_contact_right_force_n": None if right_force is None else float(right_force),
+            "floor_real_contact_min_force_n": float(min_force),
+            "floor_real_contact_left_force_vec": left_vec,
+            "floor_real_contact_right_force_vec": right_vec,
+            "floor_real_contact_left_link": left_attr,
+            "floor_real_contact_right_link": right_attr,
+        }
+    except Exception as exc:
+        return {
+            "floor_real_contact_force_available": False,
+            "floor_real_contact_status": type(exc).__name__,
+            "floor_real_contact_error": str(exc),
+        }
+
+
+def _jimu_floor_front_face_actual_gap_metrics(demo) -> dict[str, object]:
+    try:
+        surface_metrics = direct.targeted.base.get_sim_gripper_pad_surface_metrics(demo)
+    except Exception as exc:
+        surface_metrics = {"success": False, "status": type(exc).__name__, "error": str(exc)}
+    try:
+        origin_gap = direct.targeted.base.get_sim_gripper_pad_gap(demo)
+    except Exception:
+        origin_gap = None
+    actual_gap = None
+    source = "unavailable"
+    origin_inner_offset = 0.009
+    try:
+        origin_inner_offset = float(max(getattr(getattr(demo, "args", None), "jimu_floor_front_face_pad_origin_inner_offset_m", 0.009), 0.0))
+    except Exception:
+        origin_inner_offset = 0.009
+    if origin_gap is not None:
+        actual_gap = float(max(float(origin_gap) - origin_inner_offset, 0.0))
+        source = "pad_origin_minus_inner_offset"
+    elif bool(surface_metrics.get("success", False)) and surface_metrics.get("surface_abs_gap_m") is not None:
+        actual_gap = float(surface_metrics["surface_abs_gap_m"])
+        source = "pad_surface_bbox_fallback"
+    return {
+        "floor_grasp_actual_gap_source": source,
+        "floor_grasp_pad_origin_inner_offset_m": float(origin_inner_offset),
+        "floor_grasp_origin_minus_inner_offset_gap_m": None
+        if origin_gap is None
+        else float(max(float(origin_gap) - origin_inner_offset, 0.0)),
+        "floor_grasp_actual_surface_gap_m": None
+        if surface_metrics.get("surface_abs_gap_m") is None
+        else float(surface_metrics["surface_abs_gap_m"]),
+        "floor_grasp_signed_surface_gap_m": None
+        if surface_metrics.get("surface_gap_m") is None
+        else float(surface_metrics["surface_gap_m"]),
+        "floor_grasp_origin_pad_gap_m": None if origin_gap is None else float(origin_gap),
+        "floor_grasp_surface_metrics_status": str(surface_metrics.get("status", "")),
+        "floor_grasp_pad_axis_world": surface_metrics.get("pad_axis_world", None),
+        "floor_grasp_surface_mid_world": surface_metrics.get("surface_mid_world", None),
+        "actual_gap_m": actual_gap,
+    }
+
+
+def _jimu_floor_front_face_real_contact_probe(
+    demo,
+    args: argparse.Namespace | None,
+    *,
+    target_gap: float,
+    nominal_close_value: float,
+    open_value: float,
+    close_value: float,
+    max_close: float,
+    total_steps: int,
+    object_dims: np.ndarray | None,
+) -> dict[str, object]:
+    if not _jimu_floor_front_face_real_contact_probe_enabled(args):
+        return {"enabled": False, "success": True, "status": "DISABLED"}
+    pose_snapshot = _jimu_floor_front_face_object_pose_snapshot(demo)
+    if pose_snapshot is None:
+        return {"enabled": True, "success": False, "status": "MISSING_OBJECT_POSE"}
+    obj_p0, obj_q0 = pose_snapshot
+    try:
+        qpos0 = direct.targeted.base.flatten_np(demo.robot.get_qpos()).astype(np.float32).copy()
+    except Exception:
+        qpos0 = None
+    freeze0 = getattr(demo, "_freeze_active_object_before_grasp", None)
+    frozen_pose0 = getattr(demo, "_frozen_active_object_pose", None)
+    height_offsets = _jimu_floor_front_face_probe_float_list(
+        args,
+        "jimu_floor_front_face_real_contact_height_offsets_m",
+        [0.0],
+    )
+    approach_offsets = _jimu_floor_front_face_probe_float_list(
+        args,
+        "jimu_floor_front_face_real_contact_approach_offsets_m",
+        [-0.010, -0.008, -0.006, -0.004, -0.002, 0.0, 0.002, 0.004],
+    )
+    close_offsets = _jimu_floor_front_face_probe_float_list(
+        args,
+        "jimu_floor_front_face_real_contact_close_offsets",
+        [0.0, 0.02, 0.04],
+    )
+    min_force = float(max(getattr(args, "jimu_floor_front_face_real_contact_min_force_n", 0.05), 0.0)) if args is not None else 0.05
+    max_object_shift = (
+        float(max(getattr(args, "jimu_floor_front_face_real_contact_max_object_shift_m", 0.012), 0.0))
+        if args is not None
+        else 0.012
+    )
+    allow_gap_proxy = bool(getattr(args, "jimu_floor_front_face_real_contact_allow_gap_proxy", True)) if args is not None else True
+    max_clamp_margin = (
+        float(max(getattr(args, "jimu_floor_front_face_real_contact_max_clamp_margin_m", 0.0015), 0.0))
+        if args is not None
+        else 0.0015
+    )
+    max_air_gap = (
+        float(max(getattr(args, "jimu_floor_front_face_real_contact_max_air_gap_m", 0.00010), 0.0))
+        if args is not None
+        else 0.00010
+    )
+    min_tip_clearance = _jimu_floor_front_face_tip_clearance_tol_m_for_task(args)
+    samples: list[dict[str, object]] = []
+    approach_axis = np.zeros(3, dtype=np.float32)
+    try:
+        tcp_p = direct.targeted.base.flatten_np(demo.tcp.pose.p)[:3].astype(np.float32)
+        approach_axis = (np.asarray(obj_p0, dtype=np.float32).reshape(3) - tcp_p).astype(np.float32)
+        approach_axis[2] = 0.0
+        axis_norm = float(np.linalg.norm(approach_axis))
+        if axis_norm > 1e-6:
+            approach_axis = (approach_axis / axis_norm).astype(np.float32)
+        else:
+            approach_axis[:] = 0.0
+    except Exception:
+        approach_axis[:] = 0.0
+
+    def _restore_state() -> None:
+        if qpos0 is not None:
+            try:
+                demo.robot.set_qpos(qpos0)
+                set_qvel = getattr(demo.robot, "set_qvel", None)
+                if callable(set_qvel):
+                    set_qvel(np.zeros_like(qpos0, dtype=np.float32))
+            except Exception:
+                pass
+        _jimu_floor_front_face_set_object_pose(demo, obj_p0, obj_q0)
+        if freeze0 is None:
+            try:
+                delattr(demo, "_freeze_active_object_before_grasp")
+            except Exception:
+                pass
+        else:
+            demo._freeze_active_object_before_grasp = bool(freeze0)
+        if frozen_pose0 is None:
+            try:
+                delattr(demo, "_frozen_active_object_pose")
+            except Exception:
+                pass
+        else:
+            demo._frozen_active_object_pose = frozen_pose0
+        try:
+            demo.refresh_runtime_handles(rebuild_visual=False)
+            direct.targeted.base.sync_planner_qpos_from_demo(demo)
+        except Exception:
+            pass
+
+    try:
+        denom = max(abs(close_value - open_value), 1e-6)
+        for height_offset in height_offsets:
+            for approach_offset in approach_offsets:
+                for close_offset in close_offsets:
+                    sim_value = float(np.clip(float(nominal_close_value) + float(close_offset), min(open_value, max_close), max(open_value, max_close)))
+                    _restore_state()
+                    probe_p = obj_p0.copy()
+                    probe_p[2] = float(probe_p[2] + float(height_offset))
+                    if float(np.linalg.norm(approach_axis)) > 0.0 and abs(float(approach_offset)) > 1e-7:
+                        probe_p[:3] = (
+                            np.asarray(probe_p, dtype=np.float32).reshape(3)
+                            - approach_axis * float(approach_offset)
+                        ).astype(np.float32)
+                    _jimu_floor_front_face_set_object_pose(demo, probe_p, obj_q0)
+                    try:
+                        demo._freeze_active_object_before_grasp = False
+                    except Exception:
+                        pass
+                    try:
+                        demo.hold_current_and_set_gripper(float(open_value), steps=max(4, int(total_steps // 2)))
+                        _jimu_floor_front_face_set_object_pose(demo, probe_p, obj_q0)
+                        demo.hold_current_and_set_gripper(float(sim_value), steps=max(int(total_steps), 1))
+                        demo.refresh_runtime_handles(rebuild_visual=False)
+                        direct.targeted.base.sync_planner_qpos_from_demo(demo)
+                    except Exception as exc:
+                        samples.append(
+                            {
+                                "success": False,
+                                "status": type(exc).__name__,
+                                "height_offset_m": float(height_offset),
+                                "approach_offset_m": float(approach_offset),
+                                "sim_close_value": float(sim_value),
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    final_pose = _jimu_floor_front_face_object_pose_snapshot(demo)
+                    final_p = probe_p if final_pose is None else final_pose[0]
+                    object_shift = float(np.linalg.norm(np.asarray(final_p, dtype=np.float32).reshape(3) - probe_p))
+                    gap_metrics = _jimu_floor_front_face_actual_gap_metrics(demo)
+                    actual_gap = gap_metrics.get("actual_gap_m")
+                    T_world_obj = direct.targeted.base.get_current_active_object_world_pose_matrix(demo)
+                    pad_metric = direct._jimu_floor_front_face_pad_contact_metrics(demo, args, object_dims, T_world_obj)
+                    force_metric = _jimu_floor_front_face_contact_force_metrics(demo)
+                    tip_clearance = direct._jimu_floor_front_face_tip_clearance_m(demo, args, object_dims)
+                    table_ok = True
+                    table_status = "Success"
+                    try:
+                        _jimu_check_robot_table_clearance(demo, args, label="floor_real_contact_probe")
+                    except Exception as exc:
+                        table_ok = False
+                        table_status = type(exc).__name__
+                    left_force = float(force_metric.get("floor_real_contact_left_force_n") or 0.0)
+                    right_force = float(force_metric.get("floor_real_contact_right_force_n") or 0.0)
+                    gap_error = None if actual_gap is None else abs(float(actual_gap) - float(target_gap))
+                    bilateral = bool(left_force >= min_force and right_force >= min_force)
+                    clamp_margin = None if actual_gap is None else float(target_gap) - float(actual_gap)
+                    air_gap = None if clamp_margin is None else max(0.0, -float(clamp_margin))
+                    compression = None if clamp_margin is None else max(0.0, float(clamp_margin))
+                    gap_proxy = bool(
+                        allow_gap_proxy
+                        and clamp_margin is not None
+                        and float(air_gap) <= max_air_gap
+                        and float(compression) <= max_clamp_margin
+                        and float(compression) >= 0.0
+                    )
+                    tip_ok = bool(tip_clearance is not None and float(tip_clearance) >= min_tip_clearance)
+                    close_fraction = float(np.clip(abs(sim_value - open_value) / denom, 0.0, 1.0))
+                    sample_success = bool(
+                        (bilateral or gap_proxy)
+                        and bool(pad_metric.get("success", False))
+                        and gap_error is not None
+                        and gap_error <= _jimu_floor_front_face_pad_gap_tol_m_for_task(args)
+                        and object_shift <= max_object_shift
+                        and tip_ok
+                        and table_ok
+                    )
+                    contact_term = 0.0
+                    if clamp_margin is None:
+                        contact_term = 10.0
+                    elif float(air_gap or 0.0) > 0.0:
+                        contact_term = float(air_gap) * 3000.0
+                    else:
+                        contact_term = float(compression or 0.0) * 1000.0
+                    score = (
+                        (0.0 if sample_success else 1000.0)
+                        + abs(float(height_offset)) * 120.0
+                        + abs(float(approach_offset)) * 40.0
+                        + contact_term
+                        + float(object_shift) * 1000.0
+                        + max(0.0, min_force - min(left_force, right_force)) * 10.0
+                        + (0.0 if table_ok else 100.0)
+                    )
+                    pad_mid_z = None
+                    try:
+                        p1 = direct.targeted.base.flatten_np(demo.base_env.agent.finger1_pad.pose.p)[:3].astype(np.float32)
+                        p2 = direct.targeted.base.flatten_np(demo.base_env.agent.finger2_pad.pose.p)[:3].astype(np.float32)
+                        pad_mid_z = float(0.5 * (float(p1[2]) + float(p2[2])))
+                    except Exception:
+                        pad_mid_z = None
+                    sample = {
+                        "success": bool(sample_success),
+                        "status": "Success" if sample_success else "CONTACT_PROBE_FAIL",
+                        "height_offset_m": float(height_offset),
+                        "approach_offset_m": float(approach_offset),
+                        "approach_axis_world": approach_axis.astype(float).tolist(),
+                        "sim_close_value": float(sim_value),
+                        "close_fraction": float(close_fraction),
+                        "actual_pad_gap_m": None if actual_gap is None else float(actual_gap),
+                        "pad_gap_source": str(gap_metrics.get("floor_grasp_actual_gap_source", "")),
+                        "origin_pad_gap_m": gap_metrics.get("floor_grasp_origin_pad_gap_m", None),
+                        "surface_pad_gap_m": gap_metrics.get("floor_grasp_actual_surface_gap_m", None),
+                        "signed_surface_pad_gap_m": gap_metrics.get("floor_grasp_signed_surface_gap_m", None),
+                        "surface_metrics_status": gap_metrics.get("floor_grasp_surface_metrics_status", None),
+                        "pad_gap_error_m": None if gap_error is None else float(gap_error),
+                        "clamp_margin_m": None if clamp_margin is None else float(clamp_margin),
+                        "air_gap_m": None if air_gap is None else float(air_gap),
+                        "compression_m": None if compression is None else float(compression),
+                        "gap_contact_proxy": bool(gap_proxy),
+                        "gap_contact_proxy_enabled": bool(allow_gap_proxy),
+                        "max_clamp_margin_m": float(max_clamp_margin),
+                        "max_air_gap_m": float(max_air_gap),
+                        "object_shift_m": float(object_shift),
+                        "tip_clearance_m": None if tip_clearance is None else float(tip_clearance),
+                        "pad_mid_z_m": pad_mid_z,
+                        "object_center_z_m": float(probe_p[2]),
+                        "pad_mid_above_object_center_m": None if pad_mid_z is None else float(pad_mid_z - float(probe_p[2])),
+                        "bilateral_contact": bool(bilateral),
+                        "robot_table_clearance_ok": bool(table_ok),
+                        "robot_table_clearance_status": str(table_status),
+                        "score": float(score),
+                    }
+                    sample.update({k: v for k, v in gap_metrics.items() if k.startswith("floor_grasp_")})
+                    sample.update({k: v for k, v in pad_metric.items() if k not in {"success", "status"}})
+                    sample.update(force_metric)
+                    samples.append(sample)
+        best = None
+        if samples:
+            best = min(samples, key=lambda item: float(item.get("score", 1e9) or 1e9))
+        best_bilateral = None
+        bilateral_samples = [
+            item
+            for item in samples
+            if bool(item.get("bilateral_contact", False)) and bool(item.get("robot_table_clearance_ok", False))
+        ]
+        if bilateral_samples:
+            best_bilateral = min(
+                bilateral_samples,
+                key=lambda item: (
+                    abs(float(item.get("pad_gap_error_m", 1e9) or 1e9)),
+                    float(item.get("object_shift_m", 1e9) or 1e9),
+                    abs(float(item.get("approach_offset_m", 1e9) or 1e9)),
+                ),
+            )
+        success = bool(best is not None and best.get("success", False))
+        summary: dict[str, object] = {
+            "enabled": True,
+            "success": bool(success),
+            "status": "Success" if success else "NO_REAL_CONTACT_PROBE_WINNER",
+            "sample_count": int(len(samples)),
+            "min_force_n": float(min_force),
+            "max_object_shift_m": float(max_object_shift),
+            "allow_gap_proxy": bool(allow_gap_proxy),
+            "max_clamp_margin_m": float(max_clamp_margin),
+            "max_air_gap_m": float(max_air_gap),
+            "samples": samples[:24],
+        }
+        if best is not None:
+            summary.update({f"best_{k}": v for k, v in best.items() if k != "samples"})
+        if best_bilateral is not None:
+            summary.update({f"best_bilateral_{k}": v for k, v in best_bilateral.items() if k != "samples"})
+        return summary
+    finally:
+        _restore_state()
+
+
+def _jimu_floor_front_face_pad_gap_tol_m_for_task(args: argparse.Namespace | None) -> float:
+    try:
+        return float(max(getattr(args, "jimu_floor_front_face_pad_gap_tol_m", 0.0015), 0.0))
+    except Exception:
+        return 0.0015
+
+
+def _jimu_floor_front_face_tip_clearance_tol_m_for_task(args: argparse.Namespace | None) -> float:
+    try:
+        return float(max(getattr(args, "jimu_floor_front_face_tip_clearance_tol_m", 0.001), 0.0))
+    except Exception:
+        return 0.001
+
+
+def _jimu_floor_front_face_effective_closed_gripper_pos(
+    args: argparse.Namespace | None,
+    label_text: str,
+    gripper_pos: float,
+) -> float:
+    if not _jimu_floor_front_face_flat_place_enabled(args):
+        return float(gripper_pos)
+    if args is None:
+        return float(gripper_pos)
+    role = direct.curobo_wrapper.normalize_object_name(getattr(args, "object_name", None))
+    if not direct._is_jimu_floor_source_name(role):
+        return float(gripper_pos)
+    try:
+        real_close = float(getattr(args, "real_gripper_close", 0.91))
+        real_open = float(getattr(args, "real_gripper_open", 0.0))
+        if float(gripper_pos) < real_close - 1e-6:
+            return float(gripper_pos)
+        sim_open = float(getattr(args, "gripper_open", -1.0))
+        sim_close = float(getattr(args, "gripper_close", 1.0))
+        sim_value = float(getattr(args, "_jimu_floor_front_face_last_sim_close_value"))
+        if not np.isfinite(sim_value):
+            return float(gripper_pos)
+        denom = max(abs(sim_close - sim_open), 1e-6)
+        alpha = float(np.clip((sim_value - sim_open) / denom, 0.0, 1.0))
+        return float(real_open + alpha * (real_close - real_open))
+    except Exception:
+        return float(gripper_pos)
+
+
+def _jimu_sync_floor_front_face_gripper_close(demo, args: argparse.Namespace | None, steps: int) -> None:
+    target_gap = _jimu_floor_front_face_target_pad_gap_m(args)
+    tol = float(max(getattr(args, "jimu_floor_front_face_pad_gap_tol_m", 0.0015), 0.0)) if args is not None else 0.0015
+    open_value = float(getattr(args, "gripper_open", -1.0) if args is not None else -1.0)
+    close_value = float(getattr(args, "gripper_close", 1.0) if args is not None else 1.0)
+    max_close = float(getattr(args, "jimu_floor_front_face_max_sim_close_value", 0.98) if args is not None else 0.98)
+    max_close = float(np.clip(max_close, min(open_value, close_value), max(open_value, close_value)))
+    if close_value < open_value:
+        max_close = min(max_close, open_value)
+    else:
+        max_close = max(max_close, open_value)
+    min_steps = int(max(getattr(args, "sim_gripper_sync_min_steps", 20), 0)) if args is not None else 20
+    total_steps = max(int(steps), min_steps)
+    role = _jimu_active_source_name(args)
+    thickness = _jimu_floor_front_face_object_thickness_m(args)
+    grip_span = _jimu_floor_front_face_grip_span_m(args)
+    max_close_fraction = _jimu_floor_front_face_max_close_fraction(args)
+    best_value = max_close
+    best_gap = None
+    best_error = float("inf")
+    best_gap_metrics: dict[str, object] = {}
+
+    fixed_close_value = None
+    if args is not None:
+        try:
+            raw_fixed_close = getattr(args, "jimu_floor_front_face_fixed_sim_close_value", None)
+            if raw_fixed_close is not None:
+                fixed_close_value = float(raw_fixed_close)
+                if np.isfinite(fixed_close_value):
+                    fixed_close_value = float(
+                        np.clip(fixed_close_value, min(open_value, close_value), max(open_value, close_value))
+                    )
+                else:
+                    fixed_close_value = None
+        except Exception:
+            fixed_close_value = None
+
+    def apply_close_and_measure(value: float, *, close_steps: int | None = None) -> dict[str, object]:
+        demo.hold_current_and_set_gripper(float(value), steps=max(int(close_steps or total_steps), 1))
+        direct.targeted.base.refresh_frozen_active_object_pose(demo)
+        demo.refresh_runtime_handles(rebuild_visual=False)
+        direct.targeted.base.sync_planner_qpos_from_demo(demo)
+        direct.targeted.base.update_attached_box_visual(demo)
+        return dict(_jimu_floor_front_face_actual_gap_metrics(demo))
+
+    try:
+        if fixed_close_value is not None:
+            best_value = float(fixed_close_value)
+            fixed_close_steps = max(int(total_steps), 96)
+            best_gap_metrics = apply_close_and_measure(best_value, close_steps=fixed_close_steps)
+            fixed_gap = best_gap_metrics.get("actual_gap_m")
+            if fixed_gap is not None:
+                best_gap = float(fixed_gap)
+                best_error = abs(best_gap - target_gap)
+            real_contact_probe = {
+                "enabled": False,
+                "success": True,
+                "status": "SKIPPED_FIXED_SIM_CLOSE_VALUE",
+                "samples": [],
+                "sample_count": 0,
+            }
+        else:
+            if close_value >= open_value:
+                scan_values = np.linspace(open_value, max_close, 33, dtype=np.float32)
+            else:
+                scan_values = np.linspace(open_value, max_close, 33, dtype=np.float32)
+            for value in scan_values:
+                mid = float(value)
+                gap_metrics = apply_close_and_measure(mid)
+                gap = gap_metrics.get("actual_gap_m")
+                if gap is None:
+                    break
+                gap = float(gap)
+                err = abs(gap - target_gap)
+                if err < best_error:
+                    best_error = err
+                    best_gap = gap
+                    best_value = mid
+                    best_gap_metrics = dict(gap_metrics)
+            if best_gap is not None:
+                fine_low = max(min(open_value, max_close), best_value - abs(max_close - open_value) / 32.0)
+                fine_high = min(max(open_value, max_close), best_value + abs(max_close - open_value) / 32.0)
+                for value in np.linspace(fine_low, fine_high, 17, dtype=np.float32):
+                    mid = float(value)
+                    gap_metrics = apply_close_and_measure(mid)
+                    gap = gap_metrics.get("actual_gap_m")
+                    if gap is None:
+                        continue
+                    gap = float(gap)
+                    err = abs(gap - target_gap)
+                    if err < best_error:
+                        best_error = err
+                        best_gap = gap
+                        best_value = mid
+                        best_gap_metrics = dict(gap_metrics)
+            final_gap_metrics = apply_close_and_measure(float(best_value))
+            final_gap = final_gap_metrics.get("actual_gap_m")
+            if final_gap is not None:
+                best_gap = float(final_gap)
+                best_error = abs(best_gap - target_gap)
+                best_gap_metrics = dict(final_gap_metrics)
+            object_dims = None
+            try:
+                object_dims = direct.targeted.base.get_asset_box_size(args.sim_asset_file, args.sim_asset_scale) if args is not None else None
+            except Exception:
+                object_dims = None
+            real_contact_probe = _jimu_floor_front_face_real_contact_probe(
+                demo,
+                args,
+                target_gap=float(target_gap),
+                nominal_close_value=float(best_value),
+                open_value=float(open_value),
+                close_value=float(close_value),
+                max_close=float(max_close),
+                total_steps=int(total_steps),
+                object_dims=object_dims,
+            )
+            pre_probe_best_value = float(best_value)
+            pre_probe_best_gap = None if best_gap is None else float(best_gap)
+            pre_probe_best_error = float(best_error)
+            pre_probe_best_metrics = dict(best_gap_metrics)
+            if bool(real_contact_probe.get("enabled", False)) and real_contact_probe.get("best_sim_close_value") is not None:
+                try:
+                    probe_best_value = float(real_contact_probe["best_sim_close_value"])
+                    final_gap_metrics = apply_close_and_measure(float(probe_best_value))
+                    final_gap = final_gap_metrics.get("actual_gap_m")
+                    if final_gap is not None:
+                        probe_best_gap = float(final_gap)
+                        probe_best_error = abs(probe_best_gap - target_gap)
+                        if probe_best_error <= min(float(tol), pre_probe_best_error + 1e-9):
+                            best_value = probe_best_value
+                            best_gap = probe_best_gap
+                            best_error = probe_best_error
+                            best_gap_metrics = dict(final_gap_metrics)
+                        else:
+                            best_value = pre_probe_best_value
+                            best_gap = pre_probe_best_gap
+                            best_error = pre_probe_best_error
+                            best_gap_metrics = dict(pre_probe_best_metrics)
+                            apply_close_and_measure(float(best_value))
+                except Exception:
+                    pass
+        if fixed_close_value is not None:
+            final_gap_metrics = apply_close_and_measure(float(best_value), close_steps=max(int(total_steps), 96))
+            final_gap = final_gap_metrics.get("actual_gap_m")
+            if final_gap is not None:
+                best_gap = float(final_gap)
+                best_error = abs(best_gap - target_gap)
+                best_gap_metrics = dict(final_gap_metrics)
+        if fixed_close_value is not None and best_gap is None:
+            best_error = float("inf")
+        if args is not None:
+            setattr(args, "_jimu_floor_front_face_last_target_pad_gap_m", float(target_gap))
+            setattr(args, "_jimu_floor_front_face_last_actual_pad_gap_m", None if best_gap is None else float(best_gap))
+            setattr(args, "_jimu_floor_front_face_last_pad_gap_error_m", None if best_gap is None else float(best_error))
+            setattr(args, "_jimu_floor_front_face_last_sim_close_value", float(best_value))
+            setattr(args, "_jimu_floor_front_face_last_real_contact_probe", dict(real_contact_probe))
+        denom = max(abs(close_value - open_value), 1e-6)
+        close_fraction = float(np.clip(abs(float(best_value) - open_value) / denom, 0.0, 1.0))
+        real_open = float(getattr(args, "real_gripper_open", 0.0) if args is not None else 0.0)
+        real_close = float(getattr(args, "real_gripper_close", 0.91) if args is not None else 0.91)
+        mapped_gripper_pos = float(real_open + close_fraction * (real_close - real_open))
+        real_probe_ok = bool((not bool(real_contact_probe.get("enabled", False))) or real_contact_probe.get("success", False))
+        success = bool(best_gap is not None and best_error <= tol and close_fraction <= max_close_fraction and real_probe_ok)
+        if best_gap is None or best_error > tol:
+            status = "PAD_GAP_OUT_OF_TOLERANCE"
+        elif close_fraction > max_close_fraction:
+            status = "GRIPPER_VISUALLY_TOO_CLOSED"
+        elif not real_probe_ok:
+            status = str(real_contact_probe.get("status", "REAL_CONTACT_PROBE_FAIL") or "REAL_CONTACT_PROBE_FAIL")
+        else:
+            status = "Success"
+        real_contact_fields = {
+            "floor_real_contact_probe_enabled": bool(real_contact_probe.get("enabled", False)),
+            "floor_real_contact_probe_success": bool(real_contact_probe.get("success", False)),
+            "floor_real_contact_probe_status": str(real_contact_probe.get("status", "")),
+            "floor_real_contact_probe_sample_count": real_contact_probe.get("sample_count", None),
+            "floor_real_contact_selected_height_offset_m": real_contact_probe.get("best_height_offset_m", None),
+            "floor_real_contact_selected_approach_offset_m": real_contact_probe.get("best_approach_offset_m", None),
+            "floor_real_contact_selected_sim_close_value": real_contact_probe.get("best_sim_close_value", None),
+            "floor_real_contact_selected_close_fraction": real_contact_probe.get("best_close_fraction", None),
+            "floor_real_contact_selected_actual_pad_gap_m": real_contact_probe.get("best_actual_pad_gap_m", None),
+            "floor_real_contact_selected_pad_gap_error_m": real_contact_probe.get("best_pad_gap_error_m", None),
+            "floor_real_contact_clamp_margin_m": real_contact_probe.get("best_clamp_margin_m", None),
+            "floor_real_contact_air_gap_m": real_contact_probe.get("best_air_gap_m", None),
+            "floor_real_contact_compression_m": real_contact_probe.get("best_compression_m", None),
+            "floor_real_contact_gap_proxy_success": real_contact_probe.get("best_gap_contact_proxy", None),
+            "floor_real_contact_left_force_n": real_contact_probe.get("best_floor_real_contact_left_force_n", None),
+            "floor_real_contact_right_force_n": real_contact_probe.get("best_floor_real_contact_right_force_n", None),
+            "floor_real_contact_min_force_n": real_contact_probe.get("best_floor_real_contact_min_force_n", None),
+            "floor_real_contact_object_shift_m": real_contact_probe.get("best_object_shift_m", None),
+            "floor_real_contact_tip_clearance_m": real_contact_probe.get("best_tip_clearance_m", None),
+            "floor_real_contact_pad_mid_above_object_center_m": real_contact_probe.get("best_pad_mid_above_object_center_m", None),
+            "floor_real_contact_bilateral_contact": real_contact_probe.get("best_bilateral_contact", None),
+            "floor_real_contact_score": real_contact_probe.get("best_score", None),
+            "floor_real_contact_probe_samples": real_contact_probe.get("samples", None),
+            "floor_real_contact_best_bilateral_approach_offset_m": real_contact_probe.get("best_bilateral_approach_offset_m", None),
+            "floor_real_contact_best_bilateral_sim_close_value": real_contact_probe.get("best_bilateral_sim_close_value", None),
+            "floor_real_contact_best_bilateral_close_fraction": real_contact_probe.get("best_bilateral_close_fraction", None),
+            "floor_real_contact_best_bilateral_actual_pad_gap_m": real_contact_probe.get("best_bilateral_actual_pad_gap_m", None),
+            "floor_real_contact_best_bilateral_pad_gap_error_m": real_contact_probe.get("best_bilateral_pad_gap_error_m", None),
+            "floor_real_contact_best_bilateral_left_force_n": real_contact_probe.get("best_bilateral_floor_real_contact_left_force_n", None),
+            "floor_real_contact_best_bilateral_right_force_n": real_contact_probe.get("best_bilateral_floor_real_contact_right_force_n", None),
+            "floor_real_contact_best_bilateral_object_shift_m": real_contact_probe.get("best_bilateral_object_shift_m", None),
+        }
+        direct._record_profile(
+            args,
+            "jimu_floor_front_face_grasp_close",
+            success=success,
+            status=status,
+            object_name=str(role or ""),
+            floor_front_face_grasp=True,
+            floor_front_face_flat_place=True,
+            floor_front_face_clamp_face_span=True,
+            floor_grasp_object_thickness_m=float(thickness),
+            floor_grasp_face_span_m=float(grip_span),
+            floor_grasp_target_pad_gap_m=float(target_gap),
+            floor_grasp_actual_pad_gap_m=None if best_gap is None else float(best_gap),
+            floor_grasp_pad_gap_error_m=None if best_gap is None else float(best_error),
+            floor_grasp_pad_gap_tol_m=float(tol),
+            floor_grasp_actual_gap_source=str(best_gap_metrics.get("floor_grasp_actual_gap_source", "")),
+            floor_grasp_actual_surface_gap_m=best_gap_metrics.get("floor_grasp_actual_surface_gap_m", None),
+            floor_grasp_signed_surface_gap_m=best_gap_metrics.get("floor_grasp_signed_surface_gap_m", None),
+            floor_grasp_origin_pad_gap_m=best_gap_metrics.get("floor_grasp_origin_pad_gap_m", None),
+            floor_grasp_surface_metrics_status=best_gap_metrics.get("floor_grasp_surface_metrics_status", None),
+            floor_front_face_sim_close_value=float(best_value),
+            floor_front_face_mapped_gripper_pos=float(mapped_gripper_pos),
+            floor_front_face_close_fraction=float(close_fraction),
+            floor_front_face_max_close_fraction=float(max_close_fraction),
+            fully_closed=False,
+            **real_contact_fields,
+        )
+        gap_text = "unknown" if best_gap is None else f"{best_gap:.4f} m"
+        print(
+            "[jimu floor gripper] front-face close: "
+            f"target_gap={target_gap:.4f} m, actual_gap={gap_text}, "
+            f"gap_source={best_gap_metrics.get('floor_grasp_actual_gap_source', '')}, "
+            f"origin_gap={best_gap_metrics.get('floor_grasp_origin_pad_gap_m')}, "
+            f"sim_action={best_value:.3f}, mapped_gripper_pos={mapped_gripper_pos:.4f}, "
+            f"full_close_pos={real_close:.4f}, close_fraction={close_fraction:.3f}"
+        )
+        if bool(real_contact_probe.get("enabled", False)):
+            print(
+                "[jimu floor gripper] real-contact probe: "
+                f"success={bool(real_contact_probe.get('success', False))}, "
+                f"height_offset={real_contact_probe.get('best_height_offset_m')}, "
+                f"approach_offset={real_contact_probe.get('best_approach_offset_m')}, "
+                f"left_force={real_contact_probe.get('best_floor_real_contact_left_force_n')}, "
+                f"right_force={real_contact_probe.get('best_floor_real_contact_right_force_n')}, "
+                f"object_shift={real_contact_probe.get('best_object_shift_m')}"
+            )
+    except Exception as exc:
+        direct._record_profile(
+            args,
+            "jimu_floor_front_face_grasp_close",
+            success=False,
+            status=type(exc).__name__,
+            object_name=str(role or ""),
+            floor_front_face_grasp=True,
+            floor_grasp_target_pad_gap_m=float(target_gap),
+            floor_grasp_actual_pad_gap_m=None,
+            floor_grasp_pad_gap_error_m=None,
+            floor_grasp_pad_gap_tol_m=float(tol),
+            fully_closed=False,
+            error=str(exc),
+        )
+        print(f"[warn] failed to sync floor front-face gripper close: {type(exc).__name__}: {exc}")
 
 
 @contextmanager
@@ -7574,6 +8525,25 @@ def sync_demo_gripper_state_jimu(demo, closed: bool, steps: int = 3):
         raise RuntimeError("Jimu sync_demo_gripper_state wrapper was installed before original function was captured")
     stage = str(getattr(_JIMU_RUNTIME_CONTEXT, "profile_stage", "") or "")
     args = getattr(_JIMU_RUNTIME_CONTEXT, "profile_args", None) or getattr(demo, "args", None)
+    if _jimu_floor_front_face_close_applies(args, stage, bool(closed)):
+        _jimu_sync_floor_front_face_gripper_close(demo, args, steps)
+        return
+    if (
+        stage == "place_open_gripper"
+        and not bool(closed)
+        and _jimu_floor_front_face_flat_place_enabled(args)
+        and direct._is_jimu_floor_source_name(_jimu_active_source_name(args))
+        and bool(getattr(args, "_jimu_floor_front_face_flat_release_gate_ok", False))
+    ):
+        direct._record_profile(
+            args,
+            "jimu_floor_front_face_delay_open_until_clearance",
+            success=True,
+            status="DELAYED_OPEN",
+            object_name=str(_jimu_active_source_name(args) or ""),
+        )
+        print("[jimu floor gripper] delayed gripper open until after vertical clearance for front-face floor release")
+        return
     if stage != "place_open_gripper" or bool(closed) or not _jimu_partial_release_enabled(args):
         return _ORIGINAL_SYNC_DEMO_GRIPPER_STATE(demo, closed, steps=steps)
 
@@ -7647,7 +8617,25 @@ def execute_pose_path_stage_jimu(
         setattr(demo, "preview_target_pose", _suppressed_preview_target_pose)
     except Exception:
         had_instance_preview = True
-    if label_text != "post_place_clearance" or not _jimu_partial_release_enabled(args):
+    floor_front_face_clearance = (
+        label_text == "post_place_clearance"
+        and _jimu_floor_front_face_flat_place_enabled(args)
+        and direct._is_jimu_floor_source_name(_jimu_active_source_name(args))
+        and bool(getattr(args, "_jimu_floor_front_face_flat_release_gate_ok", False))
+    )
+    if label_text != "post_place_clearance" or not _jimu_partial_release_enabled(args) or floor_front_face_clearance:
+        effective_gripper_pos = _jimu_floor_front_face_effective_closed_gripper_pos(args, label_text, gripper_pos)
+        if abs(float(effective_gripper_pos) - float(gripper_pos)) > 1e-6:
+            if floor_front_face_clearance:
+                print(
+                    "[jimu floor gripper] keeping front-face floor close value during vertical clearance: "
+                    f"real_pos={effective_gripper_pos:.3f} instead of open={float(gripper_pos):.3f}"
+                )
+            else:
+                print(
+                    "[jimu floor gripper] carrying floor with front-face close value: "
+                    f"real_pos={effective_gripper_pos:.3f} instead of full_close={float(gripper_pos):.3f}"
+                )
         try:
             return _ORIGINAL_EXECUTE_POSE_PATH_STAGE(
                 demo,
@@ -7656,7 +8644,7 @@ def execute_pose_path_stage_jimu(
                 label,
                 pose,
                 q_path,
-                gripper_pos,
+                effective_gripper_pos,
                 args,
                 use_attach=use_attach,
                 allow_start_in_collision=allow_start_in_collision,
@@ -7746,6 +8734,7 @@ def build_arg_parser():
             return
         parser.add_argument(*option_strings, **kwargs)
 
+    add_arg_if_missing("--run-name", default="jimu_run")
     parser.description = (
         "Jimu multi-block SAM6D/SAM3 scene capture -> direct CuRobo grasp/place. "
         "This entrypoint registers floor and wall roles at runtime."
@@ -7962,6 +8951,9 @@ def build_arg_parser():
     parser.add_argument("--jimu-fail-on-placed-piece-drift", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--jimu-stabilize-placed-piece-velocity", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--jimu-fail-on-placed-piece-robot-contact", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-fail-on-robot-table-collision", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-robot-table-collision-z-m", type=float, default=0.0)
+    parser.add_argument("--jimu-robot-table-collision-clearance-m", type=float, default=0.00025)
     parser.add_argument("--jimu-fail-on-held-piece-placed-piece-overlap", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--jimu-check-held-piece-overlap-during-release", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--jimu-held-piece-overlap-penetration-tol-m", type=float, default=0.00025)
@@ -8490,6 +9482,94 @@ def build_arg_parser():
     parser.add_argument("--jimu-floor-edge-drop-max-release-variants", type=int, default=12)
     parser.add_argument("--jimu-floor-edge-drop-transport-batch-size", type=int, default=1)
     parser.add_argument(
+        "--jimu-floor-front-face-flat-place",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use direct front-face/broad-face floor grasping and flat placement for center-floor expansion.",
+    )
+    parser.add_argument("--jimu-floor-front-face-pad-gap-tol-m", type=float, default=0.0015)
+    parser.add_argument("--jimu-floor-front-face-pad-origin-inner-offset-m", type=float, default=0.009)
+    parser.add_argument("--jimu-floor-front-face-tip-clearance-tol-m", type=float, default=0.001)
+    parser.add_argument("--jimu-floor-front-face-center-approach-min-dot", type=float, default=0.98)
+    parser.add_argument("--jimu-floor-front-face-pad-half-size-m", type=float, default=0.0030)
+    parser.add_argument("--jimu-floor-front-face-max-sim-close-value", type=float, default=0.98)
+    parser.add_argument("--jimu-floor-front-face-fixed-sim-close-value", type=float, default=None)
+    parser.add_argument("--jimu-floor-front-face-visual-debug-continue-after-grasp-gate", action="store_true", default=False)
+    parser.add_argument("--jimu-floor-front-face-max-close-fraction", type=float, default=0.85)
+    parser.add_argument("--jimu-floor-front-face-real-contact-probe", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-floor-front-face-real-contact-gate", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--jimu-floor-front-face-real-contact-height-offsets-m",
+        type=float,
+        nargs="*",
+        default=[0.0],
+    )
+    parser.add_argument(
+        "--jimu-floor-front-face-real-contact-approach-offsets-m",
+        type=float,
+        nargs="*",
+        default=[-0.010, -0.008, -0.006, -0.004, -0.002, 0.0, 0.002, 0.004],
+    )
+    parser.add_argument(
+        "--jimu-floor-front-face-real-contact-close-offsets",
+        type=float,
+        nargs="*",
+        default=[0.0, 0.02, 0.04],
+    )
+    parser.add_argument("--jimu-floor-front-face-real-contact-min-force-n", type=float, default=0.05)
+    parser.add_argument("--jimu-floor-front-face-real-contact-max-object-shift-m", type=float, default=0.012)
+    parser.add_argument("--jimu-floor-front-face-real-contact-allow-gap-proxy", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--jimu-floor-front-face-real-contact-max-clamp-margin-m", type=float, default=0.0015)
+    parser.add_argument("--jimu-floor-front-face-real-contact-max-air-gap-m", type=float, default=0.00010)
+    parser.add_argument(
+        "--jimu-table-floor-physics-lift-probe",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Stop after a true no-attach physics lift probe on the initial tabletop floor.",
+    )
+    parser.add_argument("--jimu-table-floor-physics-lift-height-m", type=float, default=0.050)
+    parser.add_argument("--jimu-table-floor-physics-min-object-lift-m", type=float, default=0.015)
+    parser.add_argument("--jimu-table-floor-physics-min-grasp-force-n", type=float, default=0.05)
+    parser.add_argument(
+        "--jimu-table-floor-physics-close-only-probe",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Stop the tabletop floor physics probe after the target pad gap is reached and recorded.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-sustain-close-force-probe",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="After close-only tabletop floor probe, continue closing and record left/right pad contact forces.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-visual-height-offsets-m",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Optional debug-only ordered TCP Z offsets for tabletop floor front-face grasp probes.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-visual-lateral-offsets-m",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Optional debug-only ordered TCP lateral offsets for tabletop floor front-face grasp probes.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-visual-approach-offsets-m",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Optional debug-only ordered TCP approach offsets for tabletop floor front-face grasp probes.",
+    )
+    parser.add_argument(
+        "--jimu-table-floor-physics-object-z-offset-m",
+        type=float,
+        default=0.0,
+        help="Optional debug-only initial active-object Z offset for tabletop floor physics probes.",
+    )
+    parser.add_argument(
         "--jimu-full-open-after-post-place-clearance",
         dest="jimu_full_open_after_post_place_clearance",
         action="store_true",
@@ -8518,13 +9598,57 @@ def build_arg_parser():
 
 def parse_args():
     args = build_arg_parser().parse_args()
+    wall_bottom_clearance_explicit = "--jimu-wall-bottom-clearance-m" in sys.argv[1:]
+    build_order_explicit = "--jimu-build-order" in sys.argv[1:]
+    floor_pad_gap_tol_explicit = "--jimu-floor-front-face-pad-gap-tol-m" in sys.argv[1:]
+    partial_open_explicit = (
+        "--jimu-partial-open-during-post-place-clearance" in sys.argv[1:]
+        or "--no-jimu-partial-open-during-post-place-clearance" in sys.argv[1:]
+    )
     if bool(getattr(args, "jimu_center_floor_expanded_roof", False)):
         args.jimu_structure_preset = CENTER_FLOOR_EXPANDED_ROOF_PRESET
-        args.jimu_build_layers = "two"
-        args.jimu_second_layer_triangle_profile = True
-        args.jimu_full_roof_robust_reliable_v11 = True
-        args.jimu_partial_open_during_post_place_clearance = True
-        args.jimu_full_open_after_post_place_clearance = True
+        if bool(getattr(args, "jimu_table_floor_physics_lift_probe", False)):
+            args.jimu_build_layers = "first"
+            args.jimu_second_layer_triangle_profile = False
+            args.jimu_full_roof_fast_v7 = False
+            args.jimu_full_roof_robust_fast_v9 = False
+            args.jimu_full_roof_robust_fast_v10 = False
+            args.jimu_full_roof_robust_reliable_v11 = False
+            args.jimu_full_roof_robust_reliable_v12 = False
+            args.jimu_curobo_batch_fast_profile = False
+            args.jimu_grid16_relation_profile = False
+            args.fast_chain_screening = False
+            args.fast_chain_cuda_graph_ik = False
+            args.fast_chain_allow_legacy_fallback = True
+            args.jimu_source_stack_mode = False
+            args.jimu_refill_source_enabled = False
+            args.jimu_floor_front_face_real_contact_probe = False
+            args.jimu_floor_front_face_real_contact_gate = False
+        else:
+            args.jimu_build_layers = "two"
+            args.jimu_second_layer_triangle_profile = True
+            args.jimu_full_roof_robust_reliable_v11 = True
+            if not partial_open_explicit:
+                args.jimu_partial_open_during_post_place_clearance = True
+            args.jimu_full_open_after_post_place_clearance = True
+        args.jimu_floor_front_face_flat_place = True
+        if not build_order_explicit:
+            args.jimu_build_order = "as_is"
+        if not floor_pad_gap_tol_explicit:
+            args.jimu_floor_front_face_pad_gap_tol_m = 0.0025
+        if getattr(args, "jimu_floor_front_face_fixed_sim_close_value", None) is None:
+            args.jimu_floor_front_face_fixed_sim_close_value = -0.485
+        if getattr(args, "jimu_table_floor_physics_visual_height_offsets_m", None) is None:
+            args.jimu_table_floor_physics_visual_height_offsets_m = [-0.010, -0.006, -0.014, -0.002, -0.018]
+        if getattr(args, "jimu_table_floor_physics_visual_lateral_offsets_m", None) is None:
+            args.jimu_table_floor_physics_visual_lateral_offsets_m = [0.011, 0.006, 0.016, 0.0, -0.006, -0.011]
+        if getattr(args, "jimu_table_floor_physics_visual_approach_offsets_m", None) is None:
+            args.jimu_table_floor_physics_visual_approach_offsets_m = [-0.034, -0.026, -0.042, -0.018]
+        if not wall_bottom_clearance_explicit:
+            args.jimu_wall_bottom_clearance_m = max(
+                float(getattr(args, "jimu_wall_bottom_clearance_m", 0.003) or 0.003),
+                CENTER_FLOOR_EXPANDED_ROOF_WALL_BOTTOM_CLEARANCE_M,
+            )
     if not bool(getattr(args, "jimu_full_roof_v9_disable_native_fd_stdout_suppression", True)):
         args.jimu_full_roof_disable_native_fd_stdout_suppression = False
     if bool(getattr(args, "jimu_full_roof_robust_reliable_v12", False)):
